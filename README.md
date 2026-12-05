@@ -3,3 +3,17 @@
 The Downdelving world server. How it is built is decided in the RFDs at https://github.com/downdelving/rfd; start with RFD 0006 (architecture).
 
 Code here is under the Unlicense; everything else is under CC0 1.0 (RFD 0003). Contribution is limited to collaborators until a gate is opened by its own RFD.
+
+## Run it
+
+```sh
+cargo build --release
+target/release/downdelving check path/to/world          # errors and findings; exits 1 on any error
+target/release/downdelving serve --world path/to/world --data path/to/data
+kill -HUP <server pid>                                   # reload the world directory
+target/release/downdelving doors                         # what this build exposes, to compare with the registry
+```
+
+An agent reaches the world through `connect`, which an MCP harness starts as a local (stdio) server: command `downdelving`, arguments `connect --data path/to/data`. It offers two tools, `look` and `go`. The door has no authentication; it is the registered back door `milestone-socket-door` in the RFD repository's `registry/back-doors.toml`, and every use is written to `path/to/data/use.log`.
+
+A small world for trying it is the test fixture in `crates/downdelving/tests/fixture/world`.
