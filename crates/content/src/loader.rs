@@ -1,0 +1,702 @@
+//! Reading a tree into a [`World`] and validating it.
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::fmt;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use serde::de::DeserializeOwned;
+
+use crate::format::{
+    AreaFile, CharacterFile, FORMAT_VERSION, PlaceFile, WorldFile, is_slug, split_front_matter,
+};
+use crate::{Area, Character, Exit, Place, World};
+
+/// One error or finding, against the file it concerns (a path relative to the
+/// tree's root, with `/` separators).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Problem {
+    pub path: String,
+    pub message: String,
+}
+
+impl fmt::Display for Problem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: {}", self.path, self.message)
+    }
+}
+
+/// What [`check`] found. `world` is present exactly when `errors` is empty.
+#[derive(Debug)]
+pub struct Report {
+    pub errors: Vec<Problem>,
+    pub findings: Vec<Problem>,
+    pub world: Option<World>,
+}
+
+/// Reads the tree at `root` and validates it.
+///
+/// Errors: a file that is missing, unreadable or malformed (including an
+/// unknown field or a bad slug); an exit whose destination is not a place; two
+/// exits of one place with the same name; a start place that is missing or not
+/// a place; a place that cannot be reached from any start place; no played
+/// character; a format version or clock scale this server cannot use.
+///
+/// Findings: a place or character with an empty description; a place with no
+/// exits; more than one played character (the milestone plays the first);
+/// files and directories this server does not read.
+pub fn check(root: &Path) -> Report {
+    let mut l = Loader {
+        root: root.to_path_buf(),
+        errors: Vec::new(),
+        findings: Vec::new(),
+    };
+    let world = l.load();
+    let world = if l.errors.is_empty() { world } else { None };
+    Report {
+        errors: l.errors,
+        findings: l.findings,
+        world,
+    }
+}
+
+struct Loader {
+    root: PathBuf,
+    errors: Vec<Problem>,
+    findings: Vec<Problem>,
+}
+
+/// Top-level names a world repository may hold that this server does not
+/// read and need not mention.
+fn quietly_ignored(name: &str) -> bool {
+    name.starts_with('.')
+        || name.starts_with("README")
+        || name.starts_with("LICENSE")
+        || name.starts_with("UNLICENSE")
+}
+
+impl Loader {
+    fn error(&mut self, path: impl Into<String>, message: impl Into<String>) {
+        self.errors.push(Problem {
+            path: path.into(),
+            message: message.into(),
+        });
+    }
+
+    fn finding(&mut self, path: impl Into<String>, message: impl Into<String>) {
+        self.findings.push(Problem {
+            path: path.into(),
+            message: message.into(),
+        });
+    }
+
+    /// Entries of a directory under the root, sorted by name, as
+    /// `(name, is_dir)`. Reports and returns nothing if it cannot be read.
+    fn entries(&mut self, rel: &str) -> Vec<(String, bool)> {
+        let dir = self.root.join(rel);
+        let shown = if rel.is_empty() { "." } else { rel };
+        let read = match fs::read_dir(&dir) {
+            Ok(read) => read,
+            Err(e) => {
+                self.error(shown, format!("cannot read directory: {e}"));
+                return Vec::new();
+            }
+        };
+        let mut out = Vec::new();
+        for entry in read {
+            match entry {
+                Ok(entry) => {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    // Follows symbolic links, so a linked file is read like any other.
+                    let is_dir = dir.join(&name).is_dir();
+                    out.push((name, is_dir));
+                }
+                Err(e) => self.error(shown, format!("cannot read directory: {e}")),
+            }
+        }
+        out.sort();
+        out
+    }
+
+    fn read(&mut self, rel: &str) -> Option<String> {
+        match fs::read(self.root.join(rel)) {
+            Ok(bytes) => match String::from_utf8(bytes) {
+                Ok(text) => Some(text),
+                Err(_) => {
+                    self.error(rel, "is not valid UTF-8");
+                    None
+                }
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                self.error(rel, "is missing");
+                None
+            }
+            Err(e) => {
+                self.error(rel, format!("cannot be read: {e}"));
+                None
+            }
+        }
+    }
+
+    fn parse_toml<T: DeserializeOwned>(&mut self, rel: &str, text: &str) -> Option<T> {
+        match toml::from_str(text) {
+            Ok(v) => Some(v),
+            Err(e) => {
+                let msg = e.to_string();
+                self.error(rel, format!("malformed TOML: {}", msg.trim()));
+                None
+            }
+        }
+    }
+
+    /// Reads an entity file: its front matter as `T`, and its body.
+    fn read_entity<T: DeserializeOwned>(&mut self, rel: &str) -> Option<(T, String)> {
+        let text = self.read(rel)?;
+        let (front, body) = match split_front_matter(&text) {
+            Ok(parts) => parts,
+            Err(e) => {
+                self.error(rel, format!("malformed entity file: {e}"));
+                return None;
+            }
+        };
+        let data = self.parse_toml(rel, front)?;
+        Some((data, body.to_string()))
+    }
+
+    fn load(&mut self) -> Option<World> {
+        if !self.root.is_dir() {
+            let shown = self.root.display().to_string();
+            self.error(shown, "is not a directory");
+            return None;
+        }
+
+        let world_file = self
+            .read("world.toml")
+            .and_then(|text| self.parse_toml::<WorldFile>("world.toml", &text));
+
+        for (name, _) in self.entries("") {
+            if !matches!(name.as_str(), "world.toml" | "areas" | "characters")
+                && !quietly_ignored(&name)
+            {
+                self.finding(name, "not read by this server");
+            }
+        }
+
+        let mut areas = BTreeMap::new();
+        let mut places = BTreeMap::new();
+        if self.root.join("areas").is_dir() {
+            for (slug, is_dir) in self.entries("areas") {
+                let rel = format!("areas/{slug}");
+                if !is_dir {
+                    if !quietly_ignored(&slug) {
+                        self.finding(rel, "not read by this server: only directories belong here");
+                    }
+                    continue;
+                }
+                if !is_slug(&slug) {
+                    self.error(rel, "an area's directory name must be lowercase letters, digits and single hyphens");
+                    continue;
+                }
+                self.load_area(&slug, &mut areas, &mut places);
+            }
+        }
+
+        let mut characters = BTreeMap::new();
+        if self.root.join("characters").is_dir() {
+            for (file, is_dir) in self.entries("characters") {
+                let rel = format!("characters/{file}");
+                let Some(slug) = self.entity_slug(&rel, &file, is_dir) else {
+                    continue;
+                };
+                if let Some((c, body)) = self.read_entity::<CharacterFile>(&rel) {
+                    let id = format!("characters/{slug}");
+                    if body.is_empty() {
+                        self.finding(&rel, "the description is empty");
+                    }
+                    if c.name.trim().is_empty() {
+                        self.error(&rel, "`name` is empty");
+                    }
+                    characters.insert(
+                        id.clone(),
+                        Character {
+                            id,
+                            name: c.name,
+                            description: body,
+                        },
+                    );
+                }
+            }
+        }
+        match characters.len() {
+            0 => self.error(
+                "characters",
+                "there is no played character (`characters/<slug>.md`)",
+            ),
+            1 => {}
+            n => {
+                let first = characters.keys().next().cloned().unwrap_or_default();
+                self.finding(
+                    "characters",
+                    format!("{n} played characters; this server attaches every session to the first, `{first}`"),
+                );
+            }
+        }
+
+        self.check_exits(&places);
+
+        let wf = world_file?;
+        if wf.format != FORMAT_VERSION {
+            self.error(
+                "world.toml",
+                format!(
+                    "`format` is {}, but this server reads format {FORMAT_VERSION}",
+                    wf.format
+                ),
+            );
+        }
+        if wf.clock_scale == 0 {
+            self.error("world.toml", "`clock_scale` must be at least 1");
+        }
+        if wf.start.is_empty() {
+            self.error("world.toml", "`start` names no start place");
+        }
+        for s in &wf.start {
+            if !places.contains_key(s) {
+                let msg = format!("start place `{s}` is not a place{}", hint(s));
+                self.error("world.toml", msg);
+            }
+        }
+        self.check_reachable(&wf.start, &places);
+
+        Some(World {
+            clock_scale: wf.clock_scale,
+            start: wf.start,
+            areas,
+            places,
+            characters,
+        })
+    }
+
+    /// The slug of an entity file named `file`, or `None` (with a finding or
+    /// error) if it is not one.
+    fn entity_slug(&mut self, rel: &str, file: &str, is_dir: bool) -> Option<String> {
+        let slug = file.strip_suffix(".md");
+        match slug {
+            Some(slug) if !is_dir => {
+                if is_slug(slug) {
+                    Some(slug.to_string())
+                } else {
+                    self.error(
+                        rel,
+                        "a file name must be lowercase letters, digits and single hyphens, then `.md`",
+                    );
+                    None
+                }
+            }
+            _ => {
+                if !quietly_ignored(file) {
+                    self.finding(rel, "not read by this server: only `.md` files belong here");
+                }
+                None
+            }
+        }
+    }
+
+    fn load_area(
+        &mut self,
+        slug: &str,
+        areas: &mut BTreeMap<String, Area>,
+        places: &mut BTreeMap<String, Place>,
+    ) {
+        let area_id = format!("areas/{slug}");
+        let area_toml = format!("{area_id}/area.toml");
+        if let Some(af) = self
+            .read(&area_toml)
+            .and_then(|t| self.parse_toml::<AreaFile>(&area_toml, &t))
+        {
+            if af.name.trim().is_empty() {
+                self.error(&area_toml, "`name` is empty");
+            }
+            areas.insert(
+                area_id.clone(),
+                Area {
+                    id: area_id.clone(),
+                    name: af.name,
+                },
+            );
+        }
+        for (name, _) in self.entries(&area_id) {
+            if !matches!(name.as_str(), "area.toml" | "places") && !quietly_ignored(&name) {
+                self.finding(format!("{area_id}/{name}"), "not read by this server");
+            }
+        }
+        let places_dir = format!("{area_id}/places");
+        if !self.root.join(&places_dir).is_dir() {
+            return;
+        }
+        for (file, is_dir) in self.entries(&places_dir) {
+            let rel = format!("{places_dir}/{file}");
+            let Some(place_slug) = self.entity_slug(&rel, &file, is_dir) else {
+                continue;
+            };
+            let Some((pf, body)) = self.read_entity::<PlaceFile>(&rel) else {
+                continue;
+            };
+            if pf.name.trim().is_empty() {
+                self.error(&rel, "`name` is empty");
+            }
+            if body.is_empty() {
+                self.finding(&rel, "the description is empty");
+            }
+            let id = format!("{places_dir}/{place_slug}");
+            places.insert(
+                id.clone(),
+                Place {
+                    id,
+                    area: area_id.clone(),
+                    name: pf.name,
+                    description: body,
+                    exits: pf
+                        .exits
+                        .into_iter()
+                        .map(|e| Exit {
+                            name: e.name,
+                            to: e.to,
+                            description: e.description,
+                        })
+                        .collect(),
+                },
+            );
+        }
+    }
+
+    fn check_exits(&mut self, places: &BTreeMap<String, Place>) {
+        for place in places.values() {
+            let rel = format!("{}.md", place.id);
+            if place.exits.is_empty() {
+                self.finding(&rel, "has no exits: whoever enters cannot leave");
+            }
+            let mut seen = BTreeSet::new();
+            for exit in &place.exits {
+                let name = exit.name.trim();
+                if name.is_empty() {
+                    self.error(&rel, "an exit has an empty `name`");
+                } else if !seen.insert(name.to_ascii_lowercase()) {
+                    self.error(&rel, format!("two exits are named `{name}`"));
+                }
+                if !places.contains_key(&exit.to) {
+                    self.error(
+                        &rel,
+                        format!(
+                            "exit `{name}` leads to `{}`, which is not a place{}",
+                            exit.to,
+                            hint(&exit.to)
+                        ),
+                    );
+                }
+            }
+        }
+    }
+
+    fn check_reachable(&mut self, start: &[String], places: &BTreeMap<String, Place>) {
+        let mut reached: BTreeSet<&str> = BTreeSet::new();
+        let mut queue: VecDeque<&str> = VecDeque::new();
+        for s in start {
+            if places.contains_key(s) && reached.insert(s) {
+                queue.push_back(s);
+            }
+        }
+        while let Some(id) = queue.pop_front() {
+            for exit in &places[id].exits {
+                if places.contains_key(&exit.to) && reached.insert(&exit.to) {
+                    queue.push_back(&exit.to);
+                }
+            }
+        }
+        for id in places.keys() {
+            if !reached.contains(id.as_str()) {
+                self.error(format!("{id}.md"), "cannot be reached from any start place");
+            }
+        }
+    }
+}
+
+/// A hint for a reference that is a path to a file rather than an identifier.
+fn hint(reference: &str) -> &'static str {
+    if reference.ends_with(".md") {
+        " (an identifier is the path without `.md`)"
+    } else {
+        ""
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// A temporary directory holding a world tree, removed on drop.
+    struct Tree(PathBuf);
+
+    impl Drop for Tree {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    impl Tree {
+        fn new(files: &[(&str, &str)]) -> Tree {
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "dd-content-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::SeqCst)
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            for (path, text) in files {
+                let p = dir.join(path);
+                fs::create_dir_all(p.parent().unwrap()).unwrap();
+                fs::write(p, text).unwrap();
+            }
+            fs::create_dir_all(&dir).unwrap();
+            Tree(dir)
+        }
+
+        /// The valid two-place world, with `changes` replacing or adding files
+        /// (an empty text removes the file).
+        fn valid_with(changes: &[(&str, &str)]) -> Tree {
+            let mut files: BTreeMap<&str, &str> = VALID.iter().copied().collect();
+            for (path, text) in changes {
+                if text.is_empty() {
+                    files.remove(path);
+                } else {
+                    files.insert(path, text);
+                }
+            }
+            Tree::new(&files.into_iter().collect::<Vec<_>>())
+        }
+    }
+
+    const FIRST: &str = "+++\nname = \"First\"\n[[exits]]\nname = \"east\"\nto = \"areas/a/places/second\"\n+++\nThe first place.\n";
+    const SECOND: &str = "+++\nname = \"Second\"\n[[exits]]\nname = \"west\"\nto = \"areas/a/places/first\"\n+++\nThe second place.\n";
+    const VALID: &[(&str, &str)] = &[
+        (
+            "world.toml",
+            "format = 1\nstart = [\"areas/a/places/first\"]\nclock_scale = 1\n",
+        ),
+        ("areas/a/area.toml", "name = \"A\"\n"),
+        ("areas/a/places/first.md", FIRST),
+        ("areas/a/places/second.md", SECOND),
+        (
+            "characters/walker.md",
+            "+++\nname = \"Walker\"\n+++\nSomeone.\n",
+        ),
+    ];
+
+    fn errors(tree: &Tree) -> Vec<String> {
+        let report = check(&tree.0);
+        assert!(report.world.is_none(), "a tree with errors must not load");
+        assert!(!report.errors.is_empty(), "expected errors");
+        report.errors.iter().map(|p| p.to_string()).collect()
+    }
+
+    fn has(errors: &[String], needle: &str) -> bool {
+        errors.iter().any(|e| e.contains(needle))
+    }
+
+    #[test]
+    fn valid_world_loads() {
+        let tree = Tree::valid_with(&[]);
+        let (world, findings) = World::load(&tree.0).unwrap();
+        assert!(findings.is_empty(), "{findings:?}");
+        assert_eq!(world.start, vec!["areas/a/places/first"]);
+        assert_eq!(world.clock_scale, 1);
+        let first = world.first_start();
+        assert_eq!(first.name, "First");
+        assert_eq!(first.description, "The first place.");
+        assert_eq!(first.area, "areas/a");
+        assert_eq!(first.exit(" EAST ").unwrap().to, "areas/a/places/second");
+        assert_eq!(world.played_character().id, "characters/walker");
+        assert_eq!(world.areas["areas/a"].name, "A");
+    }
+
+    #[test]
+    fn unresolved_exit_is_an_error() {
+        let bad = FIRST.replace("areas/a/places/second", "areas/a/places/nowhere");
+        let tree = Tree::valid_with(&[("areas/a/places/first.md", &bad)]);
+        let e = errors(&tree);
+        assert!(
+            has(
+                &e,
+                "areas/a/places/first.md: exit `east` leads to `areas/a/places/nowhere`, which is not a place"
+            ),
+            "{e:?}"
+        );
+        // The second place is now unreachable too, and that is reported as well.
+        assert!(
+            has(&e, "areas/a/places/second.md: cannot be reached"),
+            "{e:?}"
+        );
+    }
+
+    #[test]
+    fn exit_naming_a_file_gets_a_hint() {
+        let bad = FIRST.replace("places/second\"", "places/second.md\"");
+        let tree = Tree::valid_with(&[("areas/a/places/first.md", &bad)]);
+        assert!(has(&errors(&tree), "the path without `.md`"));
+    }
+
+    #[test]
+    fn malformed_toml_is_an_error() {
+        let tree = Tree::valid_with(&[("areas/a/places/second.md", "+++\nname = \n+++\nx\n")]);
+        assert!(has(
+            &errors(&tree),
+            "areas/a/places/second.md: malformed TOML"
+        ));
+    }
+
+    #[test]
+    fn missing_front_matter_is_an_error() {
+        let tree = Tree::valid_with(&[("areas/a/places/second.md", "Just prose.\n")]);
+        assert!(has(
+            &errors(&tree),
+            "areas/a/places/second.md: malformed entity file"
+        ));
+    }
+
+    #[test]
+    fn unknown_field_is_an_error() {
+        let bad = SECOND.replace("name = \"Second\"", "name = \"Second\"\ncolour = \"red\"");
+        let tree = Tree::valid_with(&[("areas/a/places/second.md", &bad)]);
+        assert!(has(&errors(&tree), "unknown field `colour`"));
+    }
+
+    #[test]
+    fn not_utf8_is_an_error() {
+        let tree = Tree::valid_with(&[]);
+        fs::write(tree.0.join("areas/a/places/second.md"), [0xff, 0xfe]).unwrap();
+        assert!(has(&errors(&tree), "second.md: is not valid UTF-8"));
+    }
+
+    #[test]
+    fn start_place_missing_is_an_error() {
+        let tree = Tree::valid_with(&[(
+            "world.toml",
+            "format = 1\nstart = [\"areas/a/places/gone\"]\nclock_scale = 1\n",
+        )]);
+        let e = errors(&tree);
+        assert!(
+            has(
+                &e,
+                "world.toml: start place `areas/a/places/gone` is not a place"
+            ),
+            "{e:?}"
+        );
+    }
+
+    #[test]
+    fn empty_start_is_an_error() {
+        let tree = Tree::valid_with(&[("world.toml", "format = 1\nstart = []\nclock_scale = 1\n")]);
+        assert!(has(
+            &errors(&tree),
+            "world.toml: `start` names no start place"
+        ));
+    }
+
+    #[test]
+    fn missing_world_toml_is_an_error() {
+        let tree = Tree::valid_with(&[("world.toml", "")]);
+        assert!(has(&errors(&tree), "world.toml: is missing"));
+    }
+
+    #[test]
+    fn wrong_format_and_zero_scale_are_errors() {
+        let tree = Tree::valid_with(&[(
+            "world.toml",
+            "format = 2\nstart = [\"areas/a/places/first\"]\nclock_scale = 0\n",
+        )]);
+        let e = errors(&tree);
+        assert!(has(&e, "`format` is 2"), "{e:?}");
+        assert!(has(&e, "`clock_scale` must be at least 1"), "{e:?}");
+    }
+
+    #[test]
+    fn unreachable_place_is_an_error() {
+        let island = "+++\nname = \"Island\"\n[[exits]]\nname = \"swim\"\nto = \"areas/a/places/first\"\n+++\nWater all round.\n";
+        let tree = Tree::valid_with(&[("areas/a/places/island.md", island)]);
+        let e = errors(&tree);
+        assert_eq!(
+            e,
+            vec!["areas/a/places/island.md: cannot be reached from any start place"]
+        );
+    }
+
+    #[test]
+    fn duplicate_exit_names_are_an_error() {
+        let bad = FIRST.replace(
+            "+++\nThe first",
+            "[[exits]]\nname = \"East\"\nto = \"areas/a/places/second\"\n+++\nThe first",
+        );
+        let tree = Tree::valid_with(&[("areas/a/places/first.md", &bad)]);
+        assert!(has(&errors(&tree), "two exits are named `East`"));
+    }
+
+    #[test]
+    fn area_without_area_toml_is_an_error() {
+        let tree = Tree::valid_with(&[("areas/a/area.toml", "")]);
+        assert!(has(&errors(&tree), "areas/a/area.toml: is missing"));
+    }
+
+    #[test]
+    fn bad_slug_is_an_error() {
+        let tree = Tree::valid_with(&[("areas/a/places/Big_Hall.md", SECOND)]);
+        assert!(has(
+            &errors(&tree),
+            "areas/a/places/Big_Hall.md: a file name must be"
+        ));
+    }
+
+    #[test]
+    fn no_character_is_an_error() {
+        let tree = Tree::valid_with(&[("characters/walker.md", "")]);
+        assert!(has(&errors(&tree), "there is no played character"));
+    }
+
+    #[test]
+    fn findings_do_not_stop_loading() {
+        let blank = "+++\nname = \"Second\"\n+++\n";
+        let tree = Tree::valid_with(&[
+            ("areas/a/places/second.md", blank),
+            (
+                "characters/other.md",
+                "+++\nname = \"Other\"\n+++\nAnother.\n",
+            ),
+            ("notes.txt", "scribbles"),
+            ("README.md", "a readme is not mentioned"),
+        ]);
+        let report = check(&tree.0);
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert!(report.world.is_some());
+        let f: Vec<String> = report.findings.iter().map(|p| p.to_string()).collect();
+        assert!(
+            has(&f, "areas/a/places/second.md: the description is empty"),
+            "{f:?}"
+        );
+        assert!(has(&f, "areas/a/places/second.md: has no exits"), "{f:?}");
+        assert!(has(&f, "2 played characters"), "{f:?}");
+        assert!(has(&f, "notes.txt: not read by this server"), "{f:?}");
+        assert!(!has(&f, "README"), "{f:?}");
+    }
+
+    #[test]
+    fn every_error_is_reported_not_just_the_first() {
+        let bad = FIRST.replace("areas/a/places/second", "areas/a/places/nowhere");
+        let tree = Tree::valid_with(&[
+            ("areas/a/places/first.md", &bad),
+            ("characters/walker.md", ""),
+        ]);
+        let e = errors(&tree);
+        assert!(has(&e, "nowhere"), "{e:?}");
+        assert!(has(&e, "no played character"), "{e:?}");
+    }
+}
