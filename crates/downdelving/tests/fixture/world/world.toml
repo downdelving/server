@@ -1,0 +1,4 @@
+# Test fixture: not canon. Two places with an exit each way, one character.
+format = 1
+start = ["areas/test/places/first"]
+clock_scale = 1

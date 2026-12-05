@@ -1,0 +1,278 @@
+//! Helpers for driving the real binary: a scratch directory with a copy of the
+//! fixture world, a server process, and a `connect` process spoken to as an
+//! MCP client would.
+
+#![allow(dead_code)]
+
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::mpsc::{Receiver, channel};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+
+pub const TIMEOUT: Duration = Duration::from_secs(15);
+
+pub fn bin() -> &'static str {
+    env!("CARGO_BIN_EXE_downdelving")
+}
+
+/// Polls `cond` until it holds, or panics after [`TIMEOUT`].
+pub fn wait_for(what: &str, mut cond: impl FnMut() -> bool) {
+    let deadline = Instant::now() + TIMEOUT;
+    while !cond() {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn copy_tree(from: &Path, to: &Path) {
+    fs::create_dir_all(to).unwrap();
+    for entry in fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_tree(&entry.path(), &target);
+        } else {
+            fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
+
+/// A temporary directory holding `world/` (a copy of the fixture), an empty
+/// `data/`, and `server.log` (the servers' standard error). Removed on drop.
+pub struct Scratch {
+    pub root: PathBuf,
+}
+
+impl Scratch {
+    pub fn new(tag: &str) -> Scratch {
+        // Short, because a Unix socket's path is limited to about 100 bytes.
+        let root = std::env::temp_dir().join(format!("dd-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixture/world");
+        copy_tree(&fixture, &root.join("world"));
+        fs::create_dir_all(root.join("data")).unwrap();
+        Scratch { root }
+    }
+
+    pub fn world(&self) -> PathBuf {
+        self.root.join("world")
+    }
+
+    pub fn data(&self) -> PathBuf {
+        self.root.join("data")
+    }
+
+    pub fn socket(&self) -> PathBuf {
+        self.data().join("door/world.sock")
+    }
+
+    pub fn server_log(&self) -> String {
+        fs::read_to_string(self.root.join("server.log")).unwrap_or_default()
+    }
+
+    /// Rewrites a file of the world copy by replacing `from` with `to`.
+    pub fn edit_world(&self, rel: &str, from: &str, to: &str) {
+        let path = self.world().join(rel);
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains(from), "{rel} does not contain {from:?}");
+        fs::write(&path, text.replace(from, to)).unwrap();
+    }
+
+    /// Entries of the use log, parsed.
+    pub fn use_log(&self) -> Vec<Value> {
+        fs::read_to_string(self.data().join("use.log"))
+            .unwrap_or_default()
+            .lines()
+            .map(|l| serde_json::from_str(l).expect("each use log line is JSON"))
+            .collect()
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+/// A running `serve`. Killed on drop.
+pub struct Server {
+    pub child: Child,
+}
+
+impl Server {
+    /// Starts a server and waits until its door accepts connections.
+    pub fn start(s: &Scratch) -> Server {
+        let mut child = Server::spawn(s);
+        let socket = s.socket();
+        wait_for("the server's door", || {
+            if let Ok(Some(status)) = child.try_wait() {
+                panic!("server exited with {status}:\n{}", s.server_log());
+            }
+            UnixStream::connect(&socket).is_ok()
+        });
+        Server { child }
+    }
+
+    /// Spawns `serve` without waiting for it.
+    pub fn spawn(s: &Scratch) -> Child {
+        let log = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(s.root.join("server.log"))
+            .unwrap();
+        Command::new(bin())
+            .arg("serve")
+            .arg("--world")
+            .arg(s.world())
+            .arg("--data")
+            .arg(s.data())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(log)
+            .spawn()
+            .unwrap()
+    }
+
+    pub fn signal(&self, sig: &str) {
+        let status = Command::new("kill")
+            .arg(format!("-{sig}"))
+            .arg(self.child.id().to_string())
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+
+    /// Kills the server without warning (SIGKILL) and reaps it.
+    pub fn kill(&mut self) {
+        self.child.kill().unwrap();
+        self.child.wait().unwrap();
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// A `connect` process, spoken to over its standard input and output.
+pub struct Client {
+    pub child: Child,
+    stdin: ChildStdin,
+    lines: Receiver<String>,
+    next_id: u64,
+}
+
+impl Client {
+    pub fn start(s: &Scratch) -> Client {
+        let mut child = Command::new(bin())
+            .arg("connect")
+            .arg("--data")
+            .arg(s.data())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .unwrap();
+        let stdin = child.stdin.take().unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let (tx, lines) = channel();
+        thread::spawn(move || {
+            for line in BufReader::new(stdout).lines() {
+                let Ok(line) = line else { break };
+                if tx.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        Client {
+            child,
+            stdin,
+            lines,
+            next_id: 1,
+        }
+    }
+
+    pub fn send_line(&mut self, line: &str) {
+        writeln!(self.stdin, "{line}").unwrap();
+        self.stdin.flush().unwrap();
+    }
+
+    /// The next line `connect` writes, parsed.
+    pub fn recv(&mut self) -> Value {
+        let line = self
+            .lines
+            .recv_timeout(TIMEOUT)
+            .expect("connect did not answer in time");
+        serde_json::from_str(&line).unwrap_or_else(|e| panic!("not JSON ({e}): {line}"))
+    }
+
+    /// No line arrives within a short wait.
+    pub fn assert_silent(&mut self) {
+        assert!(
+            self.lines.recv_timeout(Duration::from_millis(300)).is_err(),
+            "expected no reply"
+        );
+    }
+
+    pub fn request(&mut self, method: &str, params: Value) -> Value {
+        let id = self.next_id;
+        self.next_id += 1;
+        let msg = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
+        self.send_line(&msg.to_string());
+        let reply = self.recv();
+        assert_eq!(reply["id"], json!(id), "reply out of step: {reply}");
+        reply
+    }
+
+    pub fn initialize(&mut self) {
+        let r = self.request(
+            "initialize",
+            json!({
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": { "name": "test", "version": "0" }
+            }),
+        );
+        assert_eq!(r["result"]["serverInfo"]["name"], "downdelving", "{r}");
+        self.send_line(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#);
+    }
+
+    /// Calls a tool; returns its text and whether it is an error. Panics on a
+    /// JSON-RPC error.
+    pub fn call(&mut self, tool: &str, arguments: Value) -> (String, bool) {
+        let r = self.request(
+            "tools/call",
+            json!({ "name": tool, "arguments": arguments }),
+        );
+        let result = r
+            .get("result")
+            .unwrap_or_else(|| panic!("tools/call failed: {r}"));
+        let text = result["content"][0]["text"].as_str().unwrap().to_string();
+        (text, result["isError"].as_bool().unwrap())
+    }
+
+    pub fn look(&mut self) -> String {
+        let (text, is_error) = self.call("look", json!({}));
+        assert!(!is_error, "look failed: {text}");
+        text
+    }
+
+    pub fn is_running(&mut self) -> bool {
+        self.child.try_wait().unwrap().is_none()
+    }
+}
+
+impl Drop for Client {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
