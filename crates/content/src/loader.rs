@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use serde::de::DeserializeOwned;
@@ -11,6 +12,24 @@ use crate::format::{
     AreaFile, CharacterFile, FORMAT_VERSION, PlaceFile, WorldFile, is_slug, split_front_matter,
 };
 use crate::{Area, Character, Exit, Place, World};
+
+/// The largest file the loader reads, in bytes. A larger one is an error and
+/// is not read past this size.
+pub const MAX_FILE_BYTES: u64 = 1 << 20;
+
+/// Said of anything in the tree that is a symbolic link.
+const LINK: &str =
+    "is a symbolic link; links are not allowed in a world tree, and it was not followed";
+/// Said of anything in the tree that is neither a regular file nor a directory.
+const NOT_FILE: &str =
+    "is neither a regular file nor a directory (a FIFO, socket or device); it was not opened";
+
+/// What a directory entry is, for the two kinds the loader will look inside.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Kind {
+    File,
+    Dir,
+}
 
 /// One error or finding, against the file it concerns (a path relative to the
 /// tree's root, with `/` separators).
@@ -36,8 +55,16 @@ pub struct Report {
 
 /// Reads the tree at `root` and validates it.
 ///
-/// Errors: a file that is missing, unreadable or malformed (including an
-/// unknown field or a bad slug); an exit whose destination is not a place; two
+/// Only regular files and directories are read. Anywhere in the tree, a
+/// symbolic link, or anything else that is not a regular file or a directory
+/// (a FIFO, socket or device), is an error naming its path; it is neither
+/// followed nor opened, so nothing outside the tree is ever read or quoted, and
+/// nothing can block the loader. Only the root itself, which the operator
+/// names, may be a link. A file larger than [`MAX_FILE_BYTES`] is an error.
+///
+/// Errors: such an entry; a file that is missing, unreadable, too large or
+/// malformed (including an unknown field or a bad slug); an exit name with
+/// space at either end; an exit whose destination is not a place; two
 /// exits of one place with the same name; a start place that is missing or not
 /// a place; a place that cannot be reached from any start place; no played
 /// character; a format version or clock scale this server cannot use.
@@ -77,10 +104,15 @@ fn quietly_ignored(name: &str) -> bool {
 
 impl Loader {
     fn error(&mut self, path: impl Into<String>, message: impl Into<String>) {
-        self.errors.push(Problem {
+        let p = Problem {
             path: path.into(),
             message: message.into(),
-        });
+        };
+        // A link or special file can be met twice: listed, then asked for by
+        // name (`world.toml`, `area.toml`). Say it once.
+        if !self.errors.contains(&p) {
+            self.errors.push(p);
+        }
     }
 
     fn finding(&mut self, path: impl Into<String>, message: impl Into<String>) {
@@ -90,9 +122,10 @@ impl Loader {
         });
     }
 
-    /// Entries of a directory under the root, sorted by name, as
-    /// `(name, is_dir)`. Reports and returns nothing if it cannot be read.
-    fn entries(&mut self, rel: &str) -> Vec<(String, bool)> {
+    /// Regular files and directories in a directory under the root, sorted by
+    /// name. Links and special files are reported as errors and left out.
+    /// Entries are classified without following links.
+    fn entries(&mut self, rel: &str) -> Vec<(String, Kind)> {
         let dir = self.root.join(rel);
         let shown = if rel.is_empty() { "." } else { rel };
         let read = match fs::read_dir(&dir) {
@@ -104,35 +137,77 @@ impl Loader {
         };
         let mut out = Vec::new();
         for entry in read {
-            match entry {
-                Ok(entry) => {
-                    let name = entry.file_name().to_string_lossy().into_owned();
-                    // Follows symbolic links, so a linked file is read like any other.
-                    let is_dir = dir.join(&name).is_dir();
-                    out.push((name, is_dir));
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(e) => {
+                    self.error(shown, format!("cannot read directory: {e}"));
+                    continue;
                 }
-                Err(e) => self.error(shown, format!("cannot read directory: {e}")),
+            };
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let path = if rel.is_empty() {
+                name.clone()
+            } else {
+                format!("{rel}/{name}")
+            };
+            // `DirEntry::file_type` does not follow links.
+            match entry.file_type() {
+                Ok(t) if t.is_symlink() => self.error(path, LINK),
+                Ok(t) if t.is_dir() => out.push((name, Kind::Dir)),
+                Ok(t) if t.is_file() => out.push((name, Kind::File)),
+                Ok(_) => self.error(path, NOT_FILE),
+                Err(e) => self.error(path, format!("cannot be inspected: {e}")),
             }
         }
         out.sort();
         out
     }
 
+    /// Reads a regular file under the root, without following a link and
+    /// without opening anything else.
     fn read(&mut self, rel: &str) -> Option<String> {
-        match fs::read(self.root.join(rel)) {
-            Ok(bytes) => match String::from_utf8(bytes) {
-                Ok(text) => Some(text),
-                Err(_) => {
-                    self.error(rel, "is not valid UTF-8");
-                    None
-                }
-            },
+        let path = self.root.join(rel);
+        match fs::symlink_metadata(&path) {
+            Ok(m) if m.file_type().is_symlink() => {
+                self.error(rel, LINK);
+                return None;
+            }
+            Ok(m) if !m.is_file() => {
+                self.error(rel, NOT_FILE);
+                return None;
+            }
+            Ok(_) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 self.error(rel, "is missing");
-                None
+                return None;
             }
             Err(e) => {
-                self.error(rel, format!("cannot be read: {e}"));
+                self.error(rel, format!("cannot be inspected: {e}"));
+                return None;
+            }
+        }
+        // The tree could change between the look above and the open below;
+        // the world tree is a checkout nobody edits under a running load, so
+        // this is not guarded further than checking what was opened.
+        let mut bytes = Vec::new();
+        let result = fs::File::open(&path).and_then(|f| {
+            if !f.metadata()?.is_file() {
+                return Err(std::io::Error::other("changed while being read"));
+            }
+            f.take(MAX_FILE_BYTES + 1).read_to_end(&mut bytes)
+        });
+        if let Err(e) = result {
+            self.error(rel, format!("cannot be read: {e}"));
+            return None;
+        }
+        if bytes.len() as u64 > MAX_FILE_BYTES {
+            self.error(rel, format!("is larger than {MAX_FILE_BYTES} bytes"));
+            return None;
+        }
+        match String::from_utf8(bytes) {
+            Ok(text) => Some(text),
+            Err(_) => {
+                self.error(rel, "is not valid UTF-8");
                 None
             }
         }
@@ -164,6 +239,7 @@ impl Loader {
     }
 
     fn load(&mut self) -> Option<World> {
+        // The root is the one path that may be a link: the operator names it.
         if !self.root.is_dir() {
             let shown = self.root.display().to_string();
             self.error(shown, "is not a directory");
@@ -174,20 +250,21 @@ impl Loader {
             .read("world.toml")
             .and_then(|text| self.parse_toml::<WorldFile>("world.toml", &text));
 
-        for (name, _) in self.entries("") {
+        let top = self.entries("");
+        for (name, _) in &top {
             if !matches!(name.as_str(), "world.toml" | "areas" | "characters")
-                && !quietly_ignored(&name)
+                && !quietly_ignored(name)
             {
-                self.finding(name, "not read by this server");
+                self.finding(name.clone(), "not read by this server");
             }
         }
 
         let mut areas = BTreeMap::new();
         let mut places = BTreeMap::new();
-        if self.root.join("areas").is_dir() {
-            for (slug, is_dir) in self.entries("areas") {
+        if self.is_dir_in(&top, "", "areas") {
+            for (slug, kind) in self.entries("areas") {
                 let rel = format!("areas/{slug}");
-                if !is_dir {
+                if kind != Kind::Dir {
                     if !quietly_ignored(&slug) {
                         self.finding(rel, "not read by this server: only directories belong here");
                     }
@@ -202,10 +279,10 @@ impl Loader {
         }
 
         let mut characters = BTreeMap::new();
-        if self.root.join("characters").is_dir() {
-            for (file, is_dir) in self.entries("characters") {
+        if self.is_dir_in(&top, "", "characters") {
+            for (file, kind) in self.entries("characters") {
                 let rel = format!("characters/{file}");
-                let Some(slug) = self.entity_slug(&rel, &file, is_dir) else {
+                let Some(slug) = self.entity_slug(&rel, &file, kind) else {
                     continue;
                 };
                 if let Some((c, body)) = self.read_entity::<CharacterFile>(&rel) {
@@ -279,10 +356,10 @@ impl Loader {
 
     /// The slug of an entity file named `file`, or `None` (with a finding or
     /// error) if it is not one.
-    fn entity_slug(&mut self, rel: &str, file: &str, is_dir: bool) -> Option<String> {
+    fn entity_slug(&mut self, rel: &str, file: &str, kind: Kind) -> Option<String> {
         let slug = file.strip_suffix(".md");
         match slug {
-            Some(slug) if !is_dir => {
+            Some(slug) if kind == Kind::File => {
                 if is_slug(slug) {
                     Some(slug.to_string())
                 } else {
@@ -299,6 +376,24 @@ impl Loader {
                 }
                 None
             }
+        }
+    }
+
+    /// Whether `name` is listed in `listed` (the entries of `parent`) as a
+    /// directory. Listed as a regular file, it is an error.
+    fn is_dir_in(&mut self, listed: &[(String, Kind)], parent: &str, name: &str) -> bool {
+        match listed.iter().find(|(n, _)| n == name).map(|(_, k)| *k) {
+            Some(Kind::Dir) => true,
+            Some(Kind::File) => {
+                let rel = if parent.is_empty() {
+                    name.to_string()
+                } else {
+                    format!("{parent}/{name}")
+                };
+                self.error(rel, "should be a directory");
+                false
+            }
+            None => false,
         }
     }
 
@@ -325,18 +420,19 @@ impl Loader {
                 },
             );
         }
-        for (name, _) in self.entries(&area_id) {
-            if !matches!(name.as_str(), "area.toml" | "places") && !quietly_ignored(&name) {
+        let listed = self.entries(&area_id);
+        for (name, _) in &listed {
+            if !matches!(name.as_str(), "area.toml" | "places") && !quietly_ignored(name) {
                 self.finding(format!("{area_id}/{name}"), "not read by this server");
             }
         }
-        let places_dir = format!("{area_id}/places");
-        if !self.root.join(&places_dir).is_dir() {
+        if !self.is_dir_in(&listed, &area_id, "places") {
             return;
         }
-        for (file, is_dir) in self.entries(&places_dir) {
+        let places_dir = format!("{area_id}/places");
+        for (file, kind) in self.entries(&places_dir) {
             let rel = format!("{places_dir}/{file}");
-            let Some(place_slug) = self.entity_slug(&rel, &file, is_dir) else {
+            let Some(place_slug) = self.entity_slug(&rel, &file, kind) else {
                 continue;
             };
             let Some((pf, body)) = self.read_entity::<PlaceFile>(&rel) else {
@@ -381,6 +477,11 @@ impl Loader {
                 let name = exit.name.trim();
                 if name.is_empty() {
                     self.error(&rel, "an exit has an empty `name`");
+                } else if name != exit.name {
+                    self.error(
+                        &rel,
+                        format!("exit name `{}` has space at either end", exit.name),
+                    );
                 } else if !seen.insert(name.to_ascii_lowercase()) {
                     self.error(&rel, format!("two exits are named `{name}`"));
                 }
@@ -698,5 +799,124 @@ mod tests {
         let e = errors(&tree);
         assert!(has(&e, "nowhere"), "{e:?}");
         assert!(has(&e, "no played character"), "{e:?}");
+    }
+
+    /// A file outside every tree, holding a line that must never be printed.
+    struct Outside(PathBuf);
+
+    impl Outside {
+        fn new(name: &str, text: &str) -> Outside {
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "dd-outside-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::SeqCst)
+            ));
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join(name), text).unwrap();
+            Outside(dir)
+        }
+    }
+
+    impl Drop for Outside {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Runs `check` on another thread, failing if it does not finish quickly.
+    fn check_quickly(root: &Path) -> Report {
+        let root = root.to_path_buf();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(check(&root));
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(5))
+            .expect("check did not finish: it is blocked on something in the tree")
+    }
+
+    fn errors_quickly(tree: &Tree) -> Vec<String> {
+        let report = check_quickly(&tree.0);
+        assert!(report.world.is_none(), "a tree with errors must not load");
+        report.errors.iter().map(|p| p.to_string()).collect()
+    }
+
+    const THIRD: &str = "+++\nname = \"Third\"\n[[exits]]\nname = \"back\"\nto = \"areas/a/places/first\"\n+++\nOUTSIDE-TEXT\n";
+
+    #[test]
+    fn a_symlinked_place_is_an_error_and_is_not_read() {
+        let outside = Outside::new("third.md", THIRD);
+        let first = FIRST.replace(
+            "+++\nThe first",
+            "[[exits]]\nname = \"north\"\nto = \"areas/a/places/third\"\n+++\nThe first",
+        );
+        let tree = Tree::valid_with(&[("areas/a/places/first.md", &first)]);
+        std::os::unix::fs::symlink(
+            outside.0.join("third.md"),
+            tree.0.join("areas/a/places/third.md"),
+        )
+        .unwrap();
+        let e = errors_quickly(&tree);
+        assert!(
+            has(&e, "areas/a/places/third.md: is a symbolic link"),
+            "{e:?}"
+        );
+        assert!(!has(&e, "OUTSIDE-TEXT"), "{e:?}");
+    }
+
+    #[test]
+    fn a_symlinked_area_is_an_error() {
+        let outside = Outside::new("area.toml", "name = \"Elsewhere\"\n");
+        let tree = Tree::valid_with(&[]);
+        std::os::unix::fs::symlink(&outside.0, tree.0.join("areas/linked")).unwrap();
+        let e = errors_quickly(&tree);
+        assert!(has(&e, "areas/linked: is a symbolic link"), "{e:?}");
+    }
+
+    #[test]
+    fn a_symlinked_world_toml_is_an_error_and_its_target_is_never_quoted() {
+        let outside = Outside::new("passwd", "root:x:0:0:SECRETLINE\n");
+        let tree = Tree::valid_with(&[("world.toml", "")]);
+        std::os::unix::fs::symlink(outside.0.join("passwd"), tree.0.join("world.toml")).unwrap();
+        let e = errors_quickly(&tree);
+        assert!(has(&e, "world.toml: is a symbolic link"), "{e:?}");
+        assert!(!has(&e, "SECRETLINE"), "{e:?}");
+    }
+
+    #[test]
+    fn a_fifo_is_an_error_and_does_not_block() {
+        let tree = Tree::valid_with(&[]);
+        let fifo = tree.0.join("areas/a/places/pipe.md");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let e = errors_quickly(&tree);
+        assert!(
+            has(
+                &e,
+                "areas/a/places/pipe.md: is neither a regular file nor a directory"
+            ),
+            "{e:?}"
+        );
+    }
+
+    #[test]
+    fn an_oversized_file_is_an_error() {
+        let big = format!("{SECOND}{}", "x".repeat(MAX_FILE_BYTES as usize));
+        let tree = Tree::valid_with(&[("areas/a/places/second.md", &big)]);
+        let e = errors_quickly(&tree);
+        assert!(has(&e, "areas/a/places/second.md: is larger than"), "{e:?}");
+    }
+
+    #[test]
+    fn an_exit_name_with_surrounding_space_is_an_error() {
+        let bad = FIRST.replace("name = \"east\"", "name = \" east \"");
+        let tree = Tree::valid_with(&[("areas/a/places/first.md", &bad)]);
+        assert!(has(
+            &errors(&tree),
+            "exit name ` east ` has space at either end"
+        ));
     }
 }
