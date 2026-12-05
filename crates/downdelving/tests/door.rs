@@ -23,8 +23,14 @@ fn socket_modes_and_use_log() {
 
     let mut c = Client::start(&s);
     c.initialize();
-    // Starting the server, and the probe that waits for it, are not uses.
-    assert!(s.use_log().is_empty());
+    // Before any tool call: the run's start, and connections (the harness's
+    // probe and this client) as they open and close.
+    let events: Vec<_> = s.use_log().iter().map(|e| e["event"].clone()).collect();
+    assert_eq!(events[0], "start");
+    assert!(
+        events[1..].iter().all(|e| e == "open" || e == "close"),
+        "{events:?}"
+    );
 
     c.look();
     let (text, is_error) = c.call("go", json!({ "exit": "up" }));
@@ -41,14 +47,23 @@ fn socket_modes_and_use_log() {
     assert_eq!(r["error"]["code"], -32602, "{r}");
 
     let log = s.use_log();
-    assert_eq!(log.len(), 5, "{log:?}");
-    let summary: Vec<_> = log
+    // Each call is recorded, then its outcome, in that order.
+    let calls: Vec<_> = log.iter().filter(|e| e["event"] == "call").collect();
+    let outcomes: Vec<_> = log.iter().filter(|e| e["event"] == "outcome").collect();
+    assert_eq!((calls.len(), outcomes.len()), (5, 5), "{log:?}");
+    for (c, o) in calls.iter().zip(&outcomes) {
+        assert_eq!(c["call"], o["call"]);
+        let at = |e: &serde_json::Value| log.iter().position(|x| x == e).unwrap();
+        assert!(at(c) < at(o));
+    }
+    let summary: Vec<_> = calls
         .iter()
-        .map(|e| {
+        .zip(&outcomes)
+        .map(|(c, o)| {
             (
-                e["tool"].clone(),
-                e["arguments"].clone(),
-                e["outcome"].clone(),
+                c["tool"].clone(),
+                c["arguments"].clone(),
+                o["outcome"].clone(),
             )
         })
         .collect();
@@ -65,7 +80,7 @@ fn socket_modes_and_use_log() {
     for e in &log {
         let time = e["time"].as_str().unwrap();
         assert!(time.len() == 24 && time.ends_with('Z'), "{time}");
-        assert!(e["session"].as_u64().is_some());
+        assert!(e["run"].is_string());
     }
     let mode = fs::metadata(s.data().join("use.log"))
         .unwrap()
@@ -158,6 +173,7 @@ fn two_connects_at_once_play_the_same_character() {
     let sessions: std::collections::BTreeSet<u64> = s
         .use_log()
         .iter()
+        .filter(|e| e["event"] == "call")
         .map(|e| e["session"].as_u64().unwrap())
         .collect();
     assert_eq!(sessions.len(), 2, "two sessions, one per connect");

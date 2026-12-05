@@ -5,8 +5,9 @@
 //! authentication, because RFD 0008 has decided none. What stands in for it is
 //! the file system: the socket is `<data>/door/world.sock`, mode 0600, in a
 //! directory of mode 0700, so only processes of the user who owns them (and
-//! the superuser) can reach it. Every tool call is written to the use log
-//! ([`crate::uselog`]). It is the server's only listener: there is no TCP and
+//! the superuser) can reach it. Every use (each connection, and each tool
+//! call before it is carried out) is written to the use log
+//! ([`crate::uselog`]), and a log that cannot be written shuts the door. It is the server's only listener: there is no TCP and
 //! no HTTP.
 //!
 //! Each connection is one session, attached to the played character. A
@@ -98,10 +99,17 @@ pub fn bind(data: &Path) -> Result<UnixListener, String> {
 }
 
 /// Serves one connection as one session until the client closes it.
+///
+/// The connection is a use: its opening and closing are logged. If the
+/// opening cannot be logged, the connection is closed at once.
 pub async fn serve_connection(stream: UnixStream, world: WorldHandle, log: Arc<UseLog>) {
     let Ok(session) = world.open().await else {
         return;
     };
+    if log.open_session(session).is_err() {
+        world.close(session).await;
+        return;
+    }
     let (read, mut write) = stream.into_split();
     let mut reader = BufReader::new(read);
     let mut buf = Vec::new();
@@ -116,12 +124,9 @@ pub async fn serve_connection(stream: UnixStream, world: WorldHandle, log: Arc<U
             Ok(_) => {}
         }
         let too_long = buf.len() > MAX_LINE;
-        let (reply, close) = if too_long {
+        let reply = if too_long {
             let msg = format!("a line may be at most {MAX_LINE} bytes; closing");
-            (
-                Some(mcp::error(Value::Null, mcp::INVALID_REQUEST, &msg)),
-                true,
-            )
+            Some(mcp::error(Value::Null, mcp::INVALID_REQUEST, &msg))
         } else {
             let incoming = match std::str::from_utf8(&buf) {
                 Ok(line) => mcp::classify(line),
@@ -140,100 +145,221 @@ pub async fn serve_connection(stream: UnixStream, world: WorldHandle, log: Arc<U
                 break;
             }
         }
-        if close {
+        if too_long {
             break;
         }
     }
     world.close(session).await;
+    let _ = log.close_session(session);
 }
 
-/// The reply to one line, if it gets one, and whether to close the
-/// connection after it.
+/// The reply to one line, if it gets one.
 async fn respond(
     incoming: Incoming,
     session: SessionId,
     world: &WorldHandle,
     log: &UseLog,
-) -> (Option<Value>, bool) {
+) -> Option<Value> {
     let (id, method, params) = match incoming {
-        Incoming::Blank | Incoming::Notification | Incoming::Response => return (None, false),
-        Incoming::Invalid { id, code, message } => {
-            return (Some(mcp::error(id, code, &message)), false);
-        }
+        Incoming::Blank | Incoming::Notification | Incoming::Response => return None,
+        Incoming::Invalid { id, code, message } => return Some(mcp::error(id, code, &message)),
         Incoming::Request { id, method, params } => (id, method, params),
     };
-    let reply = match method.as_str() {
+    Some(match method.as_str() {
         "initialize" => mcp::result(id, mcp::initialize_result(&params)),
         "ping" => mcp::result(id, json!({})),
         "tools/list" => mcp::result(id, json!({ "tools": mcp::tool_definitions() })),
-        "tools/call" => return call_tool(id, &params, session, world, log).await,
+        "tools/call" => call_tool(id, &params, session, world, log).await,
         other => mcp::error(
             id,
             mcp::METHOD_NOT_FOUND,
             &format!("method `{other}` is not supported"),
         ),
-    };
-    (Some(reply), false)
+    })
 }
 
-/// Carries out one `tools/call` and logs it before replying. If the log
-/// cannot be written, the reply says so and the connection is closed, so that
-/// no further use goes unlogged.
+/// Carries out one `tools/call`.
+///
+/// The call is recorded in the use log, and the record flushed to disk,
+/// before anything is handed to the world loop; if that fails, or the log is
+/// already broken, the call is refused and nothing is done. Its outcome is
+/// recorded after. If only the outcome cannot be recorded, the call (which is
+/// logged) is answered as usual, and the broken log refuses every call after
+/// it, on every connection, until the server is restarted.
 async fn call_tool(
     id: Value,
     params: &Value,
     session: SessionId,
     world: &WorldHandle,
     log: &UseLog,
-) -> (Option<Value>, bool) {
+) -> Value {
     let tool = params.get("name").cloned().unwrap_or(Value::Null);
     let arguments = params.get("arguments").cloned().unwrap_or(Value::Null);
+
+    let call = match log.call(session, &tool, &arguments) {
+        Ok(call) => call,
+        Err(why) => {
+            let msg = format!(
+                "refused, and nothing was done: {why}, so the door takes no tool calls until the server is restarted with a writable use log"
+            );
+            return mcp::error(id, mcp::INTERNAL_ERROR, &msg);
+        }
+    };
 
     let (outcome, detail, reply) = match mcp::parse_tool_call(params) {
         Err(CallError::BadParams(m) | CallError::UnknownTool(m)) => (
             "invalid",
             Some(m.clone()),
-            mcp::error(id.clone(), mcp::INVALID_PARAMS, &m),
+            mcp::error(id, mcp::INVALID_PARAMS, &m),
         ),
         Err(CallError::BadArguments(m)) => (
             "invalid",
             Some(m.clone()),
-            mcp::result(id.clone(), mcp::tool_text(&m, true)),
+            mcp::result(id, mcp::tool_text(&m, true)),
         ),
-        Ok(call) => {
-            let r = match &call {
+        Ok(parsed) => {
+            let r = match &parsed {
                 ToolCall::Look => world.look(session).await,
                 ToolCall::Go { exit } => world.go(session, exit).await,
             };
             match r {
-                Ok(Outcome::Done(text)) => (
-                    "done",
-                    None,
-                    mcp::result(id.clone(), mcp::tool_text(&text, false)),
-                ),
+                Ok(Outcome::Done(text)) => {
+                    ("done", None, mcp::result(id, mcp::tool_text(&text, false)))
+                }
                 Ok(Outcome::Refused(text)) => (
                     "refused",
                     Some(text.clone()),
-                    mcp::result(id.clone(), mcp::tool_text(&text, true)),
+                    mcp::result(id, mcp::tool_text(&text, true)),
                 ),
                 Err(f) => {
                     let text = format!("The world could not do that, and nothing changed: {f}");
                     (
                         "failed",
                         Some(f.0),
-                        mcp::result(id.clone(), mcp::tool_text(&text, true)),
+                        mcp::result(id, mcp::tool_text(&text, true)),
                     )
                 }
             }
         }
     };
+    // A failure here breaks the log, which refuses every later call; this
+    // call is already recorded.
+    let _ = log.outcome(session, call, &tool, outcome, detail.as_deref());
+    reply
+}
 
-    if let Err(e) = log.append(session, &tool, &arguments, outcome, detail.as_deref()) {
-        eprintln!("downdelving: the use log could not be written ({e}); closing session {session}");
-        let msg = format!(
-            "the use log could not be written, so this session is closed; the call's outcome was: {outcome}"
-        );
-        return (Some(mcp::error(id, mcp::INTERNAL_ERROR, &msg)), true);
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::uselog::Sink;
+    use downdelving_content::World;
+    use downdelving_store::SqliteStore;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// A log sink that accepts `ok` appends and fails every one after.
+    struct Failing {
+        ok: Arc<AtomicUsize>,
+        lines: Arc<Mutex<Vec<String>>>,
     }
-    (Some(reply), false)
+
+    impl Sink for Failing {
+        fn append(&mut self, line: &[u8]) -> io::Result<()> {
+            if self.ok.load(Ordering::SeqCst) == 0 {
+                return Err(io::Error::other("disk full"));
+            }
+            self.ok.fetch_sub(1, Ordering::SeqCst);
+            self.lines
+                .lock()
+                .unwrap()
+                .push(String::from_utf8_lossy(line).into_owned());
+            Ok(())
+        }
+    }
+
+    struct Fixture {
+        world: WorldHandle,
+        log: UseLog,
+        lines: Arc<Mutex<Vec<String>>>,
+        dir: PathBuf,
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn fixture(tag: &str, ok: usize) -> Fixture {
+        let dir = std::env::temp_dir().join(format!("dd-door-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixture/world");
+        let (w, _) = World::load(&root).unwrap();
+        let store = SqliteStore::open(&dir.join("live.sqlite")).unwrap();
+        let (world, _thread, _) = downdelving_core::start(w, Box::new(store)).unwrap();
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let sink = Failing {
+            ok: Arc::new(AtomicUsize::new(ok)),
+            lines: lines.clone(),
+        };
+        Fixture {
+            world,
+            log: UseLog::with_sink(Box::new(sink), "test-run"),
+            lines,
+            dir,
+        }
+    }
+
+    fn go(exit: &str) -> Value {
+        json!({ "name": "go", "arguments": { "exit": exit } })
+    }
+
+    async fn place(f: &Fixture, session: SessionId) -> String {
+        match f.world.look(session).await {
+            Ok(Outcome::Done(text)) => text.lines().next().unwrap().to_string(),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn refused(reply: &Value) -> bool {
+        reply["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.starts_with("refused, and nothing was done"))
+    }
+
+    #[tokio::test]
+    async fn a_call_that_cannot_be_logged_never_reaches_the_world() {
+        let f = fixture("unlogged", 0);
+        let a = f.world.open().await.unwrap();
+        let b = f.world.open().await.unwrap();
+        let reply = call_tool(json!(1), &go("east"), a, &f.world, &f.log).await;
+        assert!(refused(&reply), "{reply}");
+        assert_eq!(place(&f, a).await, "First Room");
+        // Every further call, on every session, is refused.
+        let reply = call_tool(json!(2), &json!({ "name": "look" }), b, &f.world, &f.log).await;
+        assert!(refused(&reply), "{reply}");
+        assert!(f.log.broken().is_some());
+        assert!(f.lines.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_failed_outcome_record_shuts_the_door() {
+        // The call record is written; its outcome record fails.
+        let f = fixture("outcome", 1);
+        let a = f.world.open().await.unwrap();
+        let reply = call_tool(json!(1), &go("east"), a, &f.world, &f.log).await;
+        assert_eq!(reply["result"]["isError"], false, "{reply}");
+        assert_eq!(place(&f, a).await, "Second Room");
+        let lines = f.lines.lock().unwrap().clone();
+        assert_eq!(lines.len(), 1);
+        let entry: Value = serde_json::from_str(&lines[0]).unwrap();
+        assert_eq!(entry["event"], "call");
+        assert_eq!(entry["arguments"], json!({ "exit": "east" }));
+
+        let b = f.world.open().await.unwrap();
+        let reply = call_tool(json!(2), &go("west"), b, &f.world, &f.log).await;
+        assert!(refused(&reply), "{reply}");
+        assert_eq!(place(&f, b).await, "Second Room");
+    }
 }

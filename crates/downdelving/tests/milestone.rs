@@ -10,9 +10,15 @@ use serde_json::{Value, json};
 const CHANGED: &str = "A changed room, rewritten while the server ran.";
 const NEVER: &str = "This text belongs to a world that must not load.";
 
-/// The session of the newest use log entry.
-fn last_session(s: &Scratch) -> Value {
-    s.use_log().last().expect("the use log has entries")["session"].clone()
+/// The run and session of the newest tool call in the use log.
+fn last_session(s: &Scratch) -> (Value, Value) {
+    let log = s.use_log();
+    let call = log
+        .iter()
+        .rev()
+        .find(|e| e["event"] == "call")
+        .expect("the use log has calls");
+    (call["run"].clone(), call["session"].clone())
 }
 
 #[test]

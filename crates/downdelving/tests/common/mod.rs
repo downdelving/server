@@ -6,6 +6,7 @@
 
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
+use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
@@ -56,8 +57,16 @@ impl Scratch {
         let _ = fs::remove_dir_all(&root);
         let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixture/world");
         copy_tree(&fixture, &root.join("world"));
-        fs::create_dir_all(root.join("data")).unwrap();
-        Scratch { root }
+        let s = Scratch { root };
+        fs::DirBuilder::new().mode(0o700).create(s.data()).unwrap();
+        s
+    }
+
+    /// A scratch directory with no data directory, for the server to create.
+    pub fn without_data(tag: &str) -> Scratch {
+        let s = Scratch::new(tag);
+        fs::remove_dir(s.data()).unwrap();
+        s
     }
 
     pub fn world(&self) -> PathBuf {
@@ -148,6 +157,12 @@ impl Server {
         assert!(status.success());
     }
 
+    /// Waits up to [`TIMEOUT`] for the server to exit, and returns whether it
+    /// exited successfully. Panics if it is still running.
+    pub fn wait_exit(&mut self) -> bool {
+        wait_exit(&mut self.child)
+    }
+
     /// Kills the server without warning (SIGKILL) and reaps it.
     pub fn kill(&mut self) {
         self.child.kill().unwrap();
@@ -159,6 +174,23 @@ impl Drop for Server {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+    }
+}
+
+/// Waits up to [`TIMEOUT`] for `child` to exit; panics (after killing it) if
+/// it does not.
+pub fn wait_exit(child: &mut Child) -> bool {
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            return status.success();
+        }
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("process did not exit in time");
+        }
+        thread::sleep(Duration::from_millis(20));
     }
 }
 
