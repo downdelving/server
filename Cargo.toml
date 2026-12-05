@@ -1,0 +1,23 @@
+[workspace]
+resolver = "3"
+members = ["crates/core", "crates/content", "crates/store", "crates/downdelving"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Unlicense"
+repository = "https://github.com/downdelving/server"
+publish = false
+
+[workspace.dependencies]
+downdelving-content = { path = "crates/content" }
+downdelving-core = { path = "crates/core" }
+downdelving-store = { path = "crates/store" }
+rusqlite = { version = "0.43", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", default-features = false }
+toml = { version = "1", default-features = false, features = ["parse", "serde", "std"] }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"

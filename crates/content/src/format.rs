@@ -1,0 +1,154 @@
+//! The files of a world tree, field by field.
+//!
+//! Every file the server reads is described here, and every field it accepts is
+//! documented on the struct that holds it. A field not listed is an error, not
+//! something silently ignored, so a misspelt key is caught by `check`.
+//!
+//! Entity files (places and characters) are Markdown with TOML front matter
+//! between two `+++` lines, the shape the `rfd` repository uses (RFD 0006, P5).
+//! The front matter is the data; the body after it is the description a
+//! visitor reads, with surrounding blank lines trimmed.
+//!
+//! ```text
+//! +++
+//! name = "The Second Room"
+//!
+//! [[exits]]
+//! name = "west"
+//! to = "areas/test/places/first"
+//! +++
+//!
+//! A plain room. The only way out is back to the west.
+//! ```
+
+use serde::Deserialize;
+
+/// The format version this server reads. `world.toml` must name it.
+pub const FORMAT_VERSION: u32 = 1;
+
+/// `world.toml`, at the root of the tree.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorldFile {
+    /// The version of this format the tree is written in. Must equal
+    /// [`FORMAT_VERSION`].
+    pub format: u32,
+    /// Identifiers of the start places, for example
+    /// `["areas/test/places/first"]`. At least one. A new character begins in
+    /// the first, and every place must be reachable from one of them.
+    pub start: Vec<String>,
+    /// World seconds that pass for each real second while the server runs
+    /// (RFD 0006, P15). A whole number, at least 1; `1` is the placeholder
+    /// until canon and a rules RFD set it.
+    pub clock_scale: u32,
+}
+
+/// `areas/<area>/area.toml`: one per area directory.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AreaFile {
+    /// The area's name as a person would say it.
+    pub name: String,
+}
+
+/// Front matter of `areas/<area>/places/<slug>.md`. The body is the place's
+/// description.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlaceFile {
+    /// The place's name, shown as the heading of `look`.
+    pub name: String,
+    /// The exits that leave this place. An exit is one-way; a passage both
+    /// ways is two exits, one in each place (RFD 0006, P16). May be empty.
+    #[serde(default)]
+    pub exits: Vec<ExitFile>,
+}
+
+/// One `[[exits]]` table in a place's front matter.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExitFile {
+    /// What a visitor types to `go` through it, such as `east` or `door`.
+    /// Unique within the place, ignoring case.
+    pub name: String,
+    /// The identifier of the place it leads to: its path without `.md`, such
+    /// as `areas/test/places/second` (RFD 0006, P6).
+    pub to: String,
+    /// What a visitor sees of the exit in `look`. Optional; without it `look`
+    /// names the place the exit leads to.
+    #[serde(default)]
+    pub description: Option<String>,
+}
+
+/// Front matter of `characters/<slug>.md`, a played character. The body is
+/// the character's description.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CharacterFile {
+    /// The character's name.
+    pub name: String,
+}
+
+/// Splits an entity file into its front matter (without the `+++` lines) and
+/// its body, trimmed.
+pub fn split_front_matter(text: &str) -> Result<(&str, &str), String> {
+    let rest = text
+        .strip_prefix("+++\n")
+        .or_else(|| text.strip_prefix("+++\r\n"))
+        .ok_or("does not begin with a `+++` line opening the front matter")?;
+    let mut offset = 0;
+    for line in rest.split_inclusive('\n') {
+        if line.trim_end_matches(['\r', '\n']) == "+++" {
+            return Ok((&rest[..offset], rest[offset + line.len()..].trim()));
+        }
+        offset += line.len();
+    }
+    Err("the front matter is never closed by a second `+++` line".to_string())
+}
+
+/// Whether `s` is a valid slug: the name of an area directory or of an
+/// entity file without `.md`. Lowercase ASCII letters, digits and single
+/// hyphens, not at either end.
+pub fn is_slug(s: &str) -> bool {
+    !s.is_empty()
+        && !s.starts_with('-')
+        && !s.ends_with('-')
+        && !s.contains("--")
+        && s.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn splits_front_matter_and_trims_body() {
+        let (front, body) = split_front_matter("+++\nname = \"A\"\n+++\n\nText.\n\n").unwrap();
+        assert_eq!(front, "name = \"A\"\n");
+        assert_eq!(body, "Text.");
+    }
+
+    #[test]
+    fn accepts_crlf() {
+        let (front, body) = split_front_matter("+++\r\nname = \"A\"\r\n+++\r\nText.\r\n").unwrap();
+        assert_eq!(front, "name = \"A\"\r\n");
+        assert_eq!(body, "Text.");
+    }
+
+    #[test]
+    fn rejects_missing_or_unclosed_front_matter() {
+        assert!(split_front_matter("name = \"A\"\n").is_err());
+        assert!(split_front_matter("+++\nname = \"A\"\n").is_err());
+    }
+
+    #[test]
+    fn slugs() {
+        for good in ["first", "a1", "long-hall", "x"] {
+            assert!(is_slug(good), "{good}");
+        }
+        for bad in ["", "-a", "a-", "a--b", "Hall", "a_b", "a.b", "é"] {
+            assert!(!is_slug(bad), "{bad}");
+        }
+    }
+}

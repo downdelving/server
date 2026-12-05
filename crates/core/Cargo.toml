@@ -1,0 +1,19 @@
+[package]
+name = "downdelving-core"
+description = "The Downdelving world model and its single world loop, with the session interface doors use."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+downdelving-content.workspace = true
+downdelving-store.workspace = true
+tokio = { workspace = true, features = ["sync"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["sync", "rt", "macros"] }
+
+[lints]
+workspace = true

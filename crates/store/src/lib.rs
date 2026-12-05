@@ -1,0 +1,312 @@
+//! Live state storage (RFD 0006, P11).
+//!
+//! Live state is what play changes; content is what authors write, and the two
+//! are kept apart (A2): live state names content by identifier and never holds
+//! its text. At the milestone live state is two things, both *durable* in P12's
+//! sense: where each played character is, and the world clock.
+//!
+//! The world loop is the only caller. It holds live state in memory and hands
+//! every change to [`Store::commit`] before it replies, so a killed process
+//! never leaves a half-applied command (P20 a). [`Store`] is the whole
+//! interface, so that another database can replace SQLite.
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::fs::{self, OpenOptions};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::Path;
+use std::time::Duration;
+
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
+
+/// Live state as the store holds it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LiveState {
+    /// World time in seconds (P15).
+    pub clock: u64,
+    /// Character identifier to the identifier of the place it is in.
+    pub positions: BTreeMap<String, String>,
+}
+
+/// One command's changes, committed together or not at all.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Change {
+    /// World time as of this command. Every commit carries the clock.
+    pub clock: u64,
+    /// New positions: `(character, place)`.
+    pub positions: Vec<(String, String)>,
+}
+
+/// A failure of the store. Its text is for an operator's log.
+#[derive(Debug)]
+pub struct StoreError(pub String);
+
+impl fmt::Display for StoreError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for StoreError {}
+
+impl From<rusqlite::Error> for StoreError {
+    fn from(e: rusqlite::Error) -> Self {
+        StoreError(format!("store: {e}"))
+    }
+}
+
+/// What the world loop needs of a store.
+pub trait Store: Send {
+    /// Reads all live state, as at the last commit.
+    fn load(&mut self) -> Result<LiveState, StoreError>;
+    /// Makes `change` durable, all of it or none of it. When this returns
+    /// `Ok`, the change survives the process being killed.
+    fn commit(&mut self, change: &Change) -> Result<(), StoreError>;
+}
+
+/// Schema migrations, numbered by position: entry `n` takes the store from
+/// version `n` to `n + 1`. Forward only (P20 f): a migration is never edited
+/// once released, only followed by another.
+const MIGRATIONS: &[&str] = &[
+    // 0 -> 1
+    "CREATE TABLE clock (
+         id INTEGER PRIMARY KEY CHECK (id = 1),
+         seconds INTEGER NOT NULL
+     );
+     INSERT INTO clock (id, seconds) VALUES (1, 0);
+     CREATE TABLE positions (
+         character TEXT PRIMARY KEY,
+         place TEXT NOT NULL
+     );",
+];
+
+/// The SQLite store: one file in the data directory, opened by one process.
+pub struct SqliteStore {
+    conn: Connection,
+}
+
+impl SqliteStore {
+    /// Opens or creates the store at `path` and brings its schema up to date.
+    ///
+    /// The file is held with an exclusive lock for as long as the store is
+    /// open, so a second server pointed at the same data directory fails here
+    /// rather than sharing it. The lock goes with the process, however it
+    /// ends.
+    ///
+    /// The file, and the write-ahead log and shared-memory files SQLite keeps
+    /// beside it, are made mode 0600 whatever the umask.
+    pub fn open(path: &Path) -> Result<SqliteStore, StoreError> {
+        Self::open_inner(path).map_err(|e| match e {
+            Opening::Sqlite(rusqlite::Error::SqliteFailure(f, _))
+                if matches!(
+                    f.code,
+                    rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+                ) =>
+            {
+                StoreError(format!(
+                    "store {} is in use by another process (is a server already running on this data directory?)",
+                    path.display()
+                ))
+            }
+            Opening::Sqlite(e) => e.into(),
+            Opening::Other(e) => e,
+        })
+    }
+
+    fn open_inner(path: &Path) -> Result<SqliteStore, Opening> {
+        let other = |e: std::io::Error| {
+            Opening::Other(StoreError(format!("store {}: {e}", path.display())))
+        };
+        // Create the file owner-only before SQLite opens it; SQLite gives the
+        // files it adds beside it the same mode.
+        OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(path)
+            .map_err(other)?;
+        let mut conn = Connection::open(path)?;
+        conn.busy_timeout(Duration::from_millis(200))?;
+        // Exclusive locking before WAL, so that no shared-memory file is used
+        // and no other process can open the file while this one has it.
+        conn.pragma_update(None, "locking_mode", "EXCLUSIVE")?;
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        // FULL: a commit is on disk, as far as the storage honours a flush,
+        // before `commit` returns (P20 b).
+        conn.pragma_update(None, "synchronous", "FULL")?;
+
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Exclusive)?;
+        let version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
+        let version = usize::try_from(version).map_err(|_| {
+            Opening::Other(StoreError(format!(
+                "store schema version {version} is not valid"
+            )))
+        })?;
+        if version > MIGRATIONS.len() {
+            return Err(Opening::Other(StoreError(format!(
+                "store schema version {version} is newer than this server knows ({})",
+                MIGRATIONS.len()
+            ))));
+        }
+        for sql in &MIGRATIONS[version..] {
+            tx.execute_batch(sql)?;
+        }
+        tx.pragma_update(None, "user_version", MIGRATIONS.len() as i64)?;
+        tx.commit()?;
+        for suffix in ["", "-wal", "-shm"] {
+            let mut p = path.as_os_str().to_owned();
+            p.push(suffix);
+            let p = Path::new(&p);
+            if suffix.is_empty() || p.exists() {
+                fs::set_permissions(p, fs::Permissions::from_mode(0o600)).map_err(other)?;
+            }
+        }
+        Ok(SqliteStore { conn })
+    }
+}
+
+/// Why opening failed, before it is turned into a [`StoreError`].
+enum Opening {
+    Sqlite(rusqlite::Error),
+    Other(StoreError),
+}
+
+impl From<rusqlite::Error> for Opening {
+    fn from(e: rusqlite::Error) -> Self {
+        Opening::Sqlite(e)
+    }
+}
+
+impl Store for SqliteStore {
+    fn load(&mut self) -> Result<LiveState, StoreError> {
+        let clock: i64 = self
+            .conn
+            .query_row("SELECT seconds FROM clock WHERE id = 1", [], |r| r.get(0))
+            .optional()?
+            .unwrap_or(0);
+        let clock = u64::try_from(clock).map_err(|_| {
+            StoreError(format!(
+                "store is corrupt: the stored world clock is negative ({clock})"
+            ))
+        })?;
+        let mut stmt = self
+            .conn
+            .prepare("SELECT character, place FROM positions ORDER BY character")?;
+        let positions = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<BTreeMap<String, String>, _>>()?;
+        Ok(LiveState { clock, positions })
+    }
+
+    fn commit(&mut self, change: &Change) -> Result<(), StoreError> {
+        let clock = i64::try_from(change.clock)
+            .map_err(|_| StoreError("world clock out of range".to_string()))?;
+        let tx = self.conn.transaction()?;
+        tx.execute("UPDATE clock SET seconds = ?1 WHERE id = 1", [clock])?;
+        for (character, place) in &change.positions {
+            tx.execute(
+                "INSERT INTO positions (character, place) VALUES (?1, ?2)
+                 ON CONFLICT (character) DO UPDATE SET place = excluded.place",
+                [character, place],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> TempDir {
+            let dir = std::env::temp_dir().join(format!("dd-store-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            TempDir(dir)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn new_store_is_empty() {
+        let dir = TempDir::new("empty");
+        let mut store = SqliteStore::open(&dir.0.join("live.sqlite")).unwrap();
+        assert_eq!(store.load().unwrap(), LiveState::default());
+    }
+
+    #[test]
+    fn commits_survive_reopening() {
+        let dir = TempDir::new("reopen");
+        let path = dir.0.join("live.sqlite");
+        {
+            let mut store = SqliteStore::open(&path).unwrap();
+            store
+                .commit(&Change {
+                    clock: 5,
+                    positions: vec![("characters/w".into(), "areas/a/places/one".into())],
+                })
+                .unwrap();
+            store
+                .commit(&Change {
+                    clock: 9,
+                    positions: vec![("characters/w".into(), "areas/a/places/two".into())],
+                })
+                .unwrap();
+        }
+        let mut store = SqliteStore::open(&path).unwrap();
+        let state = store.load().unwrap();
+        assert_eq!(state.clock, 9);
+        assert_eq!(state.positions["characters/w"], "areas/a/places/two");
+    }
+
+    #[test]
+    fn files_are_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDir::new("modes");
+        let path = dir.0.join("live.sqlite");
+        let mut store = SqliteStore::open(&path).unwrap();
+        store.commit(&Change::default()).unwrap();
+        for name in ["live.sqlite", "live.sqlite-wal", "live.sqlite-shm"] {
+            let p = dir.0.join(name);
+            if p.exists() {
+                let mode = std::fs::metadata(&p).unwrap().permissions().mode() & 0o777;
+                assert_eq!(mode, 0o600, "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_negative_clock_is_corruption() {
+        let dir = TempDir::new("negative");
+        let path = dir.0.join("live.sqlite");
+        drop(SqliteStore::open(&path).unwrap());
+        let conn = Connection::open(&path).unwrap();
+        conn.execute("UPDATE clock SET seconds = -5 WHERE id = 1", [])
+            .unwrap();
+        drop(conn);
+        let err = SqliteStore::open(&path).unwrap().load().unwrap_err();
+        assert!(err.0.contains("negative"), "{err}");
+    }
+
+    #[test]
+    fn a_second_opener_is_refused() {
+        let dir = TempDir::new("lock");
+        let path = dir.0.join("live.sqlite");
+        let _first = SqliteStore::open(&path).unwrap();
+        let err = SqliteStore::open(&path)
+            .err()
+            .expect("second open must fail");
+        assert!(err.0.contains("in use by another process"), "{err}");
+    }
+}
