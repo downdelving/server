@@ -12,6 +12,8 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::fs::{self, OpenOptions};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::time::Duration;
 
@@ -90,6 +92,9 @@ impl SqliteStore {
     /// open, so a second server pointed at the same data directory fails here
     /// rather than sharing it. The lock goes with the process, however it
     /// ends.
+    ///
+    /// The file, and the write-ahead log and shared-memory files SQLite keeps
+    /// beside it, are made mode 0600 whatever the umask.
     pub fn open(path: &Path) -> Result<SqliteStore, StoreError> {
         Self::open_inner(path).map_err(|e| match e {
             Opening::Sqlite(rusqlite::Error::SqliteFailure(f, _))
@@ -109,6 +114,18 @@ impl SqliteStore {
     }
 
     fn open_inner(path: &Path) -> Result<SqliteStore, Opening> {
+        let other = |e: std::io::Error| {
+            Opening::Other(StoreError(format!("store {}: {e}", path.display())))
+        };
+        // Create the file owner-only before SQLite opens it; SQLite gives the
+        // files it adds beside it the same mode.
+        OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(path)
+            .map_err(other)?;
         let mut conn = Connection::open(path)?;
         conn.busy_timeout(Duration::from_millis(200))?;
         // Exclusive locking before WAL, so that no shared-memory file is used
@@ -137,6 +154,14 @@ impl SqliteStore {
         }
         tx.pragma_update(None, "user_version", MIGRATIONS.len() as i64)?;
         tx.commit()?;
+        for suffix in ["", "-wal", "-shm"] {
+            let mut p = path.as_os_str().to_owned();
+            p.push(suffix);
+            let p = Path::new(&p);
+            if suffix.is_empty() || p.exists() {
+                fs::set_permissions(p, fs::Permissions::from_mode(0o600)).map_err(other)?;
+            }
+        }
         Ok(SqliteStore { conn })
     }
 }
@@ -160,16 +185,18 @@ impl Store for SqliteStore {
             .query_row("SELECT seconds FROM clock WHERE id = 1", [], |r| r.get(0))
             .optional()?
             .unwrap_or(0);
+        let clock = u64::try_from(clock).map_err(|_| {
+            StoreError(format!(
+                "store is corrupt: the stored world clock is negative ({clock})"
+            ))
+        })?;
         let mut stmt = self
             .conn
             .prepare("SELECT character, place FROM positions ORDER BY character")?;
         let positions = stmt
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<Result<BTreeMap<String, String>, _>>()?;
-        Ok(LiveState {
-            clock: u64::try_from(clock).unwrap_or(0),
-            positions,
-        })
+        Ok(LiveState { clock, positions })
     }
 
     fn commit(&mut self, change: &Change) -> Result<(), StoreError> {
@@ -241,6 +268,35 @@ mod tests {
         let state = store.load().unwrap();
         assert_eq!(state.clock, 9);
         assert_eq!(state.positions["characters/w"], "areas/a/places/two");
+    }
+
+    #[test]
+    fn files_are_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDir::new("modes");
+        let path = dir.0.join("live.sqlite");
+        let mut store = SqliteStore::open(&path).unwrap();
+        store.commit(&Change::default()).unwrap();
+        for name in ["live.sqlite", "live.sqlite-wal", "live.sqlite-shm"] {
+            let p = dir.0.join(name);
+            if p.exists() {
+                let mode = std::fs::metadata(&p).unwrap().permissions().mode() & 0o777;
+                assert_eq!(mode, 0o600, "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_negative_clock_is_corruption() {
+        let dir = TempDir::new("negative");
+        let path = dir.0.join("live.sqlite");
+        drop(SqliteStore::open(&path).unwrap());
+        let conn = Connection::open(&path).unwrap();
+        conn.execute("UPDATE clock SET seconds = -5 WHERE id = 1", [])
+            .unwrap();
+        drop(conn);
+        let err = SqliteStore::open(&path).unwrap().load().unwrap_err();
+        assert!(err.0.contains("negative"), "{err}");
     }
 
     #[test]
