@@ -81,13 +81,13 @@ pub struct Character {
 }
 
 impl World {
-    /// Reads and validates the tree at `dir`, returning the snapshot, or the
-    /// report with every error if there is any.
-    pub fn load(dir: &std::path::Path) -> Result<(World, Vec<Problem>), Report> {
+    /// Reads and validates the tree at `dir`, returning the snapshot and its
+    /// findings, or every error if there is any.
+    pub fn load(dir: &std::path::Path) -> Result<(World, Vec<Problem>), Vec<Problem>> {
         let report = check(dir);
         match report.world {
             Some(world) => Ok((world, report.findings)),
-            None => Err(report),
+            None => Err(report.errors),
         }
     }
 

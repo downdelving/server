@@ -1,0 +1,172 @@
+//! The Downdelving world server, one binary (RFD 0006, P1).
+//!
+//! ```text
+//! downdelving serve --world <dir> --data <dir>   run the world
+//! downdelving check <world-dir>                  validate a world tree
+//! downdelving doors                              print every door this build exposes
+//! downdelving connect --data <dir>               MCP on stdin/stdout, relayed to the door
+//! ```
+//!
+//! What stays out of this process (P3): git and GitHub, model calls and
+//! anything that spends money, identity providers. It makes no network
+//! connection of any kind.
+
+mod connect;
+mod door;
+mod doors;
+mod mcp;
+mod serve;
+mod uselog;
+
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use downdelving_content::check;
+
+const USAGE: &str = "usage:
+  downdelving serve --world <dir> --data <dir>   run the world; SIGHUP reloads the world directory
+  downdelving check <world-dir>                  validate a world tree; exits 1 on any error
+  downdelving doors                              print every door this build exposes
+  downdelving connect --data <dir>               speak MCP on stdin/stdout, relayed to the server's door";
+
+enum Cmd {
+    Serve { world: PathBuf, data: PathBuf },
+    Check { world: PathBuf },
+    Doors,
+    Connect { data: PathBuf },
+    Help,
+}
+
+/// Reads `--name <value>` flags; every flag in `names` is required, once.
+fn flags(args: &[String], names: &[&str]) -> Result<Vec<PathBuf>, String> {
+    let mut found: Vec<Option<PathBuf>> = vec![None; names.len()];
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        let Some(i) = names.iter().position(|n| *n == arg) else {
+            return Err(format!("unexpected argument `{arg}`"));
+        };
+        let value = it.next().ok_or(format!("{arg} needs a value"))?;
+        if found[i].replace(PathBuf::from(value)).is_some() {
+            return Err(format!("{arg} given twice"));
+        }
+    }
+    found
+        .into_iter()
+        .zip(names)
+        .map(|(v, n)| v.ok_or(format!("{n} is required")))
+        .collect()
+}
+
+fn parse(args: &[String]) -> Result<Cmd, String> {
+    let (cmd, rest) = args.split_first().ok_or("no command given")?;
+    match cmd.as_str() {
+        "serve" => {
+            let mut v = flags(rest, &["--world", "--data"])?.into_iter();
+            Ok(Cmd::Serve {
+                world: v.next().unwrap_or_default(),
+                data: v.next().unwrap_or_default(),
+            })
+        }
+        "check" => match rest {
+            [world] if !world.starts_with('-') => Ok(Cmd::Check {
+                world: PathBuf::from(world),
+            }),
+            _ => Err("check takes one argument, the world directory".to_string()),
+        },
+        "doors" if rest.is_empty() => Ok(Cmd::Doors),
+        "connect" => Ok(Cmd::Connect {
+            data: flags(rest, &["--data"])?.remove(0),
+        }),
+        "help" | "--help" | "-h" => Ok(Cmd::Help),
+        other => Err(format!("unknown command `{other}`")),
+    }
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let cmd = match parse(&args) {
+        Ok(cmd) => cmd,
+        Err(e) => {
+            eprintln!("downdelving: {e}\n{USAGE}");
+            return ExitCode::from(2);
+        }
+    };
+    let result = match cmd {
+        Cmd::Help => {
+            println!("{USAGE}");
+            Ok(())
+        }
+        Cmd::Doors => {
+            print!("{}", doors::table());
+            Ok(())
+        }
+        Cmd::Check { world } => return run_check(&world),
+        Cmd::Serve { world, data } => serve::run(world, data),
+        Cmd::Connect { data } => connect::run(&data),
+    };
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("downdelving: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Prints every error and finding, one per line, then a count. Exits 1 if
+/// there is any error.
+fn run_check(world: &std::path::Path) -> ExitCode {
+    let report = check(world);
+    for p in &report.errors {
+        println!("error: {p}");
+    }
+    for p in &report.findings {
+        println!("finding: {p}");
+    }
+    println!(
+        "check: {} error(s), {} finding(s)",
+        report.errors.len(),
+        report.findings.len()
+    );
+    if report.errors.is_empty() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(s: &str) -> Vec<String> {
+        s.split_whitespace().map(String::from).collect()
+    }
+
+    #[test]
+    fn parses_commands() {
+        assert!(matches!(
+            parse(&args("serve --data d --world w")),
+            Ok(Cmd::Serve { world, data }) if world.as_os_str() == "w" && data.as_os_str() == "d"
+        ));
+        assert!(matches!(parse(&args("check w")), Ok(Cmd::Check { .. })));
+        assert!(matches!(parse(&args("doors")), Ok(Cmd::Doors)));
+        assert!(matches!(
+            parse(&args("connect --data d")),
+            Ok(Cmd::Connect { .. })
+        ));
+        for bad in [
+            "",
+            "serve --world w",
+            "serve --world w --data d --data e",
+            "serve --world w --data d --port 80",
+            "check",
+            "check a b",
+            "doors x",
+            "connect",
+            "listen",
+        ] {
+            assert!(parse(&args(bad)).is_err(), "{bad}");
+        }
+    }
+}
