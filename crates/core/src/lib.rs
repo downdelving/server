@@ -99,6 +99,12 @@ impl WorldHandle {
         rx.await.map_err(|_| stopped())
     }
 
+    /// Resolves when the world loop has stopped, for whatever reason, including
+    /// a panic. A server that sees this has nothing left to serve.
+    pub async fn closed(&self) {
+        self.tx.closed().await;
+    }
+
     /// Opens a session attached to the played character.
     pub async fn open(&self) -> Result<SessionId, Failure> {
         self.ask(|reply| Command::Open { reply }).await
@@ -172,7 +178,7 @@ impl Clock {
 /// Before it returns, live state is reconciled with the content (a character
 /// with no position, or in a place that no longer exists, is put in the first
 /// start place, P28) and the result committed. The thread runs until every
-/// [`WorldHandle`] is dropped.
+/// [`WorldHandle`] is dropped, then commits the clock once more.
 pub fn start(
     world: World,
     mut store: Box<dyn Store>,
@@ -196,6 +202,11 @@ pub fn start(
         .spawn(move || {
             while let Some(cmd) = rx.blocking_recv() {
                 wl.apply(cmd);
+            }
+            // Every handle is gone: the server is stopping. Keep the world
+            // time that has passed since the last command (P15).
+            if let Err(f) = wl.commit(Vec::new()) {
+                eprintln!("downdelving: world time could not be saved at shutdown: {f}");
             }
         })
         .map_err(|e| StoreError(format!("cannot start the world loop: {e}")))?;

@@ -207,3 +207,37 @@ fn clock_rescale_keeps_time_passed() {
     assert_eq!(c.scale, 10);
     assert!(c.now() >= 50);
 }
+
+#[test]
+fn world_time_is_kept_when_the_loop_stops() {
+    let store = SharedStore::default();
+    let (w, thread, _) = start(world("x"), Box::new(store.clone())).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    drop(w);
+    thread.join().unwrap();
+    assert!(store.state.lock().unwrap().clock >= 1);
+}
+
+/// A store that panics on every commit after the first.
+struct PanickingStore(usize);
+
+impl Store for PanickingStore {
+    fn load(&mut self) -> Result<LiveState, StoreError> {
+        Ok(LiveState::default())
+    }
+
+    fn commit(&mut self, _: &Change) -> Result<(), StoreError> {
+        self.0 += 1;
+        assert!(self.0 < 2, "the store fell over");
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn closed_resolves_when_the_loop_dies() {
+    let (w, thread, _) = start(world("x"), Box::new(PanickingStore(0))).unwrap();
+    let s = w.open().await.unwrap();
+    assert!(w.look(s).await.is_err());
+    w.closed().await;
+    assert!(thread.join().is_err());
+}
