@@ -21,6 +21,7 @@
 
 pub mod format;
 mod loader;
+pub mod nofollow;
 
 use std::collections::BTreeMap;
 

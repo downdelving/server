@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::fs;
 use std::io::Read;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use serde::de::DeserializeOwned;
@@ -11,6 +12,7 @@ use serde::de::DeserializeOwned;
 use crate::format::{
     AreaFile, CharacterFile, FORMAT_VERSION, PlaceFile, WorldFile, is_slug, split_front_matter,
 };
+use crate::nofollow;
 use crate::{Area, Character, Exit, Place, World};
 
 /// The largest file the loader reads, in bytes. A larger one is an error and
@@ -23,6 +25,9 @@ const LINK: &str =
 /// Said of anything in the tree that is neither a regular file nor a directory.
 const NOT_FILE: &str =
     "is neither a regular file nor a directory (a FIFO, socket or device); it was not opened";
+
+/// Said of anything that changed while the loader was reading it.
+const CHANGED: &str = "changed while the tree was being read; it was not used";
 
 /// What a directory entry is, for the two kinds the loader will look inside.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -60,7 +65,26 @@ pub struct Report {
 /// (a FIFO, socket or device), is an error naming its path; it is neither
 /// followed nor opened, so nothing outside the tree is ever read or quoted, and
 /// nothing can block the loader. Only the root itself, which the operator
-/// names, may be a link. A file larger than [`MAX_FILE_BYTES`] is an error.
+/// names, may be a link; it is resolved once, at the start. A file larger
+/// than [`MAX_FILE_BYTES`] is an error.
+///
+/// This holds while the tree changes under the load (issue 2), as follows.
+/// Each file is opened with `O_NOFOLLOW` and `O_NONBLOCK`
+/// ([`crate::nofollow`]), so a link swapped in as the file itself after it was
+/// looked at fails to open, and a FIFO swapped in does not block; what was
+/// opened is then judged by the handle's own metadata, not the path's. A link
+/// swapped in for a *directory above* the file is refused at the open on
+/// macOS (`O_NOFOLLOW_ANY`). On Linux std cannot refuse it at the open, so
+/// after the open every directory from the root down is looked at again
+/// (none may be a link) and the path must still name the very file opened
+/// (device and inode); only then is the file read and used. What remains on
+/// Linux: someone who can write the tree and who swaps a directory above the
+/// file to a link before the open and back again between the directory
+/// checks and the last check, twice in the right instants, can have an
+/// outside file read. Its text is then parsed as part of the world. Listing
+/// a directory (`read_dir`) follows a link above it in the same way; the
+/// same checks after the listing refuse it, with the same window, and a
+/// listing reveals names, never contents.
 ///
 /// Errors: such an entry; a file that is missing, unreadable, too large or
 /// malformed (including an unknown field or a bad slug); an exit name with
@@ -73,11 +97,10 @@ pub struct Report {
 /// exits; more than one played character (the milestone plays the first);
 /// files and directories this server does not read.
 pub fn check(root: &Path) -> Report {
-    let mut l = Loader {
-        root: root.to_path_buf(),
-        errors: Vec::new(),
-        findings: Vec::new(),
-    };
+    run(Loader::new(root))
+}
+
+fn run(mut l: Loader) -> Report {
     let world = l.load();
     let world = if l.errors.is_empty() { world } else { None };
     Report {
@@ -87,10 +110,27 @@ pub fn check(root: &Path) -> Report {
     }
 }
 
+/// See [`Loader::before_open`].
+#[cfg(test)]
+type Hook = Box<dyn FnMut(&str)>;
+
 struct Loader {
+    /// The root as the operator named it, for messages.
+    shown_root: PathBuf,
+    /// The root resolved once, at the start, to a path with no links in it,
+    /// which every open goes through.
     root: PathBuf,
     errors: Vec<Problem>,
     findings: Vec<Problem>,
+    /// Called with a file's path relative to the root after it has been
+    /// looked at and before it is opened, so that a test can change the tree
+    /// in exactly that moment. Never in a build that is not a test.
+    #[cfg(test)]
+    before_open: Option<Hook>,
+    /// Whether to ask the system to refuse a link anywhere in the path, where
+    /// it can. Tests turn it off to exercise, on macOS, what Linux relies on.
+    #[cfg(test)]
+    refuse_links_above: bool,
 }
 
 /// Top-level names a world repository may hold that this server does not
@@ -103,6 +143,19 @@ fn quietly_ignored(name: &str) -> bool {
 }
 
 impl Loader {
+    fn new(root: &Path) -> Loader {
+        Loader {
+            shown_root: root.to_path_buf(),
+            root: fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf()),
+            errors: Vec::new(),
+            findings: Vec::new(),
+            #[cfg(test)]
+            before_open: None,
+            #[cfg(test)]
+            refuse_links_above: true,
+        }
+    }
+
     fn error(&mut self, path: impl Into<String>, message: impl Into<String>) {
         let p = Problem {
             path: path.into(),
@@ -159,8 +212,34 @@ impl Loader {
                 Err(e) => self.error(path, format!("cannot be inspected: {e}")),
             }
         }
+        // The listing went through any link above it; refuse it if there
+        // was one (see `check`).
+        if !rel.is_empty()
+            && let Some((at, why)) = self.linked_dir(rel)
+        {
+            self.error(at, why);
+            return Vec::new();
+        }
         out.sort();
         out
+    }
+
+    /// The first of `rel` and the directories above it, below the root, that
+    /// is now a link or not a directory, with what is wrong with it.
+    fn linked_dir(&self, rel: &str) -> Option<(String, &'static str)> {
+        let mut at = String::new();
+        for part in rel.split('/') {
+            if !at.is_empty() {
+                at.push('/');
+            }
+            at.push_str(part);
+            match fs::symlink_metadata(self.root.join(&at)) {
+                Ok(m) if m.file_type().is_symlink() => return Some((at, LINK)),
+                Ok(m) if m.is_dir() => {}
+                _ => return Some((at, CHANGED)),
+            }
+        }
+        None
     }
 
     /// Reads a regular file under the root, without following a link and
@@ -186,17 +265,55 @@ impl Loader {
                 return None;
             }
         }
-        // The tree could change between the look above and the open below;
-        // the world tree is a checkout nobody edits under a running load, so
-        // this is not guarded further than checking what was opened.
-        let mut bytes = Vec::new();
-        let result = fs::File::open(&path).and_then(|f| {
-            if !f.metadata()?.is_file() {
-                return Err(std::io::Error::other("changed while being read"));
+        #[cfg(test)]
+        if let Some(hook) = self.before_open.as_mut() {
+            hook(rel);
+        }
+        // The tree may have changed since the look above: open without
+        // following a link, and judge the handle, not the path (see `check`).
+        let parent = rel.rsplit_once('/').map(|(p, _)| p);
+        #[cfg(not(test))]
+        let refuse_links_above = true;
+        #[cfg(test)]
+        let refuse_links_above = self.refuse_links_above;
+        let file = match nofollow::open_read(&path, refuse_links_above) {
+            Ok(file) => file,
+            Err(e) => {
+                match parent.and_then(|p| self.linked_dir(p)) {
+                    Some((at, why)) => self.error(at, why),
+                    None if fs::symlink_metadata(&path)
+                        .is_ok_and(|m| m.file_type().is_symlink()) =>
+                    {
+                        self.error(rel, LINK)
+                    }
+                    None => self.error(rel, format!("cannot be read: {e}")),
+                }
+                return None;
             }
-            f.take(MAX_FILE_BYTES + 1).read_to_end(&mut bytes)
-        });
-        if let Err(e) = result {
+        };
+        let opened = match file.metadata() {
+            Ok(m) => m,
+            Err(e) => {
+                self.error(rel, format!("cannot be inspected: {e}"));
+                return None;
+            }
+        };
+        if !opened.is_file() {
+            self.error(rel, NOT_FILE);
+            return None;
+        }
+        if let Some((at, why)) = parent.and_then(|p| self.linked_dir(p)) {
+            self.error(at, why);
+            return None;
+        }
+        let same = fs::symlink_metadata(&path)
+            .is_ok_and(|m| (m.dev(), m.ino()) == (opened.dev(), opened.ino()));
+        if !same {
+            self.error(rel, CHANGED);
+            return None;
+        }
+        let mut bytes = Vec::new();
+        if let Err(e) = file.take(MAX_FILE_BYTES + 1).read_to_end(&mut bytes) {
             self.error(rel, format!("cannot be read: {e}"));
             return None;
         }
@@ -241,7 +358,7 @@ impl Loader {
     fn load(&mut self) -> Option<World> {
         // The root is the one path that may be a link: the operator names it.
         if !self.root.is_dir() {
-            let shown = self.root.display().to_string();
+            let shown = self.shown_root.display().to_string();
             self.error(shown, "is not a directory");
             return None;
         }
@@ -908,6 +1025,122 @@ mod tests {
         let tree = Tree::valid_with(&[("areas/a/places/second.md", &big)]);
         let e = errors_quickly(&tree);
         assert!(has(&e, "areas/a/places/second.md: is larger than"), "{e:?}");
+    }
+
+    /// Runs `check` with `hook` called just before `target` is opened, once.
+    fn check_racing(root: &Path, target: &'static str, hook: impl FnOnce() + 'static) -> Report {
+        check_racing_with(root, target, true, hook)
+    }
+
+    fn check_racing_with(
+        root: &Path,
+        target: &'static str,
+        refuse_links_above: bool,
+        hook: impl FnOnce() + 'static,
+    ) -> Report {
+        let mut l = Loader::new(root);
+        l.refuse_links_above = refuse_links_above;
+        let mut hook = Some(hook);
+        l.before_open = Some(Box::new(move |rel: &str| {
+            if rel == target
+                && let Some(h) = hook.take()
+            {
+                h();
+            }
+        }));
+        run(l)
+    }
+
+    /// Issue 2, made deterministic: `world.toml` is a regular file when it is
+    /// looked at and a link to an outside file when it is opened. The link is
+    /// not followed and the outside text is never read.
+    #[test]
+    fn a_link_swapped_in_after_the_check_is_not_followed() {
+        let outside = Outside::new("passwd", "root:x:0:0:SECRETLINE\n");
+        let tree = Tree::valid_with(&[]);
+        let (target, file) = (outside.0.join("passwd"), tree.0.join("world.toml"));
+        let report = check_racing(&tree.0, "world.toml", move || {
+            fs::remove_file(&file).unwrap();
+            std::os::unix::fs::symlink(&target, &file).unwrap();
+        });
+        let e: Vec<String> = report.errors.iter().map(|p| p.to_string()).collect();
+        assert!(report.world.is_none());
+        assert!(has(&e, "world.toml: is a symbolic link"), "{e:?}");
+        assert!(!has(&e, "SECRETLINE"), "{e:?}");
+    }
+
+    /// The same for a directory above the file: `areas/a` is swapped for a
+    /// link to an outside area between the look at `areas/a/area.toml` and
+    /// its opening.
+    #[test]
+    fn a_link_swapped_in_above_a_file_is_not_followed() {
+        link_swapped_in_above(true);
+    }
+
+    /// The same, with only what Linux has: the open follows the link above,
+    /// and the look after the open refuses what was opened.
+    #[test]
+    fn a_link_swapped_in_above_a_file_is_caught_after_the_open() {
+        link_swapped_in_above(false);
+    }
+
+    fn link_swapped_in_above(refuse_links_above: bool) {
+        let outside = Outside::new(
+            "area.toml",
+            "OUTSIDE-AREA is not TOML, so reading it would quote it\n",
+        );
+        fs::create_dir_all(outside.0.join("places")).unwrap();
+        fs::write(outside.0.join("places/first.md"), FIRST).unwrap();
+        fs::write(outside.0.join("places/second.md"), SECOND).unwrap();
+        let tree = Tree::valid_with(&[]);
+        let (target, dir) = (outside.0.clone(), tree.0.join("areas/a"));
+        let report = check_racing_with(
+            &tree.0,
+            "areas/a/area.toml",
+            refuse_links_above,
+            move || {
+                fs::remove_dir_all(&dir).unwrap();
+                std::os::unix::fs::symlink(&target, &dir).unwrap();
+            },
+        );
+        let e: Vec<String> = report.errors.iter().map(|p| p.to_string()).collect();
+        assert!(report.world.is_none());
+        assert!(has(&e, "areas/a: is a symbolic link"), "{e:?}");
+        assert!(!has(&e, "OUTSIDE-AREA"), "{e:?}");
+    }
+
+    /// A FIFO swapped in after the look is refused without blocking.
+    #[test]
+    fn a_fifo_swapped_in_after_the_check_does_not_block() {
+        let tree = Tree::valid_with(&[]);
+        let file = tree.0.join("areas/a/places/second.md");
+        let root = tree.0.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let report = check_racing(&root, "areas/a/places/second.md", move || {
+                fs::remove_file(&file).unwrap();
+                let ok = std::process::Command::new("mkfifo")
+                    .arg(&file)
+                    .status()
+                    .unwrap()
+                    .success();
+                assert!(ok);
+            });
+            let _ = tx.send(
+                report
+                    .errors
+                    .iter()
+                    .map(|p| p.to_string())
+                    .collect::<Vec<_>>(),
+            );
+        });
+        let e = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("check blocked on a FIFO swapped in after the look");
+        assert!(
+            has(&e, "areas/a/places/second.md: is neither a regular file"),
+            "{e:?}"
+        );
     }
 
     #[test]
