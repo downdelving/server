@@ -4,8 +4,13 @@
 //! Methods: `initialize`, `ping`, `tools/list` and `tools/call`; the
 //! protocol's notifications (`notifications/...`, such as
 //! `notifications/initialized`) are accepted and ignored. Batches are not
-//! supported. There are exactly two tools, [`TOOL_NAMES`]. The door logs
-//! every other method before refusing it (see `door::respond`).
+//! supported. There are exactly two tools, [`TOOLS`]. The door logs every
+//! other method before refusing it (see `door::respond`).
+//!
+//! [`Method`] and [`TOOLS`] are what a row of the table of doors
+//! (`crate::doors`) is made of: the dispatcher answers only the methods its
+//! row lists, `tools/list` and `tools/call` read the row's tools and their
+//! arguments, and `doors` prints the same row.
 //!
 //! The rule for replies, which [`Incoming::expects_reply`] states and
 //! `connect` relies on: every non-blank line that is not a notification or a
@@ -13,15 +18,137 @@
 //! JSON, or not a valid request, gets an error reply with `id` null (or its
 //! own id, where it has a usable one).
 
+use downdelving_content::format::is_identifier;
 use serde_json::{Map, Value, json};
 
 /// Protocol versions this door accepts, newest first. A client asking for
 /// another is offered the newest.
 pub const PROTOCOL_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
 
-/// The door's tools, in the order `tools/list` gives them. `doors` prints this
-/// same list, so the two cannot drift apart.
-pub const TOOL_NAMES: [&str; 2] = ["look", "go"];
+/// A JSON-RPC method a door can answer. A door answers only those its row
+/// lists; any other is logged and refused (RFD 0011, Z5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Method {
+    Initialize,
+    Ping,
+    ToolsList,
+    ToolsCall,
+    /// MCP's notifications, every message without an id whose method is
+    /// under `notifications/`: accepted, and none acted on. Printed as the
+    /// one token `notifications/*` (format 1 allows no other name there).
+    Notifications,
+}
+
+impl Method {
+    /// The method's name as `doors` prints it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Method::Initialize => "initialize",
+            Method::Ping => "ping",
+            Method::ToolsList => "tools/list",
+            Method::ToolsCall => "tools/call",
+            Method::Notifications => "notifications/*",
+        }
+    }
+
+    /// Whether a request (a message with an id) named `method` is this one.
+    /// A request is never a notification, whatever it is named.
+    pub fn is_request(self, method: &str) -> bool {
+        self != Method::Notifications && self.name() == method
+    }
+
+    /// Whether a notification (a message without an id) named `method` is
+    /// this one.
+    pub fn is_notification(self, method: &str) -> bool {
+        self == Method::Notifications && method.starts_with("notifications/")
+    }
+}
+
+/// The type of a tool's argument, from RFD 0011 Z4's closed list (the
+/// registry entry states each argument's type, and `doors` prints it). Only
+/// the types some tool here uses are listed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArgType {
+    /// A string shaped as an identifier ([`is_identifier`]).
+    Identifier,
+}
+
+/// [`is_identifier`] as a JSON Schema `pattern`, for clients: slugs of
+/// lowercase letters and digits in runs joined by single hyphens, the slugs
+/// joined by single `/`. The server's check is [`is_identifier`] itself.
+pub const IDENTIFIER_PATTERN: &str = "^[a-z0-9]+(-[a-z0-9]+)*(/[a-z0-9]+(-[a-z0-9]+)*)*$";
+
+impl ArgType {
+    /// The type's name in the registry and in `doors`.
+    pub fn name(self) -> &'static str {
+        match self {
+            ArgType::Identifier => "identifier",
+        }
+    }
+
+    /// The JSON Schema `tools/list` gives an argument of this type.
+    fn schema(self, description: &str) -> Value {
+        match self {
+            ArgType::Identifier => json!({
+                "type": "string",
+                "pattern": IDENTIFIER_PATTERN,
+                "description": description,
+            }),
+        }
+    }
+
+    /// Whether `value` is of this type.
+    fn accepts(self, value: &Value) -> bool {
+        match self {
+            ArgType::Identifier => value.as_str().is_some_and(is_identifier),
+        }
+    }
+
+    /// What a value of this type must be, for a refusal.
+    fn requirement(self) -> &'static str {
+        match self {
+            ArgType::Identifier => {
+                "an identifier: lowercase letters, digits and single hyphens, such as `east` or `long-hall`, or such names joined by `/`"
+            }
+        }
+    }
+}
+
+/// One argument of a tool. Every argument is required.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Arg {
+    pub name: &'static str,
+    pub ty: ArgType,
+    /// For `tools/list`, and for the refusal of a call without it.
+    pub description: &'static str,
+}
+
+/// One tool: what `tools/list` gives, what `tools/call` checks a call's
+/// arguments against, and what `doors` prints.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Tool {
+    pub name: &'static str,
+    pub description: &'static str,
+    pub arguments: &'static [Arg],
+}
+
+/// The milestone door's tools, in the order `tools/list` gives them.
+pub const TOOLS: &[Tool] = &[
+    Tool {
+        name: "look",
+        description: "Look around: the place you are in, its description, and its exits.",
+        arguments: &[],
+    },
+    Tool {
+        name: "go",
+        description: "Go through one of the exits of the place you are in, by the exit's name as `look` lists it.",
+        arguments: &[Arg {
+            name: "exit",
+            ty: ArgType::Identifier,
+            description: "the name of an exit, as `look` lists it, such as \"east\"",
+        }],
+    },
+];
 
 pub const PARSE_ERROR: i64 = -32700;
 pub const INVALID_REQUEST: i64 = -32600;
@@ -120,20 +247,6 @@ pub fn classify(line: &str) -> Incoming {
     }
 }
 
-/// Whether a notification's method is one of the protocol's own, which
-/// change nothing (RFD 0011, Z5: "the protocol's fixed methods are
-/// `initialize`, `ping`, `tools/list` and its notifications").
-///
-/// These are deliberately not logged: they are fixed methods, and K3 asks a
-/// record only of requests that are not. The door acts on no notification
-/// at all, of any method; it only reads and drops it. The registry entry
-/// `milestone-socket-door` records the door as accepting `notifications/*`
-/// and acting on none, which is why the whole namespace is taken here rather
-/// than a list of MCP's client notifications.
-pub fn is_fixed_notification(method: &str) -> bool {
-    method.starts_with("notifications/")
-}
-
 pub fn result(id: Value, result: Value) -> Value {
     json!({ "jsonrpc": "2.0", "id": id, "result": result })
 }
@@ -157,29 +270,31 @@ pub fn initialize_result(params: &Value) -> Value {
     })
 }
 
-/// The tool definitions `tools/list` returns, one per name in [`TOOL_NAMES`].
-pub fn tool_definitions() -> Vec<Value> {
-    TOOL_NAMES
+/// The tool definitions `tools/list` returns, one for each of `tools`, made
+/// from the tool and its arguments and from nothing else.
+pub fn tool_definitions(tools: &[Tool]) -> Vec<Value> {
+    tools
         .iter()
-        .map(|name| match *name {
-            "look" => json!({
-                "name": "look",
-                "description": "Look around: the place you are in, its description, and its exits.",
-                "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false },
-            }),
-            "go" => json!({
-                "name": "go",
-                "description": "Go through one of the exits of the place you are in, by the exit's name as `look` lists it.",
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "exit": { "type": "string", "description": "The exit's name, such as \"east\"." }
-                    },
-                    "required": ["exit"],
-                    "additionalProperties": false,
-                },
-            }),
-            other => unreachable!("no definition for tool {other}"),
+        .map(|tool| {
+            let properties: Map<String, Value> = tool
+                .arguments
+                .iter()
+                .map(|a| (a.name.to_string(), a.ty.schema(a.description)))
+                .collect();
+            let mut schema = json!({
+                "type": "object",
+                "properties": properties,
+                "additionalProperties": false,
+            });
+            if !tool.arguments.is_empty() {
+                let required: Vec<&str> = tool.arguments.iter().map(|a| a.name).collect();
+                schema["required"] = json!(required);
+            }
+            json!({
+                "name": tool.name,
+                "description": tool.description,
+                "inputSchema": schema,
+            })
         })
         .collect()
 }
@@ -207,8 +322,10 @@ pub enum CallError {
     BadArguments(String),
 }
 
-/// Reads the `params` of a `tools/call`.
-pub fn parse_tool_call(params: &Value) -> Result<ToolCall, CallError> {
+/// Reads the `params` of a `tools/call` to one of `tools`, and checks its
+/// arguments against that tool's: no other name, each one given, each of its
+/// type. Nothing is done with an argument before it passes.
+pub fn parse_tool_call(tools: &[Tool], params: &Value) -> Result<ToolCall, CallError> {
     let Some(params) = params.as_object() else {
         return Err(CallError::BadParams("`params` must be an object".into()));
     };
@@ -217,12 +334,13 @@ pub fn parse_tool_call(params: &Value) -> Result<ToolCall, CallError> {
             "`params.name` must be a string".into(),
         ));
     };
-    if !TOOL_NAMES.contains(&name) {
+    let Some(tool) = tools.iter().find(|t| t.name == name) else {
+        let names: Vec<&str> = tools.iter().map(|t| t.name).collect();
         return Err(CallError::UnknownTool(format!(
             "there is no tool `{name}`; the tools are {}",
-            TOOL_NAMES.join(" and ")
+            names.join(" and ")
         )));
-    }
+    };
     let empty = Map::new();
     let args = match params.get("arguments") {
         None | Some(Value::Null) => &empty,
@@ -233,32 +351,51 @@ pub fn parse_tool_call(params: &Value) -> Result<ToolCall, CallError> {
             ));
         }
     };
-    match name {
-        "look" => {
-            if let Some(k) = args.keys().next() {
-                return Err(CallError::BadArguments(format!(
-                    "look takes no arguments, but was given `{k}`"
-                )));
-            }
-            Ok(ToolCall::Look)
-        }
-        "go" => {
-            if let Some(k) = args.keys().find(|k| *k != "exit") {
-                return Err(CallError::BadArguments(format!(
-                    "go takes only `exit`, but was given `{k}`"
-                )));
-            }
-            match args.get("exit") {
-                Some(Value::String(exit)) if !exit.trim().is_empty() => {
-                    Ok(ToolCall::Go { exit: exit.clone() })
-                }
-                _ => Err(CallError::BadArguments(
-                    "go needs `exit`: the name of an exit, as `look` lists it".into(),
-                )),
-            }
-        }
-        other => unreachable!("tool {other} is in TOOL_NAMES but not handled"),
+    if let Some(k) = args
+        .keys()
+        .find(|k| !tool.arguments.iter().any(|a| a.name == *k))
+    {
+        let taken: Vec<String> = tool
+            .arguments
+            .iter()
+            .map(|a| format!("`{}`", a.name))
+            .collect();
+        return Err(CallError::BadArguments(if taken.is_empty() {
+            format!("{name} takes no arguments, but was given `{k}`")
+        } else {
+            format!(
+                "{name} takes only {}, but was given `{k}`",
+                taken.join(", ")
+            )
+        }));
     }
+    for a in tool.arguments {
+        match args.get(a.name) {
+            None => {
+                return Err(CallError::BadArguments(format!(
+                    "{name} needs `{}`: {}",
+                    a.name, a.description
+                )));
+            }
+            // The value is not repeated: it may be a megabyte, and the use
+            // log already holds it.
+            Some(v) if !a.ty.accepts(v) => {
+                return Err(CallError::BadArguments(format!(
+                    "{name}'s `{}` must be {}",
+                    a.name,
+                    a.ty.requirement()
+                )));
+            }
+            Some(_) => {}
+        }
+    }
+    // Every argument has passed its check above.
+    let text = |arg: &str| args[arg].as_str().unwrap_or_default().to_string();
+    Ok(match name {
+        "look" => ToolCall::Look,
+        "go" => ToolCall::Go { exit: text("exit") },
+        other => unreachable!("tool {other} is in the table but not handled"),
+    })
 }
 
 #[cfg(test)]
@@ -275,8 +412,12 @@ mod tests {
                 params: Value::Null
             }
         );
-        assert!(is_fixed_notification("notifications/initialized"));
-        assert!(!is_fixed_notification("tools/call"));
+        assert!(Method::Notifications.is_notification("notifications/initialized"));
+        assert!(!Method::Notifications.is_notification("tools/call"));
+        assert!(!Method::Notifications.is_request("notifications/initialized"));
+        assert!(!Method::Notifications.is_request("notifications/*"));
+        assert!(Method::ToolsCall.is_request("tools/call"));
+        assert!(!Method::ToolsCall.is_notification("tools/call"));
         assert_eq!(
             classify(r#"{"jsonrpc":"2.0","id":3,"result":{}}"#),
             Incoming::Response
@@ -306,43 +447,103 @@ mod tests {
         }
     }
 
+    fn parse(params: Value) -> Result<ToolCall, CallError> {
+        parse_tool_call(TOOLS, &params)
+    }
+
     #[test]
     fn parses_tool_calls() {
+        assert_eq!(parse(json!({"name": "look"})), Ok(ToolCall::Look));
         assert_eq!(
-            parse_tool_call(&json!({"name": "look"})),
-            Ok(ToolCall::Look)
-        );
-        assert_eq!(
-            parse_tool_call(&json!({"name": "go", "arguments": {"exit": "east"}})),
+            parse(json!({"name": "go", "arguments": {"exit": "east"}})),
             Ok(ToolCall::Go {
                 exit: "east".into()
             })
         );
+        assert_eq!(
+            parse(json!({"name": "go", "arguments": {}})),
+            Err(CallError::BadArguments(
+                "go needs `exit`: the name of an exit, as `look` lists it, such as \"east\"".into()
+            ))
+        );
+        assert_eq!(
+            parse(json!({"name": "look", "arguments": {"x": 1}})),
+            Err(CallError::BadArguments(
+                "look takes no arguments, but was given `x`".into()
+            ))
+        );
+        assert_eq!(
+            parse(json!({"name": "go", "arguments": {"exit": "east", "x": 1}})),
+            Err(CallError::BadArguments(
+                "go takes only `exit`, but was given `x`".into()
+            ))
+        );
         assert!(matches!(
-            parse_tool_call(&json!({"name": "go", "arguments": {}})),
-            Err(CallError::BadArguments(_))
-        ));
-        assert!(matches!(
-            parse_tool_call(&json!({"name": "look", "arguments": {"x": 1}})),
-            Err(CallError::BadArguments(_))
-        ));
-        assert!(matches!(
-            parse_tool_call(&json!({"name": "fly"})),
+            parse(json!({"name": "fly"})),
             Err(CallError::UnknownTool(_))
         ));
-        assert!(matches!(
-            parse_tool_call(&json!("look")),
-            Err(CallError::BadParams(_))
-        ));
+        assert!(matches!(parse(json!("look")), Err(CallError::BadParams(_))));
+    }
+
+    /// The registry types `go`'s `exit` `identifier`: anything else is
+    /// refused before the world sees it.
+    #[test]
+    fn go_takes_only_an_identifier() {
+        for good in ["east", "long-hall", "areas/test/places/second"] {
+            assert_eq!(
+                parse(json!({"name": "go", "arguments": {"exit": good}})),
+                Ok(ToolCall::Go { exit: good.into() }),
+                "{good}"
+            );
+        }
+        let huge = "e".repeat(1 << 20);
+        for bad in [
+            json!("East"),
+            json!(" east"),
+            json!("east "),
+            json!("north gate"),
+            json!(""),
+            json!("   "),
+            json!("a--b"),
+            json!("../x"),
+            json!("é"),
+            json!(format!("{huge} ")),
+            json!(5),
+            json!(null),
+            json!(["east"]),
+        ] {
+            let Err(CallError::BadArguments(m)) =
+                parse(json!({"name": "go", "arguments": {"exit": bad}}))
+            else {
+                panic!("{bad} was not refused");
+            };
+            assert!(m.starts_with("go's `exit` must be an identifier"), "{m}");
+            assert!(m.len() < 200, "the refusal repeats the value: {m}");
+        }
     }
 
     #[test]
     fn every_tool_has_a_definition() {
-        let names: Vec<_> = tool_definitions()
-            .iter()
-            .map(|d| d["name"].as_str().unwrap().to_string())
-            .collect();
-        assert_eq!(names, TOOL_NAMES);
+        let defs = tool_definitions(TOOLS);
+        let names: Vec<_> = defs.iter().map(|d| d["name"].as_str().unwrap()).collect();
+        assert_eq!(names, ["look", "go"]);
+        assert_eq!(
+            defs[0]["inputSchema"],
+            json!({ "type": "object", "properties": {}, "additionalProperties": false })
+        );
+        assert_eq!(
+            defs[1]["inputSchema"],
+            json!({
+                "type": "object",
+                "properties": { "exit": {
+                    "type": "string",
+                    "pattern": IDENTIFIER_PATTERN,
+                    "description": "the name of an exit, as `look` lists it, such as \"east\"",
+                } },
+                "required": ["exit"],
+                "additionalProperties": false,
+            })
+        );
     }
 
     #[test]

@@ -89,38 +89,122 @@ fn socket_modes_and_use_log() {
     assert_eq!(mode & 0o777, 0o600);
 }
 
+/// The JSON Schema the server gives an argument of each format-1 type
+/// (`mcp::ArgType`), restated here so the test does not read it from the
+/// code it checks.
+fn schema_of(ty: &str) -> serde_json::Value {
+    match ty {
+        "identifier" => json!({
+            "type": "string",
+            "pattern": "^[a-z0-9]+(-[a-z0-9]+)*(/[a-z0-9]+(-[a-z0-9]+)*)*$",
+        }),
+        other => panic!("doors prints an argument type this test does not know: {other}"),
+    }
+}
+
+/// RFD 0011, Z5: what `doors` prints is what the door serves. The tools and
+/// each tool's arguments, by name and type, against `tools/list` as served;
+/// and the methods, against what the door answers.
 #[test]
-fn doors_lists_what_the_door_serves() {
+fn doors_prints_what_the_door_serves() {
     let out = Command::new(bin()).arg("doors").output().unwrap();
     assert!(out.status.success());
     let text = String::from_utf8(out.stdout).unwrap();
-    assert_eq!(text.matches("[[door]]").count(), 1, "{text}");
-    for line in [
-        "id = \"milestone-socket-door\"",
-        "kind = \"tool\"",
-        "protocol = \"mcp\"",
-        "transport = \"unix-socket\"",
-        "socket_mode = \"0600\"",
-        "directory_mode = \"0700\"",
-        "authentication = \"none\"",
-        "tools = [\"go\", \"look\"]",
-    ] {
-        assert!(text.lines().any(|l| l == line), "missing {line}:\n{text}");
-    }
+    let printed: toml::Table = text.parse().unwrap();
+    assert_eq!(printed["format"].as_integer(), Some(1), "{text}");
+    let doors = printed["door"].as_array().unwrap();
+    assert_eq!(doors.len(), 1, "{text}");
+    let door = doors[0].as_table().unwrap();
+    assert_eq!(door["id"].as_str(), Some("milestone-socket-door"));
+    assert_eq!(door["transport"].as_str(), Some("unix-socket"));
+    assert_eq!(door["socket_mode"].as_str(), Some("0600"));
+    assert_eq!(door["directory_mode"].as_str(), Some("0700"));
 
-    // The tools `doors` names are the tools the door lists.
     let s = Scratch::new("doors");
     let _server = Server::start(&s);
     let mut c = Client::start(&s);
+    c.initialize();
+
+    // Tools and arguments.
     let r = c.request("tools/list", json!({}));
-    let mut names: Vec<String> = r["result"]["tools"]
+    let served = r["result"]["tools"].as_array().unwrap();
+    let printed_tools = door["tool"].as_array().unwrap();
+    let mut served_names: Vec<&str> = served.iter().map(|t| t["name"].as_str().unwrap()).collect();
+    let mut printed_names: Vec<&str> = printed_tools
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    served_names.sort_unstable();
+    printed_names.sort_unstable();
+    assert_eq!(served_names, printed_names);
+    assert_eq!(served_names, ["go", "look"], "tools/list keeps its tools");
+    for tool in printed_tools {
+        let name = tool["name"].as_str().unwrap();
+        let schema = &served.iter().find(|t| t["name"] == name).unwrap()["inputSchema"];
+        assert_eq!(schema["type"], "object", "{name}");
+        assert_eq!(schema["additionalProperties"], false, "{name}");
+        let properties = schema["properties"].as_object().unwrap();
+        let arguments = tool["arguments"].as_array().unwrap();
+        assert_eq!(properties.len(), arguments.len(), "{name}: {schema}");
+        let mut required: Vec<&str> = Vec::new();
+        for a in arguments {
+            let (arg, ty) = (a["name"].as_str().unwrap(), a["type"].as_str().unwrap());
+            let mut served_arg = properties
+                .get(arg)
+                .unwrap_or_else(|| panic!("{name}: `{arg}` is printed but not served"))
+                .clone();
+            served_arg.as_object_mut().unwrap().remove("description");
+            assert_eq!(served_arg, schema_of(ty), "{name}: `{arg}`");
+            required.push(arg);
+        }
+        let served_required: Vec<&str> = schema
+            .get("required")
+            .map(|r| {
+                r.as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|v| v.as_str().unwrap())
+                    .collect()
+            })
+            .unwrap_or_default();
+        assert_eq!(
+            served_required, required,
+            "{name}: every argument is required"
+        );
+    }
+
+    // Methods: each printed one is answered; one not printed is refused.
+    let methods: Vec<&str> = door["methods"]
         .as_array()
         .unwrap()
         .iter()
-        .map(|t| format!("\"{}\"", t["name"].as_str().unwrap()))
+        .map(|m| m.as_str().unwrap())
         .collect();
-    names.sort();
-    assert!(text.contains(&format!("tools = [{}]", names.join(", "))));
+    assert_eq!(
+        methods,
+        [
+            "initialize",
+            "notifications/*",
+            "ping",
+            "tools/call",
+            "tools/list"
+        ]
+    );
+    for m in ["initialize", "ping", "tools/list"] {
+        assert!(c.request(m, json!({}))["result"].is_object(), "{m}");
+    }
+    let r = c.request("tools/call", json!({ "name": "look" }));
+    assert_eq!(r["result"]["isError"], false, "{r}");
+    c.send_line(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#);
+    c.assert_silent();
+    for m in [
+        "resources/list",
+        "notifications/initialized",
+        "notifications/*",
+    ] {
+        let r = c.request(m, json!({}));
+        assert_eq!(r["error"]["code"], -32601, "{m}: {r}");
+    }
 }
 
 #[test]

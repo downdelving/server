@@ -16,3 +16,6 @@ tokio = { workspace = true, features = ["rt", "net", "io-util", "signal", "sync"
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+toml.workspace = true
