@@ -78,12 +78,14 @@ pub struct Report {
 /// after the open every directory from the root down is looked at again
 /// (none may be a link) and the path must still name the very file opened
 /// (device and inode); only then is the file read and used. What remains on
-/// Linux: someone who can write the tree and who swaps a directory above the
-/// file to a link before the open and back again between the directory
-/// checks and the last check, twice in the right instants, can have an
-/// outside file read. Its text is then parsed as part of the world. Listing
-/// a directory (`read_dir`) follows a link above it in the same way; the
-/// same checks after the listing refuse it, with the same window, and a
+/// Linux: someone who can write the tree can have an outside file read if a
+/// directory above the file is a link at the open, a real directory while
+/// the directories are looked at again, and the same link again at the last
+/// check of the path: three transitions, each in the right instant (each
+/// can be one `renameat2(RENAME_EXCHANGE)`). Its text is then parsed as part
+/// of the world. Listing a directory (`read_dir`) follows a link above it in
+/// the same way; the same look after the listing refuses it, needing two
+/// transitions (a link at the listing, a directory at the look), and a
 /// listing reveals names, never contents.
 ///
 /// Errors: such an entry; a file that is missing, unreadable, too large or
@@ -110,9 +112,21 @@ fn run(mut l: Loader) -> Report {
     }
 }
 
-/// See [`Loader::before_open`].
+/// See [`Loader::hook`].
 #[cfg(test)]
-type Hook = Box<dyn FnMut(&str)>;
+type Hook = Box<dyn FnMut(Moment, &str)>;
+
+/// Moments at which a test may change the tree under a load.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Moment {
+    /// A file has been looked at and is about to be opened.
+    BeforeOpen,
+    /// A file has been opened and is about to be checked.
+    AfterOpen,
+    /// A directory is about to be listed.
+    BeforeList,
+}
 
 struct Loader {
     /// The root as the operator named it, for messages.
@@ -122,11 +136,11 @@ struct Loader {
     root: PathBuf,
     errors: Vec<Problem>,
     findings: Vec<Problem>,
-    /// Called with a file's path relative to the root after it has been
-    /// looked at and before it is opened, so that a test can change the tree
-    /// in exactly that moment. Never in a build that is not a test.
+    /// Called at each [`Moment`] with the path concerned (relative to the
+    /// root), so that a test can change the tree in exactly that moment.
+    /// Never in a build that is not a test.
     #[cfg(test)]
-    before_open: Option<Hook>,
+    hook: Option<Hook>,
     /// Whether to ask the system to refuse a link anywhere in the path, where
     /// it can. Tests turn it off to exercise, on macOS, what Linux relies on.
     #[cfg(test)]
@@ -150,9 +164,16 @@ impl Loader {
             errors: Vec::new(),
             findings: Vec::new(),
             #[cfg(test)]
-            before_open: None,
+            hook: None,
             #[cfg(test)]
             refuse_links_above: true,
+        }
+    }
+
+    #[cfg(test)]
+    fn at(&mut self, moment: Moment, rel: &str) {
+        if let Some(hook) = self.hook.as_mut() {
+            hook(moment, rel);
         }
     }
 
@@ -181,6 +202,8 @@ impl Loader {
     fn entries(&mut self, rel: &str) -> Vec<(String, Kind)> {
         let dir = self.root.join(rel);
         let shown = if rel.is_empty() { "." } else { rel };
+        #[cfg(test)]
+        self.at(Moment::BeforeList, rel);
         let read = match fs::read_dir(&dir) {
             Ok(read) => read,
             Err(e) => {
@@ -266,9 +289,7 @@ impl Loader {
             }
         }
         #[cfg(test)]
-        if let Some(hook) = self.before_open.as_mut() {
-            hook(rel);
-        }
+        self.at(Moment::BeforeOpen, rel);
         // The tree may have changed since the look above: open without
         // following a link, and judge the handle, not the path (see `check`).
         let parent = rel.rsplit_once('/').map(|(p, _)| p);
@@ -302,6 +323,8 @@ impl Loader {
             self.error(rel, NOT_FILE);
             return None;
         }
+        #[cfg(test)]
+        self.at(Moment::AfterOpen, rel);
         if let Some((at, why)) = parent.and_then(|p| self.linked_dir(p)) {
             self.error(at, why);
             return None;
@@ -1038,17 +1061,99 @@ mod tests {
         refuse_links_above: bool,
         hook: impl FnOnce() + 'static,
     ) -> Report {
-        let mut l = Loader::new(root);
-        l.refuse_links_above = refuse_links_above;
         let mut hook = Some(hook);
-        l.before_open = Some(Box::new(move |rel: &str| {
-            if rel == target
+        check_with_hook(root, refuse_links_above, move |moment, rel| {
+            if moment == Moment::BeforeOpen
+                && rel == target
                 && let Some(h) = hook.take()
             {
                 h();
             }
-        }));
+        })
+    }
+
+    fn check_with_hook(
+        root: &Path,
+        refuse_links_above: bool,
+        hook: impl FnMut(Moment, &str) + 'static,
+    ) -> Report {
+        let mut l = Loader::new(root);
+        l.refuse_links_above = refuse_links_above;
+        l.hook = Some(Box::new(hook));
         run(l)
+    }
+
+    fn strings(problems: &[Problem]) -> Vec<String> {
+        problems.iter().map(|p| p.to_string()).collect()
+    }
+
+    /// The last check, that the path still names the very file opened
+    /// (device and inode), on its own: `areas/a` is a link to an outside
+    /// area at the open (which, as on Linux, follows it) and the real
+    /// directory again by the time the directories are looked at. Only the
+    /// device and inode tell that what was opened is not the file in the tree.
+    #[test]
+    fn a_link_swapped_in_and_out_around_the_open_is_caught() {
+        let outside = Outside::new(
+            "area.toml",
+            "OUTSIDE-AREA is not TOML, so reading it would quote it\n",
+        );
+        let tree = Tree::valid_with(&[]);
+        let (target, dir) = (outside.0.clone(), tree.0.join("areas/a"));
+        let aside = tree.0.join("areas-a-aside");
+        let target_rel = "areas/a/area.toml";
+        let report = check_with_hook(&tree.0, false, move |moment, rel| {
+            if rel != target_rel {
+                return;
+            }
+            match moment {
+                Moment::BeforeOpen => {
+                    fs::rename(&dir, &aside).unwrap();
+                    std::os::unix::fs::symlink(&target, &dir).unwrap();
+                }
+                Moment::AfterOpen => {
+                    fs::remove_file(&dir).unwrap();
+                    fs::rename(&aside, &dir).unwrap();
+                }
+                Moment::BeforeList => {}
+            }
+        });
+        let e = strings(&report.errors);
+        assert!(report.world.is_none());
+        assert!(
+            has(
+                &e,
+                "areas/a/area.toml: changed while the tree was being read"
+            ),
+            "{e:?}"
+        );
+        assert!(!has(&e, "OUTSIDE-AREA"), "{e:?}");
+    }
+
+    /// The look after a listing: `areas/a` is a link to an outside directory
+    /// when it is listed. The listing is refused, so no outside name is ever
+    /// reported.
+    #[test]
+    fn a_link_swapped_in_before_a_listing_is_refused() {
+        let outside = Outside::new("OUTSIDE-NAME.txt", "x");
+        let tree = Tree::valid_with(&[]);
+        let (target, dir) = (outside.0.clone(), tree.0.join("areas/a"));
+        let aside = tree.0.join("areas-a-aside");
+        let mut done = false;
+        let report = check_with_hook(&tree.0, false, move |moment, rel| {
+            if moment == Moment::BeforeList && rel == "areas/a" && !done {
+                done = true;
+                fs::rename(&dir, &aside).unwrap();
+                std::os::unix::fs::symlink(&target, &dir).unwrap();
+            }
+        });
+        let e = strings(&report.errors);
+        let f = strings(&report.findings);
+        assert!(has(&e, "areas/a: is a symbolic link"), "{e:?}");
+        assert!(
+            !has(&e, "OUTSIDE-NAME") && !has(&f, "OUTSIDE-NAME"),
+            "{e:?} {f:?}"
+        );
     }
 
     /// Issue 2, made deterministic: `world.toml` is a regular file when it is
