@@ -1,0 +1,69 @@
+# RFD 0011, Z6: the build check. Builds the binary as shipped, prints its
+# doors, and compares them with the registry in downdelving/rfd at the head
+# of its main branch at that moment. It fails if the build exposes a door,
+# method, tool or argument the registry does not allow, or one whose removal
+# condition is met.
+#
+# Never pinned to a commit of rfd: a pin would let a door outlive its removal
+# condition until someone moved it (Z6, "At which commit of rfd"). When rfd's
+# main moves, nothing here reruns at once; the next pull request, push to
+# main or daily run reads the new head (Z6, "When rfd's main moves").
+#
+# What it does not do (Z6): it does not stop a server already running. On a
+# pull request this workflow and `doors` are that pull request's own, so a
+# change can weaken the check that judges it; the reviewer of a pull request
+# touching this file, the table of doors (crates/downdelving/src/doors.rs),
+# the listening module (door.rs) or the tests comparing them still compares
+# `doors` with the registry by hand, and says so.
+#
+# Z6 step 6 makes this job a required check on main; that is a repository
+# setting, not something this file can do.
+name: doors
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  schedule:
+    # Daily on main (Z6 gives daily as a guess). Scheduled runs use the
+    # default branch.
+    - cron: "17 5 * * *"
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  doors:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Build the binary as shipped
+        run: cargo build --release --locked -p downdelving
+
+      - name: Print its doors
+        run: |
+          target/release/downdelving doors > "$RUNNER_TEMP/doors.toml"
+          cat "$RUNNER_TEMP/doors.toml"
+
+      - name: Clone rfd at the head of main
+        run: |
+          git clone --depth 1 --branch main https://github.com/downdelving/rfd "$RUNNER_TEMP/rfd"
+          commit=$(git -C "$RUNNER_TEMP/rfd" rev-parse HEAD)
+          echo "rfd main is at $commit"
+
+      - name: Build rfd-check from that checkout
+        run: cargo build --release --locked --manifest-path "$RUNNER_TEMP/rfd/Cargo.toml" -p rfd-check
+
+      - name: Compare the doors with the registry
+        run: |
+          "$RUNNER_TEMP/rfd/target/release/rfd-check" doors \
+            --root "$RUNNER_TEMP/rfd" \
+            --exposed "$RUNNER_TEMP/doors.toml" \
+            --today "$(date -u +%F)"
