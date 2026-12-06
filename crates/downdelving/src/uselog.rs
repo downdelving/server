@@ -20,7 +20,8 @@
 //! - `open` and `close`: a connection, which is one `session`, opens or
 //!   closes. `open` is written, durably, before the world is asked for a
 //!   session; a connection whose `open` cannot be written is refused and no
-//!   session ever exists for it.
+//!   session ever exists for it. An `open` with no `close` in a run that has
+//!   no `stop` means the process died, or the log broke (see below).
 //! - `call`: a tool call, with `session`, `call` (a number unique within the
 //!   run), `tool` and `arguments`, written durably *before* the call is
 //!   handed to the world loop. A call whose record cannot be written is
@@ -28,9 +29,18 @@
 //!   ever without its line, however the process ends afterwards.
 //! - `outcome`: what the call did, with `session`, `call`, `tool`, `outcome`
 //!   (`done`, `refused`, `failed` or `invalid`) and, unless it is `done`,
-//!   `detail`. A call killed before its outcome has its `call` line and none
-//!   other: the process died between them, and whether its change committed
-//!   is read from the store.
+//!   `detail`. A `call` with no `outcome` means one of two things, and the
+//!   log alone cannot say which:
+//!   - the process died between them (killed, or the machine stopped); the
+//!     call may or may not have been carried out, and whether its change
+//!     committed is read from the store; or
+//!   - the log was found broken by the check made just *after* the `call`
+//!     record was written and synced (see below): the record is on disk, but
+//!     the call was refused and never reached the world. Nothing more is
+//!     written to a log judged broken, not even to say this, so the run also
+//!     has no `stop`. The server's standard error names the refused call
+//!     ("call N (session S) is refused and was not carried out"), and the
+//!     store shows that nothing changed.
 //! - `request`: a request that is not one of the fixed methods, written
 //!   durably before it is answered, with `session` and either `method` and
 //!   `params` (and `notification`, for one without an id), or `line` and
@@ -297,8 +307,12 @@ impl UseLog {
         }
         if let Err(e) = inner.sink.append(line.as_bytes()) {
             let why = format!("the use log cannot be written ({e})");
+            // The record may be on disk already (the check after the sync
+            // failed), and nothing more is written to a broken log; so say
+            // here what became of what it records. See the module's doc.
             eprintln!(
-                "downdelving: {why}; the door refuses every use until the server is restarted with a writable log"
+                "downdelving: {why}; {}; the door refuses every use until the server is restarted with a writable log",
+                fate(&entry)
             );
             inner.broken = Some(why.clone());
             return Err(why);
@@ -398,6 +412,25 @@ impl UseLog {
     }
 }
 
+/// What became of what `entry` records, when writing it broke the log. Its
+/// line may or may not be in the log.
+fn fate(entry: &Value) -> String {
+    let event = entry["event"].as_str().unwrap_or("?");
+    let (session, call) = (&entry["session"], &entry["call"]);
+    match event {
+        "call" => format!(
+            "call {call} (session {session}) is refused and was not carried out, though its `call` record may be in the log"
+        ),
+        "open" => format!(
+            "session {session} is refused and was never opened, though its `open` record may be in the log"
+        ),
+        "request" => format!(
+            "a request on session {session} is refused, and its `request` record may be in the log"
+        ),
+        other => format!("this `{other}` record may or may not be in the log"),
+    }
+}
+
 /// `t` as an RFC 3339 UTC timestamp with milliseconds.
 pub fn utc_timestamp(t: SystemTime) -> String {
     let since = t.duration_since(UNIX_EPOCH).unwrap_or_default();
@@ -426,6 +459,20 @@ pub fn utc_timestamp(t: SystemTime) -> String {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    /// What standard error says when a record broke the log: for a call,
+    /// that it was refused and not carried out, though its record may be in
+    /// the log (the case a `call` with no `outcome` cannot tell apart).
+    #[test]
+    fn a_refused_record_is_named() {
+        let call = json!({ "event": "call", "session": 2, "call": 7 });
+        assert_eq!(
+            fate(&call),
+            "call 7 (session 2) is refused and was not carried out, though its `call` record may be in the log"
+        );
+        let open = json!({ "event": "open", "session": 3 });
+        assert!(fate(&open).starts_with("session 3 is refused and was never opened"));
+    }
 
     #[test]
     fn timestamps() {

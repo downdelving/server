@@ -1,5 +1,5 @@
 //! The use log while the server runs (RFD 0011, K3 and Z12; issue 3): a log
-//! removed, replaced or made unwritable, or a data directory opened up, shuts
+//! removed, replaced, truncated or made unwritable, or a data directory opened up, shuts
 //! the door before the next use; requests that are not the protocol's fixed
 //! methods are logged; a torn line does not swallow the next record; and
 //! `connect` says truthfully that nothing was done.
@@ -77,6 +77,18 @@ fn a_use_log_made_unwritable_shuts_the_door() {
     tampering_shuts_the_door("rolog", |s| {
         let log = s.data().join("use.log");
         fs::set_permissions(log, fs::Permissions::from_mode(0o400)).unwrap();
+    });
+}
+
+#[test]
+fn a_use_log_truncated_in_place_shuts_the_door() {
+    tampering_shuts_the_door("trunclog", |s| {
+        fs::OpenOptions::new()
+            .write(true)
+            .open(s.data().join("use.log"))
+            .unwrap()
+            .set_len(0)
+            .unwrap();
     });
 }
 

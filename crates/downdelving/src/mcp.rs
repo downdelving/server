@@ -123,6 +123,13 @@ pub fn classify(line: &str) -> Incoming {
 /// Whether a notification's method is one of the protocol's own, which
 /// change nothing (RFD 0011, Z5: "the protocol's fixed methods are
 /// `initialize`, `ping`, `tools/list` and its notifications").
+///
+/// These are deliberately not logged: they are fixed methods, and K3 asks a
+/// record only of requests that are not. The door acts on no notification
+/// at all, of any method; it only reads and drops it. The registry entry
+/// `milestone-socket-door` records the door as accepting `notifications/*`
+/// and acting on none, which is why the whole namespace is taken here rather
+/// than a list of MCP's client notifications.
 pub fn is_fixed_notification(method: &str) -> bool {
     method.starts_with("notifications/")
 }

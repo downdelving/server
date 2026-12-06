@@ -136,7 +136,7 @@ pub async fn serve_connection(
     let session = match log.open_session() {
         Ok(session) => session,
         Err(why) => {
-            refuse(&mut reader, &mut write, &why).await;
+            refuse(&mut reader, &mut write, &why, &mut stop).await;
             return;
         }
     };
@@ -152,9 +152,13 @@ pub async fn serve_connection(
     loop {
         buf.clear();
         let mut limited = (&mut reader).take(MAX_LINE as u64 + 1);
+        // Biased, stop first: once the server is stopping, no further line
+        // is taken up, even one already waiting, so no new call starts
+        // during the drain.
         let read = tokio::select! {
-            read = limited.read_until(b'\n', &mut buf) => read,
+            biased;
             () = stopping(&mut stop) => break,
+            read = limited.read_until(b'\n', &mut buf) => read,
         };
         match read {
             Ok(0) | Err(_) => break,
@@ -218,11 +222,23 @@ fn refusal(id: Value, why: &str) -> Value {
 /// if that line expects an answer, with [`refusal`], and returns, which
 /// closes it. So a client is told that nothing was done rather than finding
 /// the connection gone without a word. Nothing in the line is carried out.
-async fn refuse(reader: &mut BufReader<OwnedReadHalf>, write: &mut OwnedWriteHalf, why: &str) {
+/// It waits for that line at most [`REFUSAL_WAIT`], and not at all once the
+/// server is stopping, so a refused connection never holds up a stop.
+async fn refuse(
+    reader: &mut BufReader<OwnedReadHalf>,
+    write: &mut OwnedWriteHalf,
+    why: &str,
+    stop: &mut watch::Receiver<bool>,
+) {
     let mut buf = Vec::new();
     let mut limited = reader.take(MAX_LINE as u64 + 1);
     let read = limited.read_until(b'\n', &mut buf);
-    let Ok(Ok(n)) = tokio::time::timeout(REFUSAL_WAIT, read).await else {
+    let read = tokio::select! {
+        biased;
+        () = stopping(stop) => return,
+        read = tokio::time::timeout(REFUSAL_WAIT, read) => read,
+    };
+    let Ok(Ok(n)) = read else {
         return;
     };
     if n == 0 {
@@ -558,6 +574,66 @@ pub(crate) mod tests {
         assert!(refused(&reply), "{reply}");
         // The world has never opened a session: its first is still to come.
         assert_eq!(f.world.open().await.unwrap(), 1);
+    }
+
+    /// A request that is not a fixed method, or a line that is not a
+    /// request, whose `request` record cannot be written is answered saying
+    /// that nothing was done, not with the ordinary error.
+    #[tokio::test]
+    async fn a_request_that_cannot_be_logged_is_refused_saying_so() {
+        let f = fixture("reqfail", 0);
+        let ids = f.session().await;
+        let unknown = mcp::classify(r#"{"jsonrpc":"2.0","id":3,"method":"resources/list"}"#);
+        let reply = respond(unknown, "", ids, &f.world, &f.log).await.unwrap();
+        assert!(refused(&reply), "{reply}");
+        assert_eq!(reply["id"], 3);
+        let invalid = mcp::classify(r#"{"jsonrpc":"2.0","id":4}"#);
+        let reply = respond(invalid, "", ids, &f.world, &f.log).await.unwrap();
+        assert!(refused(&reply), "{reply}");
+        assert_eq!(reply["id"], 4);
+    }
+
+    /// Once the server is stopping, a line already waiting is not taken up:
+    /// no call is logged or carried out. Without the bias towards the stop
+    /// this fails about half the time per round, so it runs many rounds.
+    #[tokio::test]
+    async fn a_waiting_line_is_not_served_after_the_stop() {
+        for round in 0..32 {
+            let f = fixture(&format!("biased{round}"), usize::MAX);
+            let (client, server) = UnixStream::pair().unwrap();
+            let (_tx, stop) = watch::channel(true);
+            let (_read, mut write) = client.into_split();
+            write
+                .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"go\",\"arguments\":{\"exit\":\"east\"}}}\n")
+                .await
+                .unwrap();
+            serve_connection(server, f.world.clone(), f.log.clone(), stop).await;
+            let lines = f.lines.lock().unwrap().clone();
+            assert!(
+                !lines.iter().any(|l| l.contains("\"call\"")),
+                "round {round}: a call was served after the stop: {lines:?}"
+            );
+        }
+    }
+
+    /// A refused connection that sends nothing does not hold up a stop for
+    /// the whole [`REFUSAL_WAIT`].
+    #[tokio::test]
+    async fn a_refused_connection_does_not_hold_up_a_stop() {
+        let f = fixture("refstop", 0);
+        let (client, server) = UnixStream::pair().unwrap();
+        let (tx, stop) = watch::channel(false);
+        let served = tokio::spawn(serve_connection(
+            server,
+            f.world.clone(),
+            f.log.clone(),
+            stop,
+        ));
+        tokio::task::yield_now().await;
+        tx.send(true).unwrap();
+        let ended = tokio::time::timeout(REFUSAL_WAIT / 5, served).await;
+        assert!(ended.is_ok(), "the refused connection waited out the stop");
+        drop(client);
     }
 
     const CHILD: &str = "DD_KILL_CHILD";
