@@ -12,6 +12,9 @@
 //! request is outstanding, `connect` answers it with an error saying the
 //! request may or may not have taken effect, rather than sending it twice. If
 //! the server is not running, requests are answered with an error saying so.
+//! A server whose use log cannot be written refuses a new connection by
+//! answering its first request with an error saying that nothing was done;
+//! that answer is relayed like any other.
 
 use std::io::{self, BufRead, BufReader, ErrorKind, Write};
 use std::os::unix::net::UnixStream;

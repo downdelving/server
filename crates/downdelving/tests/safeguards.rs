@@ -89,6 +89,29 @@ fn stop_during_moves(tag: &str, signal: &str, after: usize) {
         consistent,
         "stored position {place} does not follow from the log: {done} moves logged done, {calls} calls logged"
     );
+    if signal == "TERM" {
+        a_clean_stop_leaves_nothing_open(&log);
+    }
+}
+
+/// A clean stop must not look like a crash (issue 3): every call has its
+/// outcome, every session its close, and `stop` names nothing unanswered.
+fn a_clean_stop_leaves_nothing_open(log: &[Value]) {
+    let of = |event: &str, key: &str| -> Vec<u64> {
+        let mut v: Vec<u64> = log
+            .iter()
+            .filter(|e| e["event"] == event)
+            .map(|e| e[key].as_u64().unwrap())
+            .collect();
+        v.sort_unstable();
+        v
+    };
+    assert_eq!(of("call", "call"), of("outcome", "call"), "{log:?}");
+    assert_eq!(of("open", "session"), of("close", "session"), "{log:?}");
+    let last = log.last().unwrap();
+    assert_eq!(last["event"], "stop", "{last}");
+    assert!(last.get("unanswered_calls").is_none(), "{last}");
+    assert!(last.get("open_sessions").is_none(), "{last}");
 }
 
 #[test]

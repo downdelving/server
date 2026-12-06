@@ -5,10 +5,12 @@
 //! authentication, because RFD 0008 has decided none. What stands in for it is
 //! the file system: the socket is `<data>/door/world.sock`, mode 0600, in a
 //! directory of mode 0700, so only processes of the user who owns them (and
-//! the superuser) can reach it. Every use (each connection, and each tool
-//! call before it is carried out) is written to the use log
-//! ([`crate::uselog`]), and a log that cannot be written shuts the door. It is the server's only listener: there is no TCP and
-//! no HTTP.
+//! the superuser) can reach it. Every use (each connection before a session
+//! is opened for it, each tool call before it is carried out, and each
+//! request that is not one of the protocol's fixed methods before it is
+//! answered) is written to the use log ([`crate::uselog`]), and a log that
+//! cannot be written shuts the door. It is the server's only listener: there
+//! is no TCP and no HTTP.
 //!
 //! Each connection is one session, attached to the played character. A
 //! connection never touches world state; it sends commands to the world loop
@@ -24,7 +26,9 @@ use std::sync::Arc;
 use downdelving_core::{Outcome, SessionId, WorldHandle};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::watch;
 
 use crate::mcp::{self, CallError, Incoming, ToolCall};
 use crate::uselog::UseLog;
@@ -98,36 +102,77 @@ pub fn bind(data: &Path) -> Result<UnixListener, String> {
     Ok(listener)
 }
 
-/// Serves one connection as one session until the client closes it.
+/// How long a refused connection is given to send the request it is told
+/// was refused.
+const REFUSAL_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Resolves once `stop` says the server is stopping (or its sender is gone).
+pub async fn stopping(stop: &mut watch::Receiver<bool>) {
+    let _ = stop.wait_for(|stopping| *stopping).await;
+}
+
+/// Serves one connection as one session until the client closes it or the
+/// server stops.
 ///
-/// The connection is a use: its opening and closing are logged. If the
-/// opening cannot be logged, the connection is closed at once.
-pub async fn serve_connection(stream: UnixStream, world: WorldHandle, log: Arc<UseLog>) {
-    let Ok(session) = world.open().await else {
-        return;
-    };
-    if log.open_session(session).is_err() {
-        world.close(session).await;
-        return;
-    }
+/// The connection is a use: its `open` record is written, durably, before
+/// the world is asked for a session, and its `close` after the session is
+/// closed. If the `open` record cannot be written (or the log is already
+/// broken), no session is opened: the connection's first request is
+/// answered with an error saying it was refused and nothing was done, and
+/// the connection is closed.
+///
+/// When `stop` turns true, no further line is read; a call already handed to
+/// the world is finished and its outcome recorded, and the session is
+/// closed and recorded closed, so that a clean stop does not look like a
+/// crash in the log.
+pub async fn serve_connection(
+    stream: UnixStream,
+    world: WorldHandle,
+    log: Arc<UseLog>,
+    mut stop: watch::Receiver<bool>,
+) {
     let (read, mut write) = stream.into_split();
     let mut reader = BufReader::new(read);
+    let session = match log.open_session() {
+        Ok(session) => session,
+        Err(why) => {
+            refuse(&mut reader, &mut write, &why).await;
+            return;
+        }
+    };
+    let Ok(in_world) = world.open().await else {
+        let _ = log.close_session(session);
+        return;
+    };
+    let ids = Ids {
+        log: session,
+        world: in_world,
+    };
     let mut buf = Vec::new();
     loop {
         buf.clear();
-        match (&mut reader)
-            .take(MAX_LINE as u64 + 1)
-            .read_until(b'\n', &mut buf)
-            .await
-        {
+        let mut limited = (&mut reader).take(MAX_LINE as u64 + 1);
+        let read = tokio::select! {
+            read = limited.read_until(b'\n', &mut buf) => read,
+            () = stopping(&mut stop) => break,
+        };
+        match read {
             Ok(0) | Err(_) => break,
             Ok(_) => {}
         }
         let too_long = buf.len() > MAX_LINE;
         let reply = if too_long {
             let msg = format!("a line may be at most {MAX_LINE} bytes; closing");
-            Some(mcp::error(Value::Null, mcp::INVALID_REQUEST, &msg))
+            let fields = json!({
+                "line": String::from_utf8_lossy(&buf),
+                "detail": format!("{msg}; the rest of the line was not read"),
+            });
+            Some(match log.request(ids.log, fields) {
+                Ok(()) => mcp::error(Value::Null, mcp::INVALID_REQUEST, &msg),
+                Err(why) => refusal(Value::Null, &why),
+            })
         } else {
+            let line = String::from_utf8_lossy(&buf).into_owned();
             let incoming = match std::str::from_utf8(&buf) {
                 Ok(line) => mcp::classify(line),
                 Err(_) => Incoming::Invalid {
@@ -136,7 +181,7 @@ pub async fn serve_connection(stream: UnixStream, world: WorldHandle, log: Arc<U
                     message: "parse error: not UTF-8".to_string(),
                 },
             };
-            respond(incoming, session, &world, &log).await
+            respond(incoming, line.trim_end_matches('\n'), ids, &world, &log).await
         };
         if let Some(reply) = reply {
             let mut line = reply.to_string();
@@ -149,63 +194,135 @@ pub async fn serve_connection(stream: UnixStream, world: WorldHandle, log: Arc<U
             break;
         }
     }
-    world.close(session).await;
-    let _ = log.close_session(session);
+    world.close(ids.world).await;
+    let _ = log.close_session(ids.log);
 }
 
-/// The reply to one line, if it gets one.
+/// A session's number in the use log, and the world's own for it. The log's
+/// is given before the world is asked for one, so the two differ.
+#[derive(Clone, Copy)]
+struct Ids {
+    log: u64,
+    world: SessionId,
+}
+
+/// The error for a use the log could not record: nothing was done.
+fn refusal(id: Value, why: &str) -> Value {
+    let msg = format!(
+        "refused, and nothing was done: {why}, so the door takes nothing until the server is restarted with a writable use log"
+    );
+    mcp::error(id, mcp::INTERNAL_ERROR, &msg)
+}
+
+/// Refuses a connection that could not be logged: answers its first line,
+/// if that line expects an answer, with [`refusal`], and returns, which
+/// closes it. So a client is told that nothing was done rather than finding
+/// the connection gone without a word. Nothing in the line is carried out.
+async fn refuse(reader: &mut BufReader<OwnedReadHalf>, write: &mut OwnedWriteHalf, why: &str) {
+    let mut buf = Vec::new();
+    let mut limited = reader.take(MAX_LINE as u64 + 1);
+    let read = limited.read_until(b'\n', &mut buf);
+    let Ok(Ok(n)) = tokio::time::timeout(REFUSAL_WAIT, read).await else {
+        return;
+    };
+    if n == 0 {
+        return;
+    }
+    let incoming = std::str::from_utf8(&buf).map_or(
+        Incoming::Invalid {
+            id: Value::Null,
+            code: mcp::PARSE_ERROR,
+            message: String::new(),
+        },
+        mcp::classify,
+    );
+    if incoming.expects_reply() || buf.len() > MAX_LINE {
+        let mut line = refusal(incoming.reply_id(), why).to_string();
+        line.push('\n');
+        let _ = write.write_all(line.as_bytes()).await;
+    }
+}
+
+/// The reply to one line, if it gets one. `line` is the line as received,
+/// for the log.
+///
+/// The protocol's fixed methods (`initialize`, `ping`, `tools/list`, and
+/// notifications named `notifications/...`) change nothing and are not
+/// logged (RFD 0011, Z5). `tools/call` is logged by [`call_tool`]. Every
+/// other request, notification or invalid line is recorded first (K3), and
+/// then refused; if it cannot be recorded, it is refused saying so.
 async fn respond(
     incoming: Incoming,
-    session: SessionId,
+    line: &str,
+    ids: Ids,
     world: &WorldHandle,
     log: &UseLog,
 ) -> Option<Value> {
     let (id, method, params) = match incoming {
-        Incoming::Blank | Incoming::Notification | Incoming::Response => return None,
-        Incoming::Invalid { id, code, message } => return Some(mcp::error(id, code, &message)),
+        Incoming::Blank | Incoming::Response => return None,
+        Incoming::Notification { method, .. } if mcp::is_fixed_notification(&method) => {
+            return None;
+        }
+        Incoming::Notification { method, params } => {
+            let fields = json!({ "method": method, "params": params, "notification": true });
+            // A notification is never answered, logged or not.
+            let _ = log.request(ids.log, fields);
+            return None;
+        }
+        Incoming::Invalid { id, code, message } => {
+            let fields = json!({ "line": line, "detail": message });
+            return Some(match log.request(ids.log, fields) {
+                Ok(()) => mcp::error(id, code, &message),
+                Err(why) => refusal(id, &why),
+            });
+        }
         Incoming::Request { id, method, params } => (id, method, params),
     };
     Some(match method.as_str() {
         "initialize" => mcp::result(id, mcp::initialize_result(&params)),
         "ping" => mcp::result(id, json!({})),
         "tools/list" => mcp::result(id, json!({ "tools": mcp::tool_definitions() })),
-        "tools/call" => call_tool(id, &params, session, world, log).await,
-        other => mcp::error(
-            id,
-            mcp::METHOD_NOT_FOUND,
-            &format!("method `{other}` is not supported"),
-        ),
+        "tools/call" => call_tool(id, &params, ids, world, log).await,
+        other => {
+            let fields = json!({ "method": other, "params": params });
+            match log.request(ids.log, fields) {
+                Ok(()) => mcp::error(
+                    id,
+                    mcp::METHOD_NOT_FOUND,
+                    &format!("method `{other}` is not supported"),
+                ),
+                Err(why) => refusal(id, &why),
+            }
+        }
     })
 }
 
 /// Carries out one `tools/call`.
 ///
-/// The call is recorded in the use log, and the record flushed to disk,
-/// before anything is handed to the world loop; if that fails, or the log is
+/// The call is recorded in the use log, and the record made durable, before
+/// anything is handed to the world loop; if that fails, or the log is
 /// already broken, the call is refused and nothing is done. Its outcome is
 /// recorded after. If only the outcome cannot be recorded, the call (which is
-/// logged) is answered as usual, and the broken log refuses every call after
+/// logged) is answered as usual, and the broken log refuses every use after
 /// it, on every connection, until the server is restarted.
 async fn call_tool(
     id: Value,
     params: &Value,
-    session: SessionId,
+    ids: Ids,
     world: &WorldHandle,
     log: &UseLog,
 ) -> Value {
     let tool = params.get("name").cloned().unwrap_or(Value::Null);
     let arguments = params.get("arguments").cloned().unwrap_or(Value::Null);
 
-    let call = match log.call(session, &tool, &arguments) {
+    let call = match log.call(ids.log, &tool, &arguments) {
         Ok(call) => call,
-        Err(why) => {
-            let msg = format!(
-                "refused, and nothing was done: {why}, so the door takes no tool calls until the server is restarted with a writable use log"
-            );
-            return mcp::error(id, mcp::INTERNAL_ERROR, &msg);
-        }
+        Err(why) => return refusal(id, &why),
     };
+    #[cfg(test)]
+    tests::kill_point(tests::KillPoint::AfterCallRecord);
 
+    let session = ids.world;
     let (outcome, detail, reply) = match mcp::parse_tool_call(params) {
         Err(CallError::BadParams(m) | CallError::UnknownTool(m)) => (
             "invalid",
@@ -222,6 +339,8 @@ async fn call_tool(
                 ToolCall::Look => world.look(session).await,
                 ToolCall::Go { exit } => world.go(session, exit).await,
             };
+            #[cfg(test)]
+            tests::kill_point(tests::KillPoint::AfterCommit);
             match r {
                 Ok(Outcome::Done(text)) => {
                     ("done", None, mcp::result(id, mcp::tool_text(&text, false)))
@@ -242,20 +361,48 @@ async fn call_tool(
             }
         }
     };
-    // A failure here breaks the log, which refuses every later call; this
+    // A failure here breaks the log, which refuses every later use; this
     // call is already recorded.
-    let _ = log.outcome(session, call, &tool, outcome, detail.as_deref());
+    let _ = log.outcome(ids.log, call, &tool, outcome, detail.as_deref());
     reply
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::uselog::Sink;
     use downdelving_content::World;
-    use downdelving_store::SqliteStore;
+    use downdelving_store::{SqliteStore, Store};
     use std::sync::Mutex;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+
+    /// Where a test may have the process killed in [`call_tool`] (issue 4).
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    #[repr(u8)]
+    pub enum KillPoint {
+        /// After the `call` record is durable, before the call reaches the
+        /// world: so before any commit.
+        AfterCallRecord = 1,
+        /// After the world has committed the call and replied, before the
+        /// `outcome` record.
+        AfterCommit = 2,
+    }
+
+    /// The point at which this process kills itself; 0 for none. Set only
+    /// by the child half of a kill test.
+    static KILL_AT: AtomicU8 = AtomicU8::new(0);
+
+    /// Kills this process with SIGKILL if `point` is the one set.
+    pub fn kill_point(point: KillPoint) {
+        if KILL_AT.load(Ordering::SeqCst) == point as u8 {
+            let _ = std::process::Command::new("kill")
+                .args(["-KILL", &std::process::id().to_string()])
+                .status();
+            loop {
+                std::thread::park();
+            }
+        }
+    }
 
     /// A log sink that accepts `ok` appends and fails every one after.
     struct Failing {
@@ -279,7 +426,7 @@ mod tests {
 
     struct Fixture {
         world: WorldHandle,
-        log: UseLog,
+        log: Arc<UseLog>,
         lines: Arc<Mutex<Vec<String>>>,
         dir: PathBuf,
     }
@@ -290,14 +437,25 @@ mod tests {
         }
     }
 
-    fn fixture(tag: &str, ok: usize) -> Fixture {
+    fn scratch(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("dd-door-{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        dir
+    }
+
+    fn start_world(dir: &Path) -> WorldHandle {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixture/world");
         let (w, _) = World::load(&root).unwrap();
         let store = SqliteStore::open(&dir.join("live.sqlite")).unwrap();
         let (world, _thread, _) = downdelving_core::start(w, Box::new(store)).unwrap();
+        world
+    }
+
+    fn fixture(tag: &str, ok: usize) -> Fixture {
+        let dir = scratch(tag);
+        let world = start_world(&dir);
         let lines = Arc::new(Mutex::new(Vec::new()));
         let sink = Failing {
             ok: Arc::new(AtomicUsize::new(ok)),
@@ -305,9 +463,20 @@ mod tests {
         };
         Fixture {
             world,
-            log: UseLog::with_sink(Box::new(sink), "test-run"),
+            log: Arc::new(UseLog::with_sink(Box::new(sink), "test-run")),
             lines,
             dir,
+        }
+    }
+
+    impl Fixture {
+        /// A session as the door makes one: numbered in the log, then opened
+        /// in the world.
+        async fn session(&self) -> Ids {
+            Ids {
+                log: 0,
+                world: self.world.open().await.unwrap(),
+            }
         }
     }
 
@@ -315,8 +484,8 @@ mod tests {
         json!({ "name": "go", "arguments": { "exit": exit } })
     }
 
-    async fn place(f: &Fixture, session: SessionId) -> String {
-        match f.world.look(session).await {
+    async fn place(world: &WorldHandle, session: SessionId) -> String {
+        match world.look(session).await {
             Ok(Outcome::Done(text)) => text.lines().next().unwrap().to_string(),
             other => panic!("{other:?}"),
         }
@@ -331,11 +500,11 @@ mod tests {
     #[tokio::test]
     async fn a_call_that_cannot_be_logged_never_reaches_the_world() {
         let f = fixture("unlogged", 0);
-        let a = f.world.open().await.unwrap();
-        let b = f.world.open().await.unwrap();
+        let a = f.session().await;
+        let b = f.session().await;
         let reply = call_tool(json!(1), &go("east"), a, &f.world, &f.log).await;
         assert!(refused(&reply), "{reply}");
-        assert_eq!(place(&f, a).await, "First Room");
+        assert_eq!(place(&f.world, a.world).await, "First Room");
         // Every further call, on every session, is refused.
         let reply = call_tool(json!(2), &json!({ "name": "look" }), b, &f.world, &f.log).await;
         assert!(refused(&reply), "{reply}");
@@ -347,19 +516,129 @@ mod tests {
     async fn a_failed_outcome_record_shuts_the_door() {
         // The call record is written; its outcome record fails.
         let f = fixture("outcome", 1);
-        let a = f.world.open().await.unwrap();
+        let a = f.session().await;
         let reply = call_tool(json!(1), &go("east"), a, &f.world, &f.log).await;
         assert_eq!(reply["result"]["isError"], false, "{reply}");
-        assert_eq!(place(&f, a).await, "Second Room");
+        assert_eq!(place(&f.world, a.world).await, "Second Room");
         let lines = f.lines.lock().unwrap().clone();
         assert_eq!(lines.len(), 1);
         let entry: Value = serde_json::from_str(&lines[0]).unwrap();
         assert_eq!(entry["event"], "call");
         assert_eq!(entry["arguments"], json!({ "exit": "east" }));
 
-        let b = f.world.open().await.unwrap();
+        let b = f.session().await;
         let reply = call_tool(json!(2), &go("west"), b, &f.world, &f.log).await;
         assert!(refused(&reply), "{reply}");
-        assert_eq!(place(&f, b).await, "Second Room");
+        assert_eq!(place(&f.world, b.world).await, "Second Room");
+    }
+
+    /// RFD 0011, shortfall 2: a connection whose `open` record cannot be
+    /// written never gets a session, and is told that nothing was done.
+    #[tokio::test]
+    async fn a_connection_that_cannot_be_logged_never_opens_a_session() {
+        let f = fixture("noopen", 0);
+        let (client, server) = UnixStream::pair().unwrap();
+        let (_tx, stop) = watch::channel(false);
+        let served = tokio::spawn(serve_connection(
+            server,
+            f.world.clone(),
+            f.log.clone(),
+            stop,
+        ));
+        let (read, mut write) = client.into_split();
+        write
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"initialize\",\"params\":{}}\n")
+            .await
+            .unwrap();
+        let mut reply = String::new();
+        BufReader::new(read).read_line(&mut reply).await.unwrap();
+        served.await.unwrap();
+        let reply: Value = serde_json::from_str(&reply).unwrap();
+        assert_eq!(reply["id"], 7);
+        assert!(refused(&reply), "{reply}");
+        // The world has never opened a session: its first is still to come.
+        assert_eq!(f.world.open().await.unwrap(), 1);
+    }
+
+    const CHILD: &str = "DD_KILL_CHILD";
+
+    /// The child half of the kill tests: a real use log and store in the
+    /// directory the parent names, one `go east`, and SIGKILL at the point
+    /// the parent names. Does nothing in an ordinary test run.
+    #[test]
+    fn kill_child() {
+        let Ok(spec) = std::env::var(CHILD) else {
+            return;
+        };
+        let (point, dir) = spec.split_once(':').unwrap();
+        KILL_AT.store(point.parse().unwrap(), Ordering::SeqCst);
+        let dir = PathBuf::from(dir);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let world = start_world(&dir);
+            let log = UseLog::open(&dir, "kill-run").unwrap();
+            let ids = Ids {
+                log: log.open_session().unwrap(),
+                world: world.open().await.unwrap(),
+            };
+            call_tool(json!(1), &go("east"), ids, &world, &log).await;
+        });
+        panic!("the kill point was never reached");
+    }
+
+    /// Runs [`kill_child`] killed at `point`, and returns the use log's
+    /// records and where the stored character is.
+    fn killed_at(tag: &str, point: KillPoint) -> (Vec<Value>, String) {
+        use std::os::unix::process::ExitStatusExt;
+        let dir = scratch(tag);
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["door::tests::kill_child", "--exact", "--nocapture"])
+            .env(CHILD, format!("{}:{}", point as u8, dir.display()))
+            .stdout(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert_eq!(status.signal(), Some(9), "the child was not killed");
+        let log = fs::read_to_string(dir.join("use.log")).unwrap();
+        let records = log
+            .lines()
+            .map(|l| serde_json::from_str(l).expect("no torn line"))
+            .collect();
+        let place = SqliteStore::open(&dir.join("live.sqlite"))
+            .unwrap()
+            .load()
+            .unwrap()
+            .positions["characters/walker"]
+            .clone();
+        let _ = fs::remove_dir_all(&dir);
+        (records, place)
+    }
+
+    fn events(records: &[Value]) -> Vec<&str> {
+        records
+            .iter()
+            .map(|r| r["event"].as_str().unwrap())
+            .collect()
+    }
+
+    /// Killed after the `call` record and before the commit: the call is on
+    /// disk with no outcome, and nothing moved.
+    #[test]
+    fn killed_between_the_call_record_and_the_commit() {
+        let (records, place) = killed_at("killcall", KillPoint::AfterCallRecord);
+        assert_eq!(events(&records), ["start", "open", "call"]);
+        assert_eq!(records[2]["arguments"], json!({ "exit": "east" }));
+        assert_eq!(place, "areas/test/places/first");
+    }
+
+    /// Killed after the commit and before the `outcome` record: the call is
+    /// on disk with no outcome, and the move it asked for is stored.
+    #[test]
+    fn killed_between_the_commit_and_the_outcome_record() {
+        let (records, place) = killed_at("killcommit", KillPoint::AfterCommit);
+        assert_eq!(events(&records), ["start", "open", "call"]);
+        assert_eq!(place, "areas/test/places/second");
     }
 }
