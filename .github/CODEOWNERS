@@ -1,0 +1,25 @@
+# Who must review what on this repository: RFD 0017 T6, as RFD 0014 N5. GitHub
+# reads this file from the base branch. Only these paths are his: what decides
+# what CI checks and what gets deployed. Everything else is reviewed by project
+# sessions. Enforced only once branch protection requires code-owner review;
+# until RFD 0014's switch (N7) it holds by honesty (`approval-by-convention`).
+
+/.github/                   @ndouglas
+/Cargo.toml                 @ndouglas
+/Cargo.lock                 @ndouglas
+/.cargo/                    @ndouglas
+/rust-toolchain             @ndouglas
+/rust-toolchain.toml        @ndouglas
+
+# deny.toml decides what the required `deny` check allows. T6 does not name it;
+# kept as his under RFD 0017 V2, since doubt means inside.
+/deny.toml                  @ndouglas
+# rustfmt and clippy read their files from any crate directory: matched anywhere.
+/.deny.toml                 @ndouglas
+rustfmt.toml                @ndouglas
+.rustfmt.toml               @ndouglas
+clippy.toml                 @ndouglas
+.clippy.toml                @ndouglas
+
+# Deployment files are his too (T6). None exist yet; whoever adds the first
+# adds its path here in the same pull request, which is therefore his to review.
