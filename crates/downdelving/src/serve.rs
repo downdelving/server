@@ -30,6 +30,7 @@ use tokio::sync::watch;
 use tokio::task::JoinSet;
 
 use crate::door;
+use crate::doors::DOORS;
 use crate::uselog::{UseLog, sync_dir, utc_timestamp};
 
 /// The live state store's file name in the data directory.
@@ -148,8 +149,13 @@ async fn listen(
     let mut terminate = sig(SignalKind::terminate())?;
     let mut interrupt = sig(SignalKind::interrupt())?;
 
-    let listener = door::bind(data_dir)?;
-    let socket = door::socket_path(data_dir);
+    // The row is taken from the table `doors` prints. Serving more than one
+    // door would need a listener and an accept loop for each.
+    let &[row] = DOORS else {
+        return Err("this server serves exactly one door".to_string());
+    };
+    let listener = door::bind(data_dir, row)?;
+    let socket = row.socket_path(data_dir);
     say(format!(
         "serving {} on {}",
         world_dir.display(),
@@ -176,6 +182,7 @@ async fn listen(
             accepted = listener.accept() => match accepted {
                 Ok((stream, _)) => {
                     connections.spawn(door::serve_connection(
+                        row,
                         stream,
                         world.clone(),
                         log.clone(),

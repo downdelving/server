@@ -5,12 +5,15 @@
 //! authentication, because RFD 0008 has decided none. What stands in for it is
 //! the file system: the socket is `<data>/door/world.sock`, mode 0600, in a
 //! directory of mode 0700, so only processes of the user who owns them (and
-//! the superuser) can reach it. Every use (each connection before a session
-//! is opened for it, each tool call before it is carried out, and each
-//! request that is not one of the protocol's fixed methods before it is
-//! answered) is written to the use log ([`crate::uselog`]), and a log that
-//! cannot be written shuts the door. It is the server's only listener: there
-//! is no TCP and no HTTP.
+//! the superuser) can reach it. Those values, the methods it answers and its
+//! tools are its row in the table of doors, [`crate::doors`]; the functions
+//! here are given that row and read nothing else of the kind.
+//!
+//! Every use (each connection before a session is opened for it, each tool
+//! call before it is carried out, and each request that is not one of the
+//! protocol's fixed methods before it is answered) is written to the use log
+//! ([`crate::uselog`]), and a log that cannot be written shuts the door. It
+//! is the server's only listener: there is no TCP and no HTTP.
 //!
 //! Each connection is one session, attached to the played character. A
 //! connection never touches world state; it sends commands to the world loop
@@ -30,49 +33,48 @@ use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::watch;
 
-use crate::mcp::{self, CallError, Incoming, ToolCall};
+use crate::doors::{Door, MILESTONE_SOCKET_DOOR, Transport};
+use crate::mcp::{self, CallError, Incoming, Method, ToolCall};
 use crate::uselog::UseLog;
 
-/// The socket's directory, under the data directory.
-pub const SOCKET_DIR: &str = "door";
-/// The socket's file name in [`SOCKET_DIR`].
-pub const SOCKET_NAME: &str = "world.sock";
-/// Mode of [`SOCKET_DIR`]: only its owner may enter it.
-pub const DIR_MODE: u32 = 0o700;
-/// Mode of the socket: only its owner may read or write it.
-pub const SOCKET_MODE: u32 = 0o600;
 /// The longest line a client may send, in bytes. A longer one closes the
 /// connection.
 pub const MAX_LINE: usize = 1 << 20;
 
+/// The milestone door's socket under the data directory `data`, which
+/// `connect` dials.
 pub fn socket_path(data: &Path) -> PathBuf {
-    data.join(SOCKET_DIR).join(SOCKET_NAME)
+    MILESTONE_SOCKET_DOOR.socket_path(data)
 }
 
-/// Makes the socket's directory, clears a stale socket left by a server that
-/// was killed, and binds the socket with its modes.
+/// Binds `door`'s listener: makes the socket's directory, clears a stale
+/// socket left by a server that was killed, and binds the socket with its
+/// modes. This is the only place the server binds a listener.
 ///
 /// The directory is made (or reset to) mode 0700 before the socket is bound,
 /// so the moment between binding and setting the socket's own mode is covered
 /// by the directory. Setting a directory's mode fails unless this user owns
 /// it, which also refuses a directory planted by someone else.
-pub fn bind(data: &Path) -> Result<UnixListener, String> {
-    let dir = data.join(SOCKET_DIR);
+pub fn bind(data: &Path, door: &Door) -> Result<UnixListener, String> {
+    match door.transport {
+        Transport::UnixSocket => {}
+    }
+    let dir = data.join(door.socket_dir);
     match fs::symlink_metadata(&dir) {
         Ok(meta) if !meta.is_dir() => {
             return Err(format!("{} exists and is not a directory", dir.display()));
         }
         Ok(_) => {}
         Err(e) if e.kind() == io::ErrorKind::NotFound => fs::DirBuilder::new()
-            .mode(DIR_MODE)
+            .mode(door.directory_mode)
             .create(&dir)
             .map_err(|e| format!("cannot create {}: {e}", dir.display()))?,
         Err(e) => return Err(format!("cannot inspect {}: {e}", dir.display())),
     }
-    fs::set_permissions(&dir, fs::Permissions::from_mode(DIR_MODE))
+    fs::set_permissions(&dir, fs::Permissions::from_mode(door.directory_mode))
         .map_err(|e| format!("cannot set the mode of {}: {e}", dir.display()))?;
 
-    let path = dir.join(SOCKET_NAME);
+    let path = door.socket_path(data);
     match fs::symlink_metadata(&path) {
         Ok(meta) if meta.file_type().is_socket() => {
             if std::os::unix::net::UnixStream::connect(&path).is_ok() {
@@ -97,7 +99,7 @@ pub fn bind(data: &Path) -> Result<UnixListener, String> {
 
     let listener =
         UnixListener::bind(&path).map_err(|e| format!("cannot bind {}: {e}", path.display()))?;
-    fs::set_permissions(&path, fs::Permissions::from_mode(SOCKET_MODE))
+    fs::set_permissions(&path, fs::Permissions::from_mode(door.socket_mode))
         .map_err(|e| format!("cannot set the mode of {}: {e}", path.display()))?;
     Ok(listener)
 }
@@ -111,8 +113,8 @@ pub async fn stopping(stop: &mut watch::Receiver<bool>) {
     let _ = stop.wait_for(|stopping| *stopping).await;
 }
 
-/// Serves one connection as one session until the client closes it or the
-/// server stops.
+/// Serves one connection to `door` as one session until the client closes
+/// it or the server stops.
 ///
 /// The connection is a use: its `open` record is written, durably, before
 /// the world is asked for a session, and its `close` after the session is
@@ -126,6 +128,7 @@ pub async fn stopping(stop: &mut watch::Receiver<bool>) {
 /// closed and recorded closed, so that a clean stop does not look like a
 /// crash in the log.
 pub async fn serve_connection(
+    door: &'static Door,
     stream: UnixStream,
     world: WorldHandle,
     log: Arc<UseLog>,
@@ -185,7 +188,8 @@ pub async fn serve_connection(
                     message: "parse error: not UTF-8".to_string(),
                 },
             };
-            respond(incoming, line.trim_end_matches('\n'), ids, &world, &log).await
+            let line = line.trim_end_matches('\n');
+            respond(door, incoming, line, ids, &world, &log).await
         };
         if let Some(reply) = reply {
             let mut line = reply.to_string();
@@ -259,15 +263,20 @@ async fn refuse(
     }
 }
 
-/// The reply to one line, if it gets one. `line` is the line as received,
-/// for the log.
+/// The reply to one line to `door`, if it gets one. `line` is the line as
+/// received, for the log.
 ///
-/// The protocol's fixed methods (`initialize`, `ping`, `tools/list`, and
-/// notifications named `notifications/...`) change nothing and are not
-/// logged (RFD 0011, Z5). `tools/call` is logged by [`call_tool`]. Every
-/// other request, notification or invalid line is recorded first (K3), and
-/// then refused; if it cannot be recorded, it is refused saying so.
+/// Only the methods `door`'s row lists are answered. The protocol's fixed
+/// methods (`initialize`, `ping`, `tools/list`, and notifications named
+/// `notifications/...`) change nothing and are not logged (RFD 0011, Z5):
+/// they are fixed methods, and K3 asks a record only of requests that are
+/// not. The door acts on no notification at all; it only reads and drops
+/// it, which is what the registry's `notifications/*` means. `tools/call`
+/// is logged by [`call_tool`]. Every other request, notification or invalid
+/// line is recorded first (K3), and then refused; if it cannot be recorded,
+/// it is refused saying so.
 async fn respond(
+    door: &Door,
     incoming: Incoming,
     line: &str,
     ids: Ids,
@@ -276,7 +285,9 @@ async fn respond(
 ) -> Option<Value> {
     let (id, method, params) = match incoming {
         Incoming::Blank | Incoming::Response => return None,
-        Incoming::Notification { method, .. } if mcp::is_fixed_notification(&method) => {
+        Incoming::Notification { method, .. }
+            if door.methods.iter().any(|m| m.is_notification(&method)) =>
+        {
             return None;
         }
         Incoming::Notification { method, params } => {
@@ -294,12 +305,16 @@ async fn respond(
         }
         Incoming::Request { id, method, params } => (id, method, params),
     };
-    Some(match method.as_str() {
-        "initialize" => mcp::result(id, mcp::initialize_result(&params)),
-        "ping" => mcp::result(id, json!({})),
-        "tools/list" => mcp::result(id, json!({ "tools": mcp::tool_definitions() })),
-        "tools/call" => call_tool(id, &params, ids, world, log).await,
-        other => {
+    let answered = door.methods.iter().find(|m| m.is_request(&method));
+    Some(match answered {
+        Some(Method::Initialize) => mcp::result(id, mcp::initialize_result(&params)),
+        Some(Method::Ping) => mcp::result(id, json!({})),
+        Some(Method::ToolsList) => {
+            mcp::result(id, json!({ "tools": mcp::tool_definitions(door.tools) }))
+        }
+        Some(Method::ToolsCall) => call_tool(door, id, &params, ids, world, log).await,
+        Some(Method::Notifications) | None => {
+            let other = method.as_str();
             let fields = json!({ "method": other, "params": params });
             match log.request(ids.log, fields) {
                 Ok(()) => mcp::error(
@@ -313,7 +328,7 @@ async fn respond(
     })
 }
 
-/// Carries out one `tools/call`.
+/// Carries out one `tools/call` to one of `door`'s tools.
 ///
 /// The call is recorded in the use log, and the record made durable, before
 /// anything is handed to the world loop; if that fails, or the log is
@@ -322,6 +337,7 @@ async fn respond(
 /// logged) is answered as usual, and the broken log refuses every use after
 /// it, on every connection, until the server is restarted.
 async fn call_tool(
+    door: &Door,
     id: Value,
     params: &Value,
     ids: Ids,
@@ -339,7 +355,7 @@ async fn call_tool(
     tests::kill_point(tests::KillPoint::AfterCallRecord);
 
     let session = ids.world;
-    let (outcome, detail, reply) = match mcp::parse_tool_call(params) {
+    let (outcome, detail, reply) = match mcp::parse_tool_call(door.tools, params) {
         Err(CallError::BadParams(m) | CallError::UnknownTool(m)) => (
             "invalid",
             Some(m.clone()),
@@ -386,6 +402,7 @@ async fn call_tool(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::doors::MILESTONE_SOCKET_DOOR as D;
     use crate::uselog::Sink;
     use downdelving_content::World;
     use downdelving_store::{SqliteStore, Store};
@@ -518,11 +535,19 @@ pub(crate) mod tests {
         let f = fixture("unlogged", 0);
         let a = f.session().await;
         let b = f.session().await;
-        let reply = call_tool(json!(1), &go("east"), a, &f.world, &f.log).await;
+        let reply = call_tool(&D, json!(1), &go("east"), a, &f.world, &f.log).await;
         assert!(refused(&reply), "{reply}");
         assert_eq!(place(&f.world, a.world).await, "First Room");
         // Every further call, on every session, is refused.
-        let reply = call_tool(json!(2), &json!({ "name": "look" }), b, &f.world, &f.log).await;
+        let reply = call_tool(
+            &D,
+            json!(2),
+            &json!({ "name": "look" }),
+            b,
+            &f.world,
+            &f.log,
+        )
+        .await;
         assert!(refused(&reply), "{reply}");
         assert!(f.log.broken().is_some());
         assert!(f.lines.lock().unwrap().is_empty());
@@ -533,7 +558,7 @@ pub(crate) mod tests {
         // The call record is written; its outcome record fails.
         let f = fixture("outcome", 1);
         let a = f.session().await;
-        let reply = call_tool(json!(1), &go("east"), a, &f.world, &f.log).await;
+        let reply = call_tool(&D, json!(1), &go("east"), a, &f.world, &f.log).await;
         assert_eq!(reply["result"]["isError"], false, "{reply}");
         assert_eq!(place(&f.world, a.world).await, "Second Room");
         let lines = f.lines.lock().unwrap().clone();
@@ -543,9 +568,64 @@ pub(crate) mod tests {
         assert_eq!(entry["arguments"], json!({ "exit": "east" }));
 
         let b = f.session().await;
-        let reply = call_tool(json!(2), &go("west"), b, &f.world, &f.log).await;
+        let reply = call_tool(&D, json!(2), &go("west"), b, &f.world, &f.log).await;
         assert!(refused(&reply), "{reply}");
         assert_eq!(place(&f.world, b.world).await, "Second Room");
+    }
+
+    /// An `exit` that is not an identifier is logged like any other call,
+    /// then refused as `invalid`, and the world never sees it: here `East`,
+    /// which the world's case-blind match would otherwise have taken.
+    #[tokio::test]
+    async fn an_exit_that_is_not_an_identifier_is_logged_and_refused() {
+        let f = fixture("notident", usize::MAX);
+        let a = f.session().await;
+        for (n, exit) in ["East", " east", "north gate"].into_iter().enumerate() {
+            let reply = call_tool(&D, json!(n), &go(exit), a, &f.world, &f.log).await;
+            assert_eq!(reply["result"]["isError"], true, "{reply}");
+            let text = reply["result"]["content"][0]["text"].as_str().unwrap();
+            assert!(
+                text.starts_with("go's `exit` must be an identifier"),
+                "{text}"
+            );
+        }
+        assert_eq!(place(&f.world, a.world).await, "First Room");
+        let records: Vec<Value> = f
+            .lines
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let summary: Vec<_> = records
+            .iter()
+            .map(|r| {
+                (
+                    r["event"].as_str().unwrap().to_string(),
+                    r["arguments"].clone(),
+                    r["outcome"].clone(),
+                )
+            })
+            .collect();
+        let call = |exit: &str| ("call".to_string(), json!({ "exit": exit }), Value::Null);
+        let invalid = || ("outcome".to_string(), Value::Null, json!("invalid"));
+        assert_eq!(
+            summary,
+            [
+                call("East"),
+                invalid(),
+                call(" east"),
+                invalid(),
+                call("north gate"),
+                invalid()
+            ]
+        );
+        assert!(
+            records[1]["detail"]
+                .as_str()
+                .unwrap()
+                .starts_with("go's `exit` must be an identifier")
+        );
     }
 
     /// RFD 0011, shortfall 2: a connection whose `open` record cannot be
@@ -556,6 +636,7 @@ pub(crate) mod tests {
         let (client, server) = UnixStream::pair().unwrap();
         let (_tx, stop) = watch::channel(false);
         let served = tokio::spawn(serve_connection(
+            &D,
             server,
             f.world.clone(),
             f.log.clone(),
@@ -584,11 +665,15 @@ pub(crate) mod tests {
         let f = fixture("reqfail", 0);
         let ids = f.session().await;
         let unknown = mcp::classify(r#"{"jsonrpc":"2.0","id":3,"method":"resources/list"}"#);
-        let reply = respond(unknown, "", ids, &f.world, &f.log).await.unwrap();
+        let reply = respond(&D, unknown, "", ids, &f.world, &f.log)
+            .await
+            .unwrap();
         assert!(refused(&reply), "{reply}");
         assert_eq!(reply["id"], 3);
         let invalid = mcp::classify(r#"{"jsonrpc":"2.0","id":4}"#);
-        let reply = respond(invalid, "", ids, &f.world, &f.log).await.unwrap();
+        let reply = respond(&D, invalid, "", ids, &f.world, &f.log)
+            .await
+            .unwrap();
         assert!(refused(&reply), "{reply}");
         assert_eq!(reply["id"], 4);
     }
@@ -607,7 +692,7 @@ pub(crate) mod tests {
                 .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"go\",\"arguments\":{\"exit\":\"east\"}}}\n")
                 .await
                 .unwrap();
-            serve_connection(server, f.world.clone(), f.log.clone(), stop).await;
+            serve_connection(&D, server, f.world.clone(), f.log.clone(), stop).await;
             let lines = f.lines.lock().unwrap().clone();
             assert!(
                 !lines.iter().any(|l| l.contains("\"call\"")),
@@ -624,6 +709,7 @@ pub(crate) mod tests {
         let (client, server) = UnixStream::pair().unwrap();
         let (tx, stop) = watch::channel(false);
         let served = tokio::spawn(serve_connection(
+            &D,
             server,
             f.world.clone(),
             f.log.clone(),
@@ -660,7 +746,7 @@ pub(crate) mod tests {
                 log: log.open_session().unwrap(),
                 world: world.open().await.unwrap(),
             };
-            call_tool(json!(1), &go("east"), ids, &world, &log).await;
+            call_tool(&D, json!(1), &go("east"), ids, &world, &log).await;
         });
         panic!("the kill point was never reached");
     }
