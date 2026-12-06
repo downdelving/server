@@ -118,6 +118,19 @@ pub fn is_slug(s: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
+/// Whether `s` is shaped as an identifier: an entity's path without `.md`
+/// (RFD 0006, P6), so one or more slugs ([`is_slug`]) joined by single `/`,
+/// such as `areas/test/places/first`, `characters/walker` or `east`.
+///
+/// This is the shape only; whether anything has that identifier is another
+/// question. It is the rule for an argument a back door's registry entry
+/// types `identifier` (RFD 0011, Z4): nothing in the RFDs or `rfd-check`
+/// defines that type more narrowly, and this is what the content format
+/// means by the word.
+pub fn is_identifier(s: &str) -> bool {
+    s.split('/').all(is_slug)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -149,6 +162,31 @@ mod tests {
         }
         for bad in ["", "-a", "a-", "a--b", "Hall", "a_b", "a.b", "é"] {
             assert!(!is_slug(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn identifiers() {
+        for good in ["east", "long-hall", "areas/test", "areas/test/places/first"] {
+            assert!(is_identifier(good), "{good}");
+        }
+        for bad in [
+            "",
+            "/",
+            "/east",
+            "east/",
+            "a//b",
+            "East",
+            " east",
+            "east ",
+            "north gate",
+            "../x",
+            "a/./b",
+            "a\\b",
+            "a/B",
+            "\u{0}",
+        ] {
+            assert!(!is_identifier(bad), "{bad:?}");
         }
     }
 }
