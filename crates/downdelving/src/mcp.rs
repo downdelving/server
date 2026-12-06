@@ -1,9 +1,11 @@
 //! The small subset of MCP the door speaks, by hand.
 //!
 //! Messages are JSON-RPC 2.0 objects, one per line, each line ended by `\n`.
-//! Methods: `initialize`, `ping`, `tools/list` and `tools/call`; notifications
-//! (such as `notifications/initialized`) are accepted and ignored. Batches are
-//! not supported. There are exactly two tools, [`TOOL_NAMES`].
+//! Methods: `initialize`, `ping`, `tools/list` and `tools/call`; the
+//! protocol's notifications (`notifications/...`, such as
+//! `notifications/initialized`) are accepted and ignored. Batches are not
+//! supported. There are exactly two tools, [`TOOL_NAMES`]. The door logs
+//! every other method before refusing it (see `door::respond`).
 //!
 //! The rule for replies, which [`Incoming::expects_reply`] states and
 //! `connect` relies on: every non-blank line that is not a notification or a
@@ -38,7 +40,7 @@ pub enum Incoming {
         params: Value,
     },
     /// A request without an id: no reply.
-    Notification,
+    Notification { method: String, params: Value },
     /// A response from the client: the door asks nothing, so it is ignored.
     Response,
     /// Not a valid request: an error reply.
@@ -97,7 +99,10 @@ pub fn classify(line: &str) -> Incoming {
     };
     match obj.remove("method") {
         Some(Value::String(method)) => match id {
-            None => Incoming::Notification,
+            None => Incoming::Notification {
+                method,
+                params: obj.remove("params").unwrap_or(Value::Null),
+            },
             Some(_) if usable_id(&id) => Incoming::Request {
                 id: reply_id,
                 method,
@@ -113,6 +118,20 @@ pub fn classify(line: &str) -> Incoming {
         None if obj.contains_key("result") || obj.contains_key("error") => Incoming::Response,
         None => invalid(reply_id, INVALID_REQUEST, "no `method`"),
     }
+}
+
+/// Whether a notification's method is one of the protocol's own, which
+/// change nothing (RFD 0011, Z5: "the protocol's fixed methods are
+/// `initialize`, `ping`, `tools/list` and its notifications").
+///
+/// These are deliberately not logged: they are fixed methods, and K3 asks a
+/// record only of requests that are not. The door acts on no notification
+/// at all, of any method; it only reads and drops it. The registry entry
+/// `milestone-socket-door` records the door as accepting `notifications/*`
+/// and acting on none, which is why the whole namespace is taken here rather
+/// than a list of MCP's client notifications.
+pub fn is_fixed_notification(method: &str) -> bool {
+    method.starts_with("notifications/")
 }
 
 pub fn result(id: Value, result: Value) -> Value {
@@ -251,8 +270,13 @@ mod tests {
         assert_eq!(classify("  "), Incoming::Blank);
         assert_eq!(
             classify(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#),
-            Incoming::Notification
+            Incoming::Notification {
+                method: "notifications/initialized".into(),
+                params: Value::Null
+            }
         );
+        assert!(is_fixed_notification("notifications/initialized"));
+        assert!(!is_fixed_notification("tools/call"));
         assert_eq!(
             classify(r#"{"jsonrpc":"2.0","id":3,"result":{}}"#),
             Incoming::Response

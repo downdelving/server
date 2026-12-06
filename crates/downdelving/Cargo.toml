@@ -12,7 +12,7 @@ downdelving-content.workspace = true
 downdelving-core.workspace = true
 downdelving-store.workspace = true
 serde_json.workspace = true
-tokio = { workspace = true, features = ["rt", "net", "io-util", "signal", "sync", "macros"] }
+tokio = { workspace = true, features = ["rt", "net", "io-util", "signal", "sync", "macros", "time"] }
 
 [lints]
 workspace = true

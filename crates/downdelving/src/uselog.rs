@@ -1,67 +1,202 @@
-//! The door's use log (RFD 0006, P30; registry entry `milestone-socket-door`).
+//! The door's use log (RFD 0006, P30; RFD 0011, K3, Z11 and Z12; registry
+//! entry `milestone-socket-door`).
 //!
 //! The registry says every use of the door is appended to a use log. A *use*
-//! is any connection to the door, whether or not it makes a tool call, and
-//! every tool call on it. `<data>/use.log` holds one JSON object per line,
-//! each with `time` (UTC from the machine's clock, for people reading the log;
-//! world time never reads it), `run` (which server run wrote it) and `event`:
+//! is any connection to the door, whether or not it makes a request, every
+//! tool call on it, and every request that is not one of the protocol's
+//! fixed methods (`initialize`, `ping`, `tools/list` and the protocol's
+//! `notifications/...`), whether or not it is carried out. `<data>/use.log`
+//! holds one JSON object per line, each with `time` (UTC from the machine's
+//! clock, for people reading the log; world time never reads it), `run`
+//! (which server run wrote it) and `event`:
 //!
 //! - `start` and `stop`: a server run begins or ends cleanly. `run` is new for
 //!   every start, so session numbers, which begin again at 1, can be told
-//!   apart across runs.
+//!   apart across runs. A `start` written after a torn last line (see below)
+//!   says `after_torn_line`. A `stop` lists, as `unanswered_calls` and
+//!   `open_sessions`, any call still without its outcome and any session
+//!   still open; a clean stop normally leaves none, and then neither key is
+//!   written.
 //! - `open` and `close`: a connection, which is one `session`, opens or
-//!   closes.
+//!   closes. `open` is written, durably, before the world is asked for a
+//!   session; a connection whose `open` cannot be written is refused and no
+//!   session ever exists for it. An `open` with no `close` in a run that has
+//!   no `stop` means the process died, or the log broke (see below).
 //! - `call`: a tool call, with `session`, `call` (a number unique within the
-//!   run), `tool` and `arguments`, written and flushed to disk *before* the
-//!   call is handed to the world loop. A call whose record cannot be written is
+//!   run), `tool` and `arguments`, written durably *before* the call is
+//!   handed to the world loop. A call whose record cannot be written is
 //!   refused and never reaches the world, so no change the world commits is
 //!   ever without its line, however the process ends afterwards.
 //! - `outcome`: what the call did, with `session`, `call`, `tool`, `outcome`
 //!   (`done`, `refused`, `failed` or `invalid`) and, unless it is `done`,
-//!   `detail`. A call killed before its outcome has its `call` line and none
-//!   other.
+//!   `detail`. A `call` with no `outcome` means one of two things, and the
+//!   log alone cannot say which:
+//!   - the process died between them (killed, or the machine stopped); the
+//!     call may or may not have been carried out, and whether its change
+//!     committed is read from the store; or
+//!   - the log was found broken by the check made just *after* the `call`
+//!     record was written and synced (see below): the record is on disk, but
+//!     the call was refused and never reached the world. Nothing more is
+//!     written to a log judged broken, not even to say this, so the run also
+//!     has no `stop`. The server's standard error names the refused call
+//!     ("call N (session S) is refused and was not carried out"), and the
+//!     store shows that nothing changed.
+//! - `request`: a request that is not one of the fixed methods, written
+//!   durably before it is answered, with `session` and either `method` and
+//!   `params` (and `notification`, for one without an id), or `line` and
+//!   `detail` for a line that is not a valid request. None of these is ever
+//!   carried out; each is refused.
 //!
-//! Once any append fails, the log is *broken*: every later tool call on every
-//! connection is refused, with the reason, until the server is restarted with
-//! a writable log. The file must be a regular file; it is created, or reset,
-//! to mode 0600, and only ever appended to.
+//! *Durably* means: the record is written and `fsync`ed (`F_FULLFSYNC` on
+//! macOS, which std uses for `sync_data`) before the act it precedes, and
+//! the data directory is `fsync`ed when `use.log` is created in it. Whether
+//! the storage then keeps it across a power loss is up to the storage; that
+//! is not verified (issue 4).
+//!
+//! Once any append fails, the log is *broken*: every later connection,
+//! tool call and logged request on every connection is refused, with the
+//! reason, until the server is restarted with a writable log. The fixed
+//! methods still answer on connections already open; they are not uses.
+//!
+//! Each append is checked before it is written and again after it is on
+//! disk (RFD 0011, Z12; issue 3). The log is treated as broken if:
+//!
+//! - `<data>/use.log` is no longer the file the server holds open (same
+//!   device and inode): it was removed or replaced;
+//! - its mode is no longer 0600: made unwritable, or opened to others;
+//! - its size is not what this server's own appends make it: it was
+//!   truncated, or another process wrote to it;
+//! - the data directory is open to group or others (mode `& 0o077`). This
+//!   is the data directory's run-time check: one `stat` per record, so it is
+//!   made exactly when a use is about to be recorded and costs nothing when
+//!   the door is idle.
+//!
+//! The remaining window. A change is noticed at the next record, not when
+//! it is made; so a change made and fully undone between two records (a
+//! mode changed and changed back, a file renamed away and back) is never
+//! noticed. And the check after a `call` record is the last look before the
+//! world commits the call: if the file is removed or replaced in the instant
+//! between that check and the commit, the call is carried out with its
+//! record only in the file that was removed or moved aside, and the door
+//! shuts at the next record. Lines overwritten in place, leaving the size
+//! as it was, are not noticed at all. None of this guards against
+//! a process of the server's own user that means to hide (Z13); it is
+//! evidence against accident.
+//!
+//! The file must be a regular file; it is opened without following a link,
+//! created, or reset, to mode 0600, and only ever appended to. A last line
+//! left torn by an earlier run is ended with a newline before the first
+//! record of the next, so every record starts on its own line.
 
+use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
-use std::path::Path;
+use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use downdelving_content::nofollow;
 use serde_json::{Value, json};
 
 /// The use log's file name in the data directory.
 pub const USE_LOG: &str = "use.log";
+/// The use log's mode.
+pub const LOG_MODE: u32 = 0o600;
 
 /// Where entries go: the file, or something else in tests.
 pub trait Sink: Send {
-    /// Appends `line` and makes it durable before returning.
+    /// Appends `line` and makes it durable before returning. An error means
+    /// the line may or may not be in the log, and the log is broken.
     fn append(&mut self, line: &[u8]) -> io::Result<()>;
 }
 
-impl Sink for File {
-    fn append(&mut self, line: &[u8]) -> io::Result<()> {
-        self.write_all(line)?;
-        self.sync_data()
+/// `<data>/use.log`, held open, with what each append checks against.
+struct LogFile {
+    file: File,
+    path: PathBuf,
+    data: PathBuf,
+    /// The file's size as this server's own appends leave it.
+    len: u64,
+}
+
+impl LogFile {
+    /// Whether the log is still what this server opened and may be written:
+    /// see the module's documentation.
+    fn verify(&self) -> io::Result<()> {
+        let shown = self.path.display();
+        let broken = |why: String| Err(io::Error::other(why));
+        let dir = fs::metadata(&self.data)?;
+        let mode = dir.permissions().mode() & 0o777;
+        if mode & 0o077 != 0 {
+            return broken(format!(
+                "the data directory {} is now open to group or others (mode {mode:04o})",
+                self.data.display()
+            ));
+        }
+        let held = self.file.metadata()?;
+        let named = match fs::symlink_metadata(&self.path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                return broken(format!("{shown} has been removed"));
+            }
+            Err(e) => return Err(e),
+        };
+        if !named.is_file() || (named.dev(), named.ino()) != (held.dev(), held.ino()) {
+            return broken(format!(
+                "{shown} has been replaced; it is not the file this server opened"
+            ));
+        }
+        let mode = named.permissions().mode() & 0o777;
+        if mode != LOG_MODE {
+            return broken(format!(
+                "{shown} is now mode {mode:04o}, not {LOG_MODE:04o}"
+            ));
+        }
+        if held.len() != self.len {
+            return broken(format!(
+                "{shown} is {} bytes, not the {} this server wrote: it was truncated or written by another process",
+                held.len(),
+                self.len
+            ));
+        }
+        Ok(())
     }
+}
+
+impl Sink for LogFile {
+    fn append(&mut self, line: &[u8]) -> io::Result<()> {
+        self.verify()?;
+        self.file.write_all(line)?;
+        self.file.sync_data()?;
+        self.len += line.len() as u64;
+        // The record must be on disk in the file the path names, before the
+        // act it precedes.
+        self.verify()
+    }
+}
+
+/// `fsync`s a directory, so that an entry just made in it survives a crash.
+pub fn sync_dir(dir: &Path) -> io::Result<()> {
+    File::open(dir)?.sync_all()
 }
 
 struct Inner {
     sink: Box<dyn Sink>,
     /// Why the log is broken, once it is.
     broken: Option<String>,
+    /// Calls recorded with no outcome yet.
+    unanswered: BTreeSet<u64>,
+    /// Sessions recorded open and not yet closed.
+    open: BTreeSet<u64>,
 }
 
 pub struct UseLog {
     inner: Mutex<Inner>,
     run: String,
     next_call: AtomicU64,
+    next_session: AtomicU64,
 }
 
 impl UseLog {
@@ -79,10 +214,14 @@ impl UseLog {
             Err(e) if e.kind() == io::ErrorKind::NotFound => None,
             Err(e) => return Err(format!("cannot inspect {shown}: {e}")),
         };
+        // Without following a link, so that a link put here after the look
+        // above makes the open fail, and creates nothing where it points.
         let file = OpenOptions::new()
+            .read(true)
             .append(true)
             .create(true)
-            .mode(0o600)
+            .mode(LOG_MODE)
+            .custom_flags(nofollow::NOFOLLOW | nofollow::NONBLOCK)
             .open(&path)
             .map_err(|e| format!("cannot open {shown}: {e}"))?;
         // What was opened must be the regular file looked at above.
@@ -92,19 +231,55 @@ impl UseLog {
         if !m.is_file() || before.is_some_and(|b| b != (m.dev(), m.ino())) {
             return Err(not_regular());
         }
-        file.set_permissions(fs::Permissions::from_mode(0o600))
+        file.set_permissions(fs::Permissions::from_mode(LOG_MODE))
             .map_err(|e| format!("cannot set the mode of {shown}: {e}"))?;
-        let log = UseLog::with_sink(Box::new(file), run);
-        log.write(json!({ "event": "start", "pid": std::process::id() }))?;
+        if before.is_none() {
+            sync_dir(data).map_err(|e| format!("cannot sync {}: {e}", data.display()))?;
+        }
+        // A last line left without its newline (a failed append, or a crash
+        // mid-write) is ended first, so the next record starts a line.
+        let mut len = m.len();
+        let mut torn = false;
+        if len > 0 {
+            let mut last = [0u8];
+            file.read_exact_at(&mut last, len - 1)
+                .map_err(|e| format!("cannot read {shown}: {e}"))?;
+            if last[0] != b'\n' {
+                (&file)
+                    .write_all(b"\n")
+                    .and_then(|()| file.sync_data())
+                    .map_err(|e| format!("cannot write {shown}: {e}"))?;
+                len += 1;
+                torn = true;
+            }
+        }
+        let sink = LogFile {
+            file,
+            path: path.clone(),
+            data: data.to_path_buf(),
+            len,
+        };
+        let log = UseLog::with_sink(Box::new(sink), run);
+        let mut start = json!({ "event": "start", "pid": std::process::id() });
+        if torn {
+            start["after_torn_line"] = json!(true);
+        }
+        log.write(start)?;
         Ok(log)
     }
 
     /// A log writing to `sink`, writing nothing yet.
     pub fn with_sink(sink: Box<dyn Sink>, run: &str) -> UseLog {
         UseLog {
-            inner: Mutex::new(Inner { sink, broken: None }),
+            inner: Mutex::new(Inner {
+                sink,
+                broken: None,
+                unanswered: BTreeSet::new(),
+                open: BTreeSet::new(),
+            }),
             run: run.to_string(),
             next_call: AtomicU64::new(1),
+            next_session: AtomicU64::new(1),
         }
     }
 
@@ -118,9 +293,10 @@ impl UseLog {
         self.inner.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    /// Appends one entry, with `time` and `run` added, and flushes it. Fails
-    /// at once if the log is already broken; a failure breaks it.
-    fn write(&self, mut entry: Value) -> Result<(), String> {
+    /// Appends one entry, with `time` and `run` added, and makes it durable;
+    /// `then` updates what is open while the lock is held. Fails at once if
+    /// the log is already broken; a failure breaks it.
+    fn write_then(&self, mut entry: Value, then: impl FnOnce(&mut Inner)) -> Result<(), String> {
         entry["time"] = json!(utc_timestamp(SystemTime::now()));
         entry["run"] = json!(self.run);
         let mut line = entry.to_string();
@@ -130,39 +306,71 @@ impl UseLog {
             return Err(why.clone());
         }
         if let Err(e) = inner.sink.append(line.as_bytes()) {
-            let why = format!("an append to the use log failed ({e})");
+            let why = format!("the use log cannot be written ({e})");
+            // The record may be on disk already (the check after the sync
+            // failed), and nothing more is written to a broken log; so say
+            // here what became of what it records. See the module's doc.
             eprintln!(
-                "downdelving: {why}; every tool call is refused until the server is restarted with a writable log"
+                "downdelving: {why}; {}; the door refuses every use until the server is restarted with a writable log",
+                fate(&entry)
             );
             inner.broken = Some(why.clone());
             return Err(why);
         }
+        then(&mut inner);
         Ok(())
     }
 
-    pub fn stop(&self) -> Result<(), String> {
-        self.write(json!({ "event": "stop" }))
+    fn write(&self, entry: Value) -> Result<(), String> {
+        self.write_then(entry, |_| {})
     }
 
-    pub fn open_session(&self, session: u64) -> Result<(), String> {
-        self.write(json!({ "event": "open", "session": session }))
+    /// The run's last record. Lists any call without its outcome and any
+    /// session still open.
+    pub fn stop(&self) -> Result<(), String> {
+        let mut entry = json!({ "event": "stop" });
+        {
+            let inner = self.lock();
+            if !inner.unanswered.is_empty() {
+                entry["unanswered_calls"] = json!(inner.unanswered);
+            }
+            if !inner.open.is_empty() {
+                entry["open_sessions"] = json!(inner.open);
+            }
+        }
+        self.write(entry)
+    }
+
+    /// Records a new connection, and returns its session number. On `Err`
+    /// the connection must be refused.
+    pub fn open_session(&self) -> Result<u64, String> {
+        let session = self.next_session.fetch_add(1, Ordering::SeqCst);
+        self.write_then(json!({ "event": "open", "session": session }), |i| {
+            i.open.insert(session);
+        })?;
+        Ok(session)
     }
 
     pub fn close_session(&self, session: u64) -> Result<(), String> {
-        self.write(json!({ "event": "close", "session": session }))
+        self.write_then(json!({ "event": "close", "session": session }), |i| {
+            i.open.remove(&session);
+        })
     }
 
     /// Records a tool call before it is carried out, and returns its number.
     /// On `Err` the call must not be carried out.
     pub fn call(&self, session: u64, tool: &Value, arguments: &Value) -> Result<u64, String> {
         let call = self.next_call.fetch_add(1, Ordering::SeqCst);
-        self.write(json!({
+        let entry = json!({
             "event": "call",
             "session": session,
             "call": call,
             "tool": tool,
             "arguments": arguments,
-        }))?;
+        });
+        self.write_then(entry, |i| {
+            i.unanswered.insert(call);
+        })?;
         Ok(call)
     }
 
@@ -185,7 +393,41 @@ impl UseLog {
         if let Some(detail) = detail {
             entry["detail"] = json!(detail);
         }
+        self.write_then(entry, |i| {
+            i.unanswered.remove(&call);
+        })
+    }
+
+    /// Records a request that is not one of the protocol's fixed methods,
+    /// before it is answered. `fields` are added to the record (`method` and
+    /// `params`, or `line` and `detail`).
+    pub fn request(&self, session: u64, fields: Value) -> Result<(), String> {
+        let mut entry = json!({ "event": "request", "session": session });
+        if let Value::Object(fields) = fields {
+            for (k, v) in fields {
+                entry[k] = v;
+            }
+        }
         self.write(entry)
+    }
+}
+
+/// What became of what `entry` records, when writing it broke the log. Its
+/// line may or may not be in the log.
+fn fate(entry: &Value) -> String {
+    let event = entry["event"].as_str().unwrap_or("?");
+    let (session, call) = (&entry["session"], &entry["call"]);
+    match event {
+        "call" => format!(
+            "call {call} (session {session}) is refused and was not carried out, though its `call` record may be in the log"
+        ),
+        "open" => format!(
+            "session {session} is refused and was never opened, though its `open` record may be in the log"
+        ),
+        "request" => format!(
+            "a request on session {session} is refused, and its `request` record may be in the log"
+        ),
+        other => format!("this `{other}` record may or may not be in the log"),
     }
 }
 
@@ -217,6 +459,20 @@ pub fn utc_timestamp(t: SystemTime) -> String {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    /// What standard error says when a record broke the log: for a call,
+    /// that it was refused and not carried out, though its record may be in
+    /// the log (the case a `call` with no `outcome` cannot tell apart).
+    #[test]
+    fn a_refused_record_is_named() {
+        let call = json!({ "event": "call", "session": 2, "call": 7 });
+        assert_eq!(
+            fate(&call),
+            "call 7 (session 2) is refused and was not carried out, though its `call` record may be in the log"
+        );
+        let open = json!({ "event": "open", "session": 3 });
+        assert!(fate(&open).starts_with("session 3 is refused and was never opened"));
+    }
 
     #[test]
     fn timestamps() {

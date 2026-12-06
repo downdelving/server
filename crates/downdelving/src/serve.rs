@@ -4,8 +4,17 @@
 //! The data directory holds everything the server writes: `live.sqlite` (live
 //! state), `use.log` (the door's use log) and `door/world.sock`. It is created
 //! owner-only (0700) if missing. One that already exists must not be open to
-//! group or others, or the server refuses to start. Every file in it is mode
-//! 0600.
+//! group or others, or the server refuses to start; while it runs, the use
+//! log checks it again before every record (see [`crate::uselog`]). Every
+//! file in it is mode 0600.
+//!
+//! A clean stop (SIGTERM or SIGINT): the door stops accepting, each
+//! connection stops reading, calls already handed to the world are finished
+//! and their outcomes recorded, sessions are closed and recorded closed, and
+//! only then does the world loop stop and `stop` go in the log. Connections
+//! are given [`DRAIN`] for that; whatever is still open after it is named in
+//! the `stop` record. If the world loop stops on its own (a panic), the
+//! server does the same and exits non-zero.
 
 use std::fs;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
@@ -17,12 +26,18 @@ use downdelving_content::{Problem, World};
 use downdelving_core::WorldHandle;
 use downdelving_store::SqliteStore;
 use tokio::signal::unix::{SignalKind, signal};
+use tokio::sync::watch;
+use tokio::task::JoinSet;
 
 use crate::door;
-use crate::uselog::{UseLog, utc_timestamp};
+use crate::uselog::{UseLog, sync_dir, utc_timestamp};
 
 /// The live state store's file name in the data directory.
 pub const STORE_FILE: &str = "live.sqlite";
+
+/// How long connections are given, at a stop, to finish the calls already
+/// handed to the world and record them.
+pub const DRAIN: Duration = Duration::from_secs(5);
 
 fn say(msg: impl AsRef<str>) {
     eprintln!("downdelving: {}", msg.as_ref());
@@ -50,8 +65,11 @@ pub fn run(world_dir: PathBuf, data_dir: PathBuf) -> Result<(), String> {
     // The store's lock comes first, so a second server on this data directory
     // stops here, before it touches the use log or the socket.
     let store = SqliteStore::open(&data_dir.join(STORE_FILE)).map_err(|e| e.to_string())?;
+    let store: Box<dyn downdelving_store::Store> = Box::new(store);
+    #[cfg(test)]
+    let store = tests::wrap_store(store);
     let (handle, world_loop, notes) =
-        downdelving_core::start(world, Box::new(store)).map_err(|e| e.to_string())?;
+        downdelving_core::start(world, store).map_err(|e| e.to_string())?;
     for note in notes {
         say(note);
     }
@@ -70,10 +88,11 @@ pub fn run(world_dir: PathBuf, data_dir: PathBuf) -> Result<(), String> {
         .build()
         .map_err(|e| format!("cannot start the runtime: {e}"))?;
     let result = runtime.block_on(listen(&world_dir, &data_dir, handle, log.clone()));
-    // Dropping the runtime's tasks drops every world handle, so the world loop
-    // finishes the commands already queued (each logged before it was
-    // queued), saves the clock and stops. A reload blocked in the loader is
-    // not waited for.
+    // Connections have finished, or been given up on after DRAIN. Dropping
+    // the runtime's tasks drops every world handle, so the world loop
+    // finishes any command still queued (each logged before it was queued),
+    // saves the clock and stops. A reload blocked in the loader is not
+    // waited for.
     runtime.shutdown_timeout(Duration::from_secs(1));
     let joined = world_loop.join();
     let _ = log.stop();
@@ -103,7 +122,14 @@ fn prepare_data_dir(data: &Path) -> Result<(), String> {
                 .create(data)
                 .map_err(|e| format!("cannot create {shown}: {e}"))?;
             fs::set_permissions(data, fs::Permissions::from_mode(0o700))
-                .map_err(|e| format!("cannot set the mode of {shown}: {e}"))
+                .map_err(|e| format!("cannot set the mode of {shown}: {e}"))?;
+            // The new directory's own entry must survive a crash, or the use
+            // log in it could vanish with it.
+            match data.parent() {
+                Some(parent) if !parent.as_os_str().is_empty() => sync_dir(parent),
+                _ => sync_dir(Path::new(".")),
+            }
+            .map_err(|e| format!("cannot sync the directory holding {shown}: {e}"))
         }
         Err(e) => Err(format!("cannot inspect {shown}: {e}")),
     }
@@ -143,27 +169,52 @@ async fn listen(
         })
     };
 
-    loop {
+    let (stop, stopping) = watch::channel(false);
+    let mut connections = JoinSet::new();
+    let died = loop {
         tokio::select! {
             accepted = listener.accept() => match accepted {
                 Ok((stream, _)) => {
-                    tokio::spawn(door::serve_connection(stream, world.clone(), log.clone()));
+                    connections.spawn(door::serve_connection(
+                        stream,
+                        world.clone(),
+                        log.clone(),
+                        stopping.clone(),
+                    ));
                 }
                 Err(e) => say(format!("accept failed: {e}")),
             },
-            _ = terminate.recv() => break,
-            _ = interrupt.recv() => break,
+            // Reap connections that have ended.
+            Some(_) = connections.join_next(), if !connections.is_empty() => {}
+            _ = terminate.recv() => break false,
+            _ = interrupt.recv() => break false,
             // The world loop has stopped on its own: nothing is left to
             // serve, so stop with an error for whatever supervises the server.
-            _ = world.closed() => {
-                reloader.abort();
-                let _ = fs::remove_file(&socket);
-                return Err("the world loop stopped; shutting down".to_string());
-            }
+            () = world.closed() => break true,
         }
-    }
+    };
     reloader.abort();
+    drop(listener);
     let _ = fs::remove_file(&socket);
+
+    // Let every connection finish what the world has been handed, record it,
+    // and close its session.
+    let _ = stop.send(true);
+    let drained = tokio::time::timeout(DRAIN, async {
+        while connections.join_next().await.is_some() {}
+    })
+    .await
+    .is_ok();
+    if !drained {
+        say(format!(
+            "{} connection(s) did not finish within {}s of the stop; the use log's stop record names what they left open",
+            connections.len(),
+            DRAIN.as_secs()
+        ));
+    }
+    if died {
+        return Err("the world loop stopped; shutting down".to_string());
+    }
     say("stopped");
     Ok(())
 }
@@ -209,5 +260,119 @@ async fn reload(world_dir: &Path, world: &WorldHandle) {
                 )),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! The server exiting non-zero when the world loop dies (issue 4). No
+    //! input is known to make the real loop panic, so a test makes the store
+    //! panic, through [`wrap_store`], which exists only in tests. The real
+    //! binary is not built with it; instead this test binary runs itself as
+    //! a child that calls the same entry point `main` does, and the parent
+    //! drives it over the real socket.
+
+    use super::*;
+    use downdelving_store::{Change, LiveState, Store, StoreError};
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::{Command, Stdio};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// In the child: the store panics on this commit (counting from 1), or
+    /// never if 0.
+    static PANIC_ON_COMMIT: AtomicUsize = AtomicUsize::new(0);
+
+    struct Panicking {
+        inner: Box<dyn Store>,
+        commits: usize,
+    }
+
+    impl Store for Panicking {
+        fn load(&mut self) -> Result<LiveState, StoreError> {
+            self.inner.load()
+        }
+        fn commit(&mut self, change: &Change) -> Result<(), StoreError> {
+            self.commits += 1;
+            if self.commits == PANIC_ON_COMMIT.load(Ordering::SeqCst) {
+                panic!("a test store panics on commit {}", self.commits);
+            }
+            self.inner.commit(change)
+        }
+    }
+
+    pub fn wrap_store(inner: Box<dyn Store>) -> Box<dyn Store> {
+        Box::new(Panicking { inner, commits: 0 })
+    }
+
+    const CHILD: &str = "DD_SERVE_CHILD";
+
+    /// The child's part: runs `serve` as `main` would, and exits with its
+    /// status. Does nothing in an ordinary test run.
+    #[test]
+    fn child_serve() {
+        let Ok(args) = std::env::var(CHILD) else {
+            return;
+        };
+        // The first commit is the one at start; the second is the first
+        // `look`.
+        PANIC_ON_COMMIT.store(2, Ordering::SeqCst);
+        let args: Vec<String> = args.split('\n').map(String::from).collect();
+        std::process::exit(i32::from(crate::cli(&args)));
+    }
+
+    #[test]
+    fn the_server_exits_non_zero_when_the_world_loop_dies() {
+        let root = std::env::temp_dir().join(format!("dd-dies-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let world = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixture/world");
+        let data = root.join("data");
+        let args = format!(
+            "serve\n--world\n{}\n--data\n{}",
+            world.display(),
+            data.display()
+        );
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["serve::tests::child_serve", "--exact", "--nocapture"])
+            .env(CHILD, args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let socket = door::socket_path(&data);
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        let mut stream = loop {
+            if let Ok(s) = std::os::unix::net::UnixStream::connect(&socket) {
+                break s;
+            }
+            assert!(std::time::Instant::now() < deadline, "no door");
+            assert!(
+                child.try_wait().unwrap().is_none(),
+                "the child exited early"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        stream
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"look\"}}\n")
+            .unwrap();
+        let mut reply = String::new();
+        let _ = BufReader::new(&stream).read_line(&mut reply);
+
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if std::time::Instant::now() > deadline {
+                let _ = child.kill();
+                panic!("the server did not exit after its world loop died");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let mut stderr = String::new();
+        let _ = std::io::Read::read_to_string(&mut child.stderr.take().unwrap(), &mut stderr);
+        let _ = fs::remove_dir_all(&root);
+        assert_eq!(status.code(), Some(1), "{stderr}");
+        assert!(stderr.contains("the world loop stopped"), "{stderr}");
+        assert!(reply.contains("nothing changed"), "{reply}");
     }
 }

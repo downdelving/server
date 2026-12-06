@@ -84,11 +84,16 @@ fn parse(args: &[String]) -> Result<Cmd, String> {
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let cmd = match parse(&args) {
+    ExitCode::from(cli(&args))
+}
+
+/// Runs the command `args` names, and returns the process's exit status.
+fn cli(args: &[String]) -> u8 {
+    let cmd = match parse(args) {
         Ok(cmd) => cmd,
         Err(e) => {
             eprintln!("downdelving: {e}\n{USAGE}");
-            return ExitCode::from(2);
+            return 2;
         }
     };
     let result = match cmd {
@@ -105,17 +110,17 @@ fn main() -> ExitCode {
         Cmd::Connect { data } => connect::run(&data),
     };
     match result {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(()) => 0,
         Err(e) => {
             eprintln!("downdelving: {e}");
-            ExitCode::FAILURE
+            1
         }
     }
 }
 
 /// Prints every error and finding, one per line, then a count. Exits 1 if
 /// there is any error.
-fn run_check(world: &std::path::Path) -> ExitCode {
+fn run_check(world: &std::path::Path) -> u8 {
     let report = check(world);
     for p in &report.errors {
         println!("error: {p}");
@@ -128,11 +133,7 @@ fn run_check(world: &std::path::Path) -> ExitCode {
         report.errors.len(),
         report.findings.len()
     );
-    if report.errors.is_empty() {
-        ExitCode::SUCCESS
-    } else {
-        ExitCode::FAILURE
-    }
+    u8::from(!report.errors.is_empty())
 }
 
 #[cfg(test)]
