@@ -1,7 +1,8 @@
 //! The ledger's tests. RFD 0019 M17 step 1 names four: the chained checksum,
 //! refusal when either copy fails, replay, and a gap keeping the server shut.
-//! The rest pin what those rest on: the device check, torn lines, the
-//! catch-up after a crash between the two writes, and the files' modes.
+//! The rest pin what those rest on: a known answer for the exact bytes, the
+//! device check, torn lines, undoing a refused write, the catch-up after a
+//! crash between the two writes, and the files' modes.
 //!
 //! Every test but the device check's opens both copies in one temporary
 //! directory, which is one device, through `open_copies`; [`super::open`]
@@ -9,7 +10,7 @@
 
 use super::*;
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 
@@ -95,12 +96,45 @@ fn written(d: &Dir, n: u32) -> Vec<Entry> {
         .collect()
 }
 
+/// A copy whose writes all fail, and which has nothing to cut back.
 struct Failing;
 
 impl Sink for Failing {
     fn append(&mut self, _line: &[u8]) -> io::Result<()> {
         Err(io::Error::other("device gone"))
     }
+    fn truncate(&mut self, _len: u64) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// A copy that takes the bytes and then fails, as a failed `fsync` does.
+struct WritesThenFails(File);
+
+impl Sink for WritesThenFails {
+    fn append(&mut self, line: &[u8]) -> io::Result<()> {
+        self.0.write_all(line)?;
+        Err(io::Error::other("sync failed"))
+    }
+    fn truncate(&mut self, len: u64) -> io::Result<()> {
+        Sink::truncate(&mut self.0, len)
+    }
+}
+
+/// A copy that takes the bytes and can never be cut back.
+struct CannotCut(File);
+
+impl Sink for CannotCut {
+    fn append(&mut self, line: &[u8]) -> io::Result<()> {
+        Sink::append(&mut self.0, line)
+    }
+    fn truncate(&mut self, _len: u64) -> io::Result<()> {
+        Err(io::Error::other("device gone"))
+    }
+}
+
+fn appender(path: &Path) -> File {
+    fs::OpenOptions::new().append(true).open(path).unwrap()
 }
 
 // --- The chained checksum ---------------------------------------------------
@@ -138,6 +172,36 @@ fn each_checksum_is_chained_to_the_one_before() {
             .bytes()
             .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
     );
+}
+
+#[test]
+fn a_known_entry_has_its_known_line_and_sum() {
+    // Fixed bytes, and a sum computed outside this code (`shasum -a 256` of
+    // the 64 zeros, a newline and the body). A dependency that changed how
+    // the JSON is written would fail here, not on a real ledger.
+    let records = vec![Record::Binding {
+        account: "acct-1".into(),
+        did: "did:plc:example".into(),
+    }];
+    let sum = checksum(GENESIS, 0, 1_765_000_000, &records);
+    assert_eq!(
+        sum,
+        "b9024675d6d68dbef28409c45219e9806c3e8e88760d9ac0c0ed0bd06c968c9a"
+    );
+    let entry = Entry {
+        seq: 0,
+        time: 1_765_000_000,
+        records,
+        sum,
+    };
+    assert_eq!(
+        line(&entry),
+        r#"{"seq":0,"time":1765000000,"records":[{"kind":"binding","account":"acct-1","did":"did:plc:example"}],"sum":"b9024675d6d68dbef28409c45219e9806c3e8e88760d9ac0c0ed0bd06c968c9a"}"#
+    );
+    let d = dir("known");
+    write_lines(&d.primary(), &[line(&entry)]);
+    write_lines(&d.second(), &[line(&entry)]);
+    assert_eq!(d.open().unwrap().entries, vec![entry]);
 }
 
 #[test]
@@ -199,6 +263,36 @@ fn an_unknown_record_kind_or_field_is_refused() {
     );
 }
 
+#[test]
+fn an_entry_with_no_records_is_refused() {
+    // `append` never writes one, so a copy holding one is not whole.
+    let d = dir("no-records");
+    let entry = Entry {
+        seq: 0,
+        time: 1,
+        records: vec![],
+        sum: checksum(GENESIS, 0, 1, &[]),
+    };
+    write_lines(&d.primary(), &[line(&entry)]);
+    write_lines(&d.second(), &[line(&entry)]);
+    let err = d.open().err().expect("an empty entry must not open");
+    assert!(err.0.contains("no records"), "{err}");
+}
+
+#[test]
+fn errors_never_quote_the_ledger_s_contents() {
+    // serde_json's own message would quote the rejected value.
+    let d = dir("quiet");
+    written(&d, 2);
+    let mut ls = lines(&d.primary());
+    ls[1] = ls[1].replacen("\"seq\":1", "\"seq\":\"did:plc:secret\"", 1);
+    write_lines(&d.primary(), &ls);
+    let err = d.open().err().expect("a bad line must not open");
+    assert!(err.0.contains("line 2"), "{err}");
+    assert!(!err.0.contains("did:plc"), "{err}");
+    assert!(!err.0.contains("acct-"), "{err}");
+}
+
 // --- Refusal when either copy fails -----------------------------------------
 
 #[test]
@@ -232,19 +326,66 @@ fn after_a_refusal_every_append_is_refused_until_reopened() {
 }
 
 #[test]
-fn an_entry_refused_by_the_second_copy_is_caught_up_at_the_next_start() {
-    // The data directory's copy took it, the second did not: the ledger
-    // refused, and the copies now differ by that one entry. At the next start
-    // the second copy is brought level from the first, chain checked.
-    let d = dir("catch-up");
+fn a_refused_entry_is_not_present_after_a_reopen() {
+    // P32: refused "until it can be". The data directory's copy took the
+    // entry and the second did not; the ledger cuts the first back before it
+    // refuses, so the entry is in neither copy and is never replayed.
+    let d = dir("refused-gone");
+    let first = {
+        let mut opened = d.open().unwrap();
+        let first = opened.ledger.append(1, enrolment(0)).unwrap();
+        opened.ledger.set_sink(1, Box::new(Failing));
+        opened.ledger.append(2, enrolment(1)).unwrap_err();
+        first
+    };
+    assert_eq!(lines(&d.primary()).len(), 1);
+    assert_eq!(lines(&d.second()).len(), 1);
+    let opened = d.open().unwrap();
+    assert_eq!(opened.entries, vec![first]);
+    assert!(opened.notes.is_empty(), "{:?}", opened.notes);
+}
+
+#[test]
+fn a_copy_that_took_the_bytes_and_failed_is_cut_back_too() {
+    // A failed sync on the second copy: its bytes may be there. Both copies
+    // are cut back.
+    let d = dir("refused-synced");
     {
         let mut opened = d.open().unwrap();
         opened.ledger.append(1, enrolment(0)).unwrap();
-        opened.ledger.set_sink(1, Box::new(Failing));
+        opened
+            .ledger
+            .set_sink(1, Box::new(WritesThenFails(appender(&d.second()))));
         opened.ledger.append(2, enrolment(1)).unwrap_err();
     }
-    assert_eq!(lines(&d.primary()).len(), 2);
+    assert_eq!(lines(&d.primary()).len(), 1);
     assert_eq!(lines(&d.second()).len(), 1);
+    assert_eq!(d.open().unwrap().entries.len(), 1);
+}
+
+#[test]
+fn a_refused_entry_that_cannot_be_cut_back_says_so() {
+    // The residual: a second failure, while cutting back, leaves the entry
+    // in the data directory's copy, and the error says it may be replayed.
+    let d = dir("refused-stuck");
+    let mut opened = d.open().unwrap();
+    opened
+        .ledger
+        .set_sink(0, Box::new(CannotCut(appender(&d.primary()))));
+    opened.ledger.set_sink(1, Box::new(Failing));
+    let err = opened.ledger.append(1, enrolment(0)).unwrap_err();
+    assert!(err.0.contains("may be replayed"), "{err}");
+}
+
+#[test]
+fn a_crash_between_the_two_writes_is_caught_up() {
+    // The data directory's copy holds an entry the second lacks, and nothing
+    // was refused: a crash, with no reply sent. The second copy is brought
+    // level from the first, chain checked.
+    let d = dir("catch-up");
+    written(&d, 2);
+    let ls = lines(&d.second());
+    write_lines(&d.second(), &ls[..1]);
     let opened = d.open().unwrap();
     assert_eq!(opened.entries.len(), 2);
     assert_eq!(lines(&d.second()), lines(&d.primary()));
@@ -344,8 +485,11 @@ fn copies_more_than_one_entry_apart_keep_the_server_shut() {
     written(&d, 3);
     let ls = lines(&d.second());
     write_lines(&d.second(), &ls[..1]);
+    let before = fs::read(d.second()).unwrap();
     let err = d.open().err().expect("copies 2 apart must keep it shut");
     assert!(err.0.contains("2 entries"), "{err}");
+    // Left as found.
+    assert_eq!(fs::read(d.second()).unwrap(), before);
 }
 
 #[test]
@@ -376,6 +520,33 @@ fn a_missing_copy_beside_a_non_empty_one_keeps_the_server_shut() {
     let err = d.open().err().expect("a missing copy must keep it shut");
     assert!(err.0.contains("second copy"), "{err}");
     assert!(!d.second().exists());
+}
+
+#[test]
+fn a_ledger_that_stays_shut_is_left_as_it_was_found() {
+    // A torn line, a loose mode, and a gap that keeps it shut: nothing is cut
+    // and no mode is changed.
+    let d = dir("untouched");
+    written(&d, 3);
+    let mut ls = lines(&d.primary());
+    ls.remove(1);
+    let mut text = ls.join("\n");
+    text.push_str("\n{\"seq\":3,");
+    fs::write(d.primary(), &text).unwrap();
+    fs::set_permissions(d.second(), fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(d.open().is_err());
+    assert_eq!(fs::read_to_string(d.primary()).unwrap(), text);
+    let mode = fs::metadata(d.second()).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o644);
+}
+
+#[test]
+fn a_missing_copy_beside_an_empty_one_is_created() {
+    let d = dir("recreate");
+    drop(d.open().unwrap());
+    fs::remove_file(d.second()).unwrap();
+    d.open().unwrap();
+    assert!(d.second().is_file());
 }
 
 #[test]
@@ -429,8 +600,13 @@ fn a_link_in_place_of_a_copy_is_refused() {
 
 #[test]
 fn both_copies_are_owner_only() {
+    // Set at every start, and read back after setting (see `owner_only`;
+    // a filesystem that ignores modes cannot be made here to test the
+    // refusal).
     let d = dir("modes");
     written(&d, 1);
+    fs::set_permissions(d.second(), fs::Permissions::from_mode(0o644)).unwrap();
+    drop(d.open().unwrap());
     for p in [d.primary(), d.second()] {
         let mode = fs::metadata(&p).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600, "{}", p.display());
