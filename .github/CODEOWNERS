@@ -5,7 +5,13 @@
 # until RFD 0014's switch (N7) it holds by honesty (`approval-by-convention`).
 
 /.github/                   @ndouglas
-/Cargo.toml                 @ndouglas
+# Every crate's Cargo.toml, matched anywhere, not only the root's (RFD 0020,
+# S7 step 1): the `lockfile` check passes a Cargo.lock change that comes with
+# a Cargo.toml change because that change is his to review. Making any
+# Cargo.toml unowned changes RFD 0020's S2.
+Cargo.toml                  @ndouglas
+# Stays his until RFD 0020's S7 step 5, which removes it by a pull request he
+# reviews, once the `lockfile` check is required on main and exercised.
 /Cargo.lock                 @ndouglas
 /.cargo/                    @ndouglas
 /rust-toolchain             @ndouglas
