@@ -114,6 +114,11 @@ fn pass_rows(passes: &[Listed], ticked: bool) -> String {
 /// no copy of the pass made on the way, and is zeroed when the response
 /// that carries it is dropped (`crate::http::Response`).
 pub fn issued(pass: &str, expires: u64, others: Option<(&[Listed], &str)>) -> String {
+    issued_sized(pass, expires, others).0
+}
+
+/// [`issued`], and the size its buffer was given.
+fn issued_sized(pass: &str, expires: u64, others: Option<(&[Listed], &str)>) -> (String, usize) {
     let others = match others {
         Some(([], _)) => "<p>You have no other live passes.</p>".to_string(),
         Some((list, token)) => format!(
@@ -130,18 +135,17 @@ pub fn issued(pass: &str, expires: u64, others: Option<(&[Listed], &str)>) -> St
     let after = "</p>\n";
     let last = "\n<p><a href=\"/passes\">Your passes</a> (for the next 10 minutes)</p>";
     let title = "Your pass";
-    let mut out = String::with_capacity(
-        HEAD.len()
-            + STYLE.len()
-            + TAIL.len()
-            + 2 * title.len()
-            + 16
-            + before.len()
-            + 6 * pass.len()
-            + after.len()
-            + others.len()
-            + last.len(),
-    );
+    let size = HEAD.len()
+        + STYLE.len()
+        + TAIL.len()
+        + 2 * title.len()
+        + 16
+        + before.len()
+        + 6 * pass.len()
+        + after.len()
+        + others.len()
+        + last.len();
+    let mut out = String::with_capacity(size);
     out.push_str(HEAD);
     out.push_str(title);
     out.push_str(STYLE);
@@ -153,7 +157,7 @@ pub fn issued(pass: &str, expires: u64, others: Option<(&[Listed], &str)>) -> St
     out.push_str(&others);
     out.push_str(last);
     out.push_str(TAIL);
-    out
+    (out, size)
 }
 
 /// `/passes` (M9).
@@ -210,12 +214,28 @@ mod tests {
 
     #[test]
     fn the_pass_page_is_one_buffer_never_grown() {
-        let pass = "ddpass1_abc<";
-        let page = issued(pass, 0, None);
+        let page = issued("ddpass1_abc<", 0, None);
         assert!(page.contains("<p class=\"pass\">ddpass1_abc&lt;</p>"));
-        assert!(page.capacity() >= page.len());
         assert!(page.starts_with("<!DOCTYPE html>") && page.contains("<h1>Your pass</h1>"));
         assert_eq!(frame("t", "b"), format!("{HEAD}t{STYLE}t</h1>\nb{TAIL}"));
+        // What is written fits in what was reserved, so the buffer never
+        // grew, even for a pass of characters escaped at their longest.
+        let listed = [Listed {
+            tag: "abcdefgh".into(),
+            issued: 0,
+            expires: 0,
+            terms: "1".into(),
+        }];
+        let none: &[Listed] = &[];
+        for (pass, others) in [
+            ("ddpass1_abc<", None),
+            ("&&&&&&&&&&&&&&&&&&&&", None),
+            ("ddpass1_x", Some((&listed[..], "tok"))),
+            ("ddpass1_x", Some((none, "tok"))),
+        ] {
+            let (page, size) = issued_sized(pass, 0, others);
+            assert!(page.len() <= size, "{} > {size}", page.len());
+        }
     }
 
     #[test]

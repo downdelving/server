@@ -27,10 +27,13 @@
 //! the rest are counted, and one `suppressed` line a class gives the count
 //! when the next line is written in a later minute. And the file is never
 //! let grow past [`MAX_LOG`]: when a line takes it past that, it is
-//! rewritten to half that size, dropping first the oldest refusals of a
-//! request before any page (`request-refused`) and `suppressed` lines, the
-//! ones a web page can cause, and only then, if that is not enough, the
-//! oldest lines of any kind; a `log-truncated` line says how many bytes went.
+//! rewritten to half that size. It drops first the oldest refusals
+//! (`request-refused`, `sign-in-refused`, the `/callback` refusals a page's
+//! `<img>` can cause among them) and `suppressed` lines, the ones a web
+//! page can cause; then, if that is not enough, the oldest of the rest;
+//! and sign-ins begun or completed, which no web page can cause, only if
+//! nothing else is left (re-review of server #31). A `log-truncated` line
+//! says how many bytes went.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
@@ -130,12 +133,20 @@ struct Inner {
     counts: std::collections::BTreeMap<&'static str, (u32, u64)>,
 }
 
-/// Whether a line is one a web page can cause, and so dropped first.
-fn floodable(line: &str) -> bool {
-    serde_json::from_str::<Value>(line)
+/// Which lines a truncation drops first: 0 for refusals and `suppressed`
+/// lines, which any web page can cause (a cross-site `POST`, an `<img>` of
+/// `/callback?state=x` or of `/` while the snapshot is down); 2 for a
+/// sign-in begun or completed, which need the porter's own page and a
+/// provider, so no page can flood them; 1 for the rest.
+fn rank(line: &str) -> u8 {
+    let event = serde_json::from_str::<Value>(line)
         .ok()
-        .and_then(|v| v.get("event")?.as_str().map(str::to_string))
-        .is_some_and(|e| e == "request-refused" || e == "suppressed")
+        .and_then(|v| v.get("event")?.as_str().map(str::to_string));
+    match event.as_deref() {
+        Some("request-refused" | "sign-in-refused" | "suppressed") => 0,
+        Some("sign-in-begun" | "sign-in-completed") => 2,
+        _ => 1,
+    }
 }
 
 /// The open log.
@@ -230,25 +241,19 @@ impl Log {
         if bytes(&kept) > MAX_LOG {
             let target = MAX_LOG / 2;
             let mut total = bytes(&kept);
-            // The oldest of what a web page can cause, first.
+            // By rank, and within a rank the oldest first: what a web page
+            // can cause, then the rest, and sign-ins only if nothing else
+            // is left to drop.
             let mut keep = vec![true; kept.len()];
-            for (i, l) in kept.iter().enumerate() {
-                if total <= target {
-                    break;
-                }
-                if floodable(l) {
-                    keep[i] = false;
-                    total -= l.len() as u64 + 1;
-                }
-            }
-            // Then the oldest of anything.
-            for (i, l) in kept.iter().enumerate() {
-                if total <= target {
-                    break;
-                }
-                if keep[i] {
-                    keep[i] = false;
-                    total -= l.len() as u64 + 1;
+            for want in 0..=2 {
+                for (i, l) in kept.iter().enumerate() {
+                    if total <= target {
+                        break;
+                    }
+                    if keep[i] && rank(l) == want {
+                        keep[i] = false;
+                        total -= l.len() as u64 + 1;
+                    }
                 }
             }
             let mut flags = keep.into_iter();
@@ -457,17 +462,30 @@ mod tests {
                 account: "acct-kept".into(),
             },
         );
-        // A flood, a minute at a time, as a web page could make it; each
-        // minute also gets one long line written straight to the file, so
-        // the cap is reached quickly.
+        // A flood, a minute at a time, of the refusals a web page can cause
+        // (a cross-site POST, an `<img>` of `/callback?state=x`), and lines
+        // of other kinds besides, each minute with one long line written
+        // straight to the file so the cap is reached quickly: half of them
+        // refusals, half not, more than the cap's half either way. The
+        // sign-in, the oldest line of all, must outlive them.
         let mut t = NOW;
-        for _ in 0..3000 {
+        for n in 0..3000 {
             t += 60;
             log.write(t, Event::Request { class: "origin" });
-            let line = format!(
-                "{}\n",
-                json!({ "event": "request-refused", "class": "x".repeat(4000), "t": t })
+            log.write(
+                t,
+                Event::Refused {
+                    class: "state",
+                    allowlist: None,
+                },
             );
+            let pad = "x".repeat(4000);
+            let line = if n % 2 == 0 {
+                json!({ "event": "sign-in-refused", "class": "state", "allowlist": pad, "t": t })
+            } else {
+                json!({ "event": "interface", "op": "passes", "outcome": pad, "t": t })
+            };
+            let line = format!("{line}\n");
             let mut i = log.inner.lock().unwrap();
             i.file.write_all(line.as_bytes()).unwrap();
             i.size += line.len() as u64;
@@ -478,6 +496,24 @@ mod tests {
         let text = fs::read_to_string(log.path()).unwrap();
         assert!(text.contains("acct-kept"), "a sign-in outlives the flood");
         assert!(text.contains("log-truncated"));
+        assert!(
+            text.contains("\"event\":\"interface\""),
+            "the rest goes only after every refusal has"
+        );
+        // What the last truncation kept is what comes before its line.
+        let lines: Vec<&str> = text.lines().collect();
+        let cut = lines
+            .iter()
+            .rposition(|l| l.contains("log-truncated"))
+            .unwrap();
+        let refusals = lines[..cut]
+            .iter()
+            .filter(|l| {
+                l.contains("\"event\":\"sign-in-refused\"")
+                    || l.contains("\"event\":\"request-refused\"")
+            })
+            .count();
+        assert_eq!(refusals, 0, "every refusal went before anything else");
     }
 
     #[test]

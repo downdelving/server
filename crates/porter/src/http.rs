@@ -189,19 +189,19 @@ pub fn read_request(mut stream: impl Read) -> Result<Request, ReadError> {
     if length > MAX_BODY {
         return Err(ReadError::TooLarge);
     }
-    // What came after the head is the body's start.
-    let mut body = Vec::with_capacity(length);
+    // What came after the head is the body's start. Zeroed on every exit
+    // until it is moved into the request.
+    let mut body = Zeroizing::new(Vec::with_capacity(length));
     body.extend_from_slice(&buf[end..buf.len().min(end + length)]);
     while body.len() < length {
         let room = (length - body.len()).min(chunk.len());
         let n = stream.read(&mut chunk[..room]).map_err(|_| ReadError::Io)?;
         if n == 0 {
-            body.zeroize();
             return Err(ReadError::Io);
         }
         body.extend_from_slice(&chunk[..n]);
     }
-    req.body = body;
+    req.body = std::mem::take(&mut *body);
     Ok(req)
 }
 

@@ -1186,6 +1186,9 @@ fn a_slow_client_is_cut_off_at_the_deadline() {
     let start = std::time::Instant::now();
     let head = format!("GET / HTTP/1.1\r\nHost: {}\r\nX: ", rig.host());
     s.write_all(head.as_bytes()).unwrap();
+    // Set once, before the porter can close the socket: macOS refuses
+    // `setsockopt` (EINVAL) on a socket the peer has shut down.
+    s.set_read_timeout(Some(Duration::from_millis(10))).unwrap();
     let mut closed = false;
     while start.elapsed() < serve::DEADLINE + Duration::from_secs(5) {
         thread::sleep(Duration::from_secs(1));
@@ -1193,7 +1196,6 @@ fn a_slow_client_is_cut_off_at_the_deadline() {
             closed = true;
             break;
         }
-        s.set_read_timeout(Some(Duration::from_millis(10))).unwrap();
         let mut buf = [0u8; 16];
         match s.read(&mut buf) {
             Ok(0) => {
