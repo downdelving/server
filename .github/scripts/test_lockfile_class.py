@@ -184,6 +184,21 @@ class BaseAndGit(Case):
             passed, lines = lc.check("main", "HEAD", "HEAD", cwd=empty)
         self.assertFails("missing commit", result=(passed, lines))
 
+    def test_several_merge_bases(self):
+        # Criss-cross: main and pr each merge the other's first commit.
+        self.repo.write("src/a.rs", "a\n")
+        a = self.repo.commit("pr a")
+        self.repo.git("checkout", "-q", "main")
+        self.repo.write("src/b.rs", "b\n")
+        b = self.repo.commit("main b")
+        self.repo.git("merge", "-q", "--no-edit", a)
+        self.repo.git("checkout", "-q", "pr")
+        self.repo.git("merge", "-q", "--no-edit", b)
+        self.lock(replace(BASE_PACKAGES, "serde_json", version="1.0.157", checksum="n"))
+        self.assertEqual(len(self.repo.git("merge-base", "--all", "main", "HEAD").split()), 2)
+        text = self.assertFails("merge base")
+        self.assertIn("2 merge bases", text)
+
     def test_diffs_from_merge_base_not_base_tip(self):
         # main moves on, changing Cargo.lock; the PR does not touch it.
         self.repo.write("src/lib.rs", "// pr\n")
@@ -452,6 +467,93 @@ class Rule4(Case):
         self.lock(replace(BASE_PACKAGES, "serde", version="1.0.201", checksum="other"))
         self.assertPasses(rule="5")
 
+    def test_checksum_swap_behind_a_newline_fails(self):
+        # Review of #16: "1.0.0\n" (a TOML escape) was taken for SemVer, so
+        # the version strings differed and a checksum swap at what is really
+        # 1.0.0 passed.
+        self.lock(replace(BASE_PACKAGES, "serde", version="1.0.200\\n", checksum="swapped"))
+        self.assertFails("4: version not SemVer", package=f"serde ({CRATES})")
+
+    def test_checksum_swap_behind_a_non_ascii_digit_fails(self):
+        self.lock(replace(BASE_PACKAGES, "serde", version="1.0.2\u0660\u0660", checksum="swapped"))
+        self.assertFails("4: version not SemVer", package=f"serde ({CRATES})")
+
+    def test_checksum_swap_behind_a_newline_direct(self):
+        a = {"version": 4, "package": [{"name": "a", "version": "1.0.0", "source": CRATES, "checksum": "aa"}]}
+        b = {"version": 4, "package": [{"name": "a", "version": "1.0.0\n", "source": CRATES, "checksum": "bb"}]}
+        failures = lc.compare_lockfiles(a, b)
+        self.assertEqual([f.rule for f in failures], ["4: version not SemVer"])
+
+    # Malformed input fails as a rule, with the advice, not a traceback.
+    def test_duplicate_entry(self):
+        # {1.0.109, 2.0.50} -> {2.0.50, 2.0.50} would pair as two raises.
+        p = replace(BASE_PACKAGES, "syn", at="1.0.109", version="2.0.50", checksum="syn-2.0.50-sum")
+        self.lock(p)
+        text = self.assertFails("4: duplicate package", package=f"syn ({CRATES})")
+        self.assertIn("2.0.50 appears twice", text)
+
+    def test_symlinked_lockfile(self):
+        self.repo.write("real.lock", render(replace(BASE_PACKAGES, "serde_json", version="1.0.157", checksum="n")))
+        (self.repo.dir / "Cargo.lock").unlink()
+        (self.repo.dir / "Cargo.lock").symlink_to("real.lock")
+        self.repo.commit("symlink")
+        # real.lock is another file, so isolate rule 4 by reading directly.
+        with self.assertRaises(lc.Failure) as cm:
+            lc.read_lockfile("HEAD", cwd=self.repo.dir)
+        self.assertEqual(cm.exception.rule, "4: Cargo.lock not a regular file")
+        self.assertIn("120000", cm.exception.detail)
+
+    def test_symlinked_lockfile_alone(self):
+        # Only Cargo.lock changes: it becomes a symlink to a file on main.
+        self.repo.git("checkout", "-q", "main")
+        self.repo.write("vendor/real.lock", render(replace(BASE_PACKAGES, "serde_json", version="1.0.157", checksum="n")))
+        self.repo.commit("a lock-shaped file on main")
+        self.repo.git("checkout", "-q", "-B", "pr2", "main")
+        (self.repo.dir / "Cargo.lock").unlink()
+        (self.repo.dir / "Cargo.lock").symlink_to("vendor/real.lock")
+        self.repo.commit("symlink")
+        self.assertFails("4: Cargo.lock not a regular file")
+
+    def test_executable_lockfile_is_regular(self):
+        self.repo.write("Cargo.lock", render(replace(BASE_PACKAGES, "serde_json", version="1.0.157", checksum="n")))
+        (self.repo.dir / "Cargo.lock").chmod(0o755)
+        self.repo.commit("x bit")
+        self.assertPasses(rule="5")
+
+    def test_patch_unused_at_head(self):
+        self.lock(BASE_PACKAGES, extra='\n[[patch.unused]]\nname = "x"\nversion = "1.0.0"\n')
+        text = self.assertFails("4: top-level keys")
+        self.assertIn("patch", text)
+
+    def test_not_utf8(self):
+        (self.repo.dir / "Cargo.lock").write_bytes(BASE_LOCK.encode() + b"# \xff\xfe\n")
+        self.repo.commit("bytes")
+        text = self.assertFails("4: unreadable Cargo.lock")
+        self.assertIn("not UTF-8", text)
+        self.assertNotIn("Traceback", text)
+
+    def test_dotted_source_key(self):
+        self.repo.write("Cargo.lock", BASE_LOCK + '\n[[package]]\nname = "x"\nversion = "1.0.0"\nsource.x = 1\n')
+        self.repo.commit("dotted")
+        self.assertFails("4: malformed Cargo.lock", package="x (no source)")
+
+    def test_wrong_types(self):
+        cases = {
+            "package = 1": None,
+            '[[package]]\nname = 1\nversion = "1.0.0"': None,
+            '[[package]]\nname = "x"\nversion = 1': "x (no source)",
+            f'[[package]]\nname = "x"\nversion = "1.0.0"\nsource = "{CRATES}"\nchecksum = 5': f"x ({CRATES})",
+        }
+        for body, package in cases.items():
+            with self.subTest(body=body):
+                head = {"version": 4, **lc.tomllib.loads(body)}
+                base = lc.tomllib.loads(BASE_LOCK)
+                failures = lc.compare_lockfiles(base, head)
+                self.assertEqual(len(failures), 1, [f.message() for f in failures])
+                self.assertEqual(failures[0].rule, "4: malformed Cargo.lock")
+                self.assertEqual(failures[0].package, package)
+                self.assertIn(lc.ROUTING, failures[0].message())
+
     def test_dependency_lists_not_compared(self):
         p = replace(BASE_PACKAGES, "downdelving", deps=["serde"])
         self.lock(replace(p, "serde_json", version="1.0.157", checksum="n"))
@@ -520,7 +622,13 @@ class SemVer(unittest.TestCase):
         self.assertEqual(lc.Version("1.0.0+a").key(), lc.Version("1.0.0+b").key())
 
     def test_invalid(self):
-        for bad in ["1.0", "01.0.0", "1.0.0-", "1.0.0-01", "v1.0.0", ""]:
+        for bad in [
+            "1.0", "01.0.0", "1.0.0-", "1.0.0-01", "v1.0.0", "",
+            "1.0.0\n",        # "$" would match before the newline
+            "1\u0661.0.0",    # ARABIC-INDIC DIGIT ONE: "\d" without re.ASCII
+            "1.0.0-\u0661",
+            "1.0.0\n+x",
+        ]:
             with self.assertRaises(ValueError, msg=bad):
                 lc.Version(bad)
 

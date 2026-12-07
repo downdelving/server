@@ -31,6 +31,12 @@ Readings of S6 where its text left a choice:
 - "A pre-release that was not there at the base" means a version string with
   a pre-release part that the same name and source did not have at the base.
 - A version that is not valid SemVer fails, since it cannot be compared.
+
+Beyond S6's list, it also fails closed, with the routing advice, on what
+Cargo itself would never produce or a reader could take two ways: more than
+one merge base, a `Cargo.lock` that is not a regular file, one that is not
+UTF-8 or not TOML, a field of the wrong type, and the same name, source and
+version twice.
 """
 
 import argparse
@@ -106,25 +112,56 @@ def changed_paths(merge_base, head, cwd=None):
     return [p for p in out.decode("utf-8", "surrogateescape").split("\0") if p]
 
 
+def merge_base_of(base, head, cwd=None):
+    """The one merge base of base and head. With several (a criss-cross
+    history) `git merge-base` would pick one silently, so fail instead."""
+    bases = git(["merge-base", "--all", base, head], cwd).decode().split()
+    if len(bases) != 1:
+        raise Failure(
+            "merge base",
+            None,
+            f"{len(bases)} merge bases ({', '.join(bases)}); merge main into the "
+            "branch so that there is one",
+        )
+    return bases[0]
+
+
+REGULAR_FILE_MODES = ("100644", "100755")
+
+
 def read_lockfile(commit, cwd=None):
-    """Cargo.lock at commit, parsed, or None if it is not there."""
-    listing = git(["ls-tree", "--name-only", commit, "--", LOCKFILE], cwd)
-    if not listing.strip():
+    """Cargo.lock at commit, parsed, or None if it is not there. It must be a
+    regular file: a symlink or submodule would be read as something else."""
+    listing = git(["ls-tree", "-z", commit, "--", LOCKFILE], cwd)
+    entries = [e for e in listing.split(b"\0") if e]
+    if not entries:
         return None
-    text = git(["show", f"{commit}:{LOCKFILE}"], cwd).decode("utf-8")
+    mode = entries[0].split(b" ", 1)[0].decode("ascii", "replace")
+    if mode not in REGULAR_FILE_MODES:
+        raise Failure(
+            "4: Cargo.lock not a regular file",
+            None,
+            f"Cargo.lock at {commit} has mode {mode}, not a regular file",
+        )
+    data = git(["show", f"{commit}:{LOCKFILE}"], cwd)
     try:
-        return tomllib.loads(text)
+        return tomllib.loads(data.decode("utf-8"))
+    except UnicodeDecodeError as exc:
+        raise Failure("4: unreadable Cargo.lock", None, f"at {commit}: not UTF-8: {exc}")
     except tomllib.TOMLDecodeError as exc:
         raise Failure("4: unreadable Cargo.lock", None, f"at {commit}: {exc}")
 
 
 # --- SemVer 2.0.0 precedence -----------------------------------------------
 
+# re.ASCII: otherwise \d matches any Unicode digit ("1\u0661.0.0"). Used
+# with fullmatch: otherwise "$" matches before a trailing newline ("1.0.0\n").
 SEMVER = re.compile(
-    r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)"
+    r"(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)"
     r"(?:-((?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)"
     r"(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*))?"
-    r"(?:\+([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$"
+    r"(?:\+([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?",
+    re.ASCII,
 )
 
 
@@ -133,7 +170,7 @@ class Version:
     ignored)."""
 
     def __init__(self, text):
-        m = SEMVER.match(text)
+        m = SEMVER.fullmatch(text)
         if not m:
             raise ValueError(text)
         self.text = text
@@ -181,14 +218,33 @@ def label(name, source):
     return f"{name} ({source or 'no source'})"
 
 
+def malformed(detail, package=None):
+    return Failure("4: malformed Cargo.lock", package, detail)
+
+
 def group(lock):
-    """Packages by (name, source), each list sorted by SemVer precedence."""
+    """Packages by (name, source), each list sorted by SemVer precedence.
+    Fails on anything Cargo would not have written: a field of the wrong
+    type, or the same name, source and version twice."""
+    packages = lock.get("package", [])
+    if not isinstance(packages, list):
+        raise malformed("package is not an array of tables")
     groups = collections.defaultdict(list)
-    for pkg in lock.get("package", []):
+    for pkg in packages:
         if not isinstance(pkg, dict):
-            raise Failure("4: unreadable Cargo.lock", None, "a [[package]] is not a table")
+            raise malformed("a [[package]] is not a table")
         name, source = pkg.get("name"), pkg.get("source")
-        version = parse_version(pkg.get("version"), label(name, source))
+        if not isinstance(name, str) or not name:
+            raise malformed(f"a package has name {name!r}, not a string")
+        if source is not None and not isinstance(source, str):
+            raise malformed(f"source is {type(source).__name__}, not a string", label(name, None))
+        pkg_label = label(name, source)
+        for field in ("version", "checksum"):
+            if field in pkg and not isinstance(pkg[field], str):
+                raise malformed(f"{field} is {type(pkg[field]).__name__}, not a string", pkg_label)
+        version = parse_version(pkg.get("version"), pkg_label)
+        if any(v.text == version.text for v, _ in groups[(name, source)]):
+            raise Failure("4: duplicate package", pkg_label, f"version {version.text} appears twice")
         groups[(name, source)].append((version, pkg))
     for entries in groups.values():
         entries.sort(key=lambda e: (e[0].key(), e[0].text))
@@ -225,7 +281,10 @@ def compare_lockfiles(base, head):
             )
         )
 
-    base_groups, head_groups = group(base), group(head)
+    try:
+        base_groups, head_groups = group(base), group(head)
+    except Failure as f:
+        return failures + [f]
     for key in sorted(set(base_groups) | set(head_groups), key=lambda k: (str(k[0]), str(k[1]))):
         name, source = key
         pkg = label(name, source)
@@ -273,7 +332,7 @@ def check(base_ref, base, head, cwd=None):
     try:
         base_sha = require_commit(base, cwd)
         head_sha = require_commit(head, cwd)
-        merge_base = git(["merge-base", base_sha, head_sha], cwd).decode().strip()
+        merge_base = merge_base_of(base_sha, head_sha, cwd)
         paths = changed_paths(merge_base, head_sha, cwd)
 
         # 1.
@@ -298,6 +357,9 @@ def check(base_ref, base, head, cwd=None):
         # 4.
         failures = compare_lockfiles(read_lockfile(merge_base, cwd), read_lockfile(head_sha, cwd))
     except Failure as f:
+        return False, [f.message()]
+    except Exception as exc:  # fail closed, with the advice, never a traceback
+        f = Failure("internal error", None, f"{type(exc).__name__}: {exc}")
         return False, [f.message()]
     if failures:
         return False, [f.message() for f in failures]
