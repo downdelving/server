@@ -97,6 +97,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "downdelving-porter"
+version = "0.1.0"
+dependencies = [
+ "downdelving-content",
+ "sha2",
+ "toml",
+]
+
+[[package]]
 name = "downdelving-store"
 version = "0.1.0"
 dependencies = [

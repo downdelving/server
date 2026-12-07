@@ -359,6 +359,7 @@ pub(crate) mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
     use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     pub const DID: &str = "did:plc:abcdefghijklmnopqrstuvwx";
     pub const OTHER: &str = "did:plc:zyxwvutsrqponmlkjihgfedc";
@@ -610,5 +611,72 @@ pub(crate) mod tests {
                 .success()
         );
         assert!(refused(&d.0).contains("not a regular file"));
+    }
+
+    /// The script that writes snapshots (`scripts/allowlist-snapshot`, RFD
+    /// 0019 M12, M17 step 4) writes what this reads. `rfd` here is a
+    /// repository in the scratch directory, fetched by path: no network.
+    #[test]
+    fn the_snapshot_script_writes_what_this_reads() {
+        use std::process::Command;
+        let d = data("script");
+        let git = |dir: &Path, args: &[&str]| {
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args([
+                    "-c",
+                    "user.name=test",
+                    "-c",
+                    "user.email=test@example.invalid",
+                ])
+                .args(["-c", "commit.gpgsign=false"])
+                .args(args)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        let up = d.0.join("up");
+        fs::create_dir_all(up.join("registry")).unwrap();
+        fs::create_dir_all(up.join("rfd/0008-identity-and-gates")).unwrap();
+        fs::write(up.join("registry/allowlist.toml"), allowlist_with(DID)).unwrap();
+        fs::write(
+            up.join("rfd/0008-identity-and-gates/terms-1.md"),
+            "The terms, version 1.\n",
+        )
+        .unwrap();
+        git(&up, &["init", "-q", "-b", "main"]);
+        git(&up, &["add", "-A"]);
+        git(&up, &["commit", "-q", "-m", "first"]);
+        git(&d.0, &["clone", "-q", "up", "rfd"]);
+        let data_dir = d.0.join("data");
+        fs::create_dir_all(&data_dir).unwrap();
+        let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/allowlist-snapshot");
+        let out = Command::new(script)
+            .arg("--rfd")
+            .arg(d.0.join("rfd"))
+            .arg("--data")
+            .arg(&data_dir)
+            .args(["--terms", "1"])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let snap = read(&data_dir, "1", now).unwrap();
+        assert!(snap.backs(DID));
+        assert!(!snap.backs(OTHER));
     }
 }
