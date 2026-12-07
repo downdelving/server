@@ -10,6 +10,8 @@
 //! never leaves a half-applied command (P20 a). [`Store`] is the whole
 //! interface, so that another database can replace SQLite.
 
+pub mod ledger;
+
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fs::{self, OpenOptions};

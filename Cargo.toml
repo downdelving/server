@@ -16,6 +16,7 @@ downdelving-store = { path = "crates/store" }
 rusqlite = { version = "0.43", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = { version = "0.11", default-features = false }
 tokio = { version = "1", default-features = false }
 toml = { version = "1", default-features = false, features = ["parse", "serde", "std"] }
 
