@@ -1,8 +1,9 @@
 # Who must review what on this repository: RFD 0017 T6, as RFD 0014 N5. GitHub
 # reads this file from the base branch. Only these paths are his: what decides
 # what CI checks and what gets deployed. Everything else is reviewed by project
-# sessions. Enforced only once branch protection requires code-owner review;
-# until RFD 0014's switch (N7) it holds by honesty (`approval-by-convention`).
+# sessions. Enforced by the ruleset on `main` (code-owner review, no bypass);
+# until RFD 0014's switch (N7) his credentials stay readable on his machine, so
+# it still holds by honesty (`approval-by-convention`).
 
 /.github/                   @ndouglas
 # Every crate's Cargo.toml, matched anywhere, not only the root's (RFD 0020,
@@ -10,9 +11,11 @@
 # a Cargo.toml change because that change is his to review. Making any
 # Cargo.toml unowned changes RFD 0020's S2.
 Cargo.toml                  @ndouglas
-# Stays his until RFD 0020's S7 step 5, which removes it by a pull request he
-# reviews, once the `lockfile` check is required on main and exercised.
-/Cargo.lock                 @ndouglas
+# /Cargo.lock is no longer listed (RFD 0020, S7 step 5). The required `lockfile`
+# check refuses any Cargo.lock change but version bumps of packages already in
+# it, unless a Cargo.toml (his, above) changes too; whether a bump fixes a cited
+# advisory at its lowest fixing version is the reviewer's (S1, S8), not CI's.
+# Exercised on server#16 (step 4) before this line was removed.
 /.cargo/                    @ndouglas
 /rust-toolchain             @ndouglas
 /rust-toolchain.toml        @ndouglas
