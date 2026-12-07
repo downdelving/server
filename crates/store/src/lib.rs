@@ -11,6 +11,7 @@
 //! interface, so that another database can replace SQLite.
 
 pub mod ledger;
+pub mod passes;
 
 use std::collections::BTreeMap;
 use std::fmt;

@@ -50,26 +50,47 @@
 //! If either fails, it cuts every copy it wrote back to its length before the
 //! append, and then refuses; after that the ledger refuses every write until
 //! the server is restarted, never retrying a failed `fsync`. So a refused
-//! entry is in neither copy, and is not replayed. *Residual:* if a cut back
-//! also fails, which takes a second failure, the refused entry may remain in
-//! the data directory's copy, and the next start catches the other copy up
-//! from it, so it takes effect then. The error says so when this happens.
+//! entry is in neither copy, and is not replayed.
+//!
+//! *Residual:* if a cut back also fails, the refused entry may remain in
+//! either copy, and the next start catches the other copy up from it, so it
+//! takes effect then. The error says so when this happens. The likelier case
+//! is the second copy's: a device that fails its sync is likely to fail the
+//! truncate that follows, so this is not an independent second failure. The
+//! data directory's copy is then cut back and the second copy keeps the
+//! entry (server issue #12). Closing this would take a durable record of the
+//! refusal; catching up a copy one behind is still needed, or an answered
+//! entry is lost when a copy loses its tail (A6), so it stays a residual.
 //!
 //! *What a start mends, and what it does not.* A crash during an append, when
 //! no reply went out, can leave only two things, and [`open`] mends just
 //! these, saying so in [`Opened::notes`]:
 //!
 //! - a last line with no newline, torn mid-write; it is cut off;
-//! - one copy one entry behind the other, from a crash between the two
-//!   writes; the missing entry, already checked against the chain the two
-//!   copies share, is copied across. Rolling forward is as faithful as
-//!   rolling back when no reply went out, and it is the only choice that
-//!   cannot lose an answered entry if one device has lost its tail.
+//! - one copy one entry behind the other; the missing entry, already checked
+//!   against the chain the two copies share, is copied across. Rolling
+//!   forward is as faithful as rolling back when no reply went out, and it is
+//!   the only choice that cannot lose an answered entry if one device has
+//!   lost its tail. The note names the possible causes, which depend on
+//!   which copy is behind. The second copy behind: a crash between the two
+//!   writes, or the residual above in the data directory's copy. The data
+//!   directory's copy behind, which a crash never leaves since it is written
+//!   first: it lost its last entry, or the residual above in the second
+//!   copy, in which case a refused entry now takes effect.
 //!
 //! [`open`] checks both copies whole and decides before it changes either:
 //! creating a missing copy, setting modes, cutting a torn line and catching a
 //! copy up happen only once it knows the ledger opens. So a ledger that keeps
-//! the server shut is left as it was found, for a person to examine.
+//! the server shut is left as it was found, for a person to examine. Within
+//! the mending, every existing copy's mode is set and read back before any
+//! copy is created or cut, so a filesystem that does not keep modes refuses
+//! the ledger before anything else has changed (server issue #12); a `chmod`
+//! to 0600 only narrows access.
+//!
+//! *Not yet proved end to end.* Nothing calls [`open`] at start yet: no step
+//! so far wires the ledger into `serve`. The step that does carries the test
+//! server issue #12 asks for: `serve` exits non-zero, with nothing listening,
+//! on a gap, on copies that disagree, and on a missing second copy.
 //!
 //! Anything else stays shut: a gap, a bad checksum, an unreadable line,
 //! copies that disagree, copies more than one entry apart, or a missing copy
@@ -87,7 +108,9 @@
 //! redaction proceed when only the second copy fails, as A6's one stated
 //! exception (P25). No such record exists yet, and that exception names no
 //! other kind, revocations included, so every write is refused when either
-//! copy fails, which is P32's rule for bindings and the one M17 tests.
+//! copy fails, which is P32's rule for bindings and the one M17 tests. A
+//! revocation the ledger refuses is still honoured in memory by the pass
+//! table until the server restarts; see [`crate::passes`].
 
 use std::fmt;
 use std::fs::{self, File, Metadata, OpenOptions};
@@ -113,7 +136,7 @@ const NAMES: [&str; 2] = ["the data directory's copy", "the second copy"];
 
 /// A failure of the ledger. Its text is for an operator's log, and holds no
 /// record's contents: no DID, account or hash.
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct LedgerError(pub String);
 
 impl fmt::Display for LedgerError {
@@ -132,7 +155,10 @@ fn err<T>(why: impl Into<String>) -> Result<T, LedgerError> {
 /// identifiers (RFD 0008 I1); hashes are a pass's SHA-256 in lowercase hex;
 /// terms versions are as `AGENTS.md` names them, such as `"1"`. The ledger
 /// checks none of these values: the caller does, before writing.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// Its `Debug` shows the kind only, never a DID, account or hash, so that
+/// `{:?}` in a log cannot leak one (RFD 0012 W21; RFD 0019 M7, M11).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum Record {
     /// An account bound to a DID, at its first enrolment (RFD 0008 I2, I6
@@ -156,7 +182,19 @@ pub enum Record {
     Revocation { hash_fn: String, hash: String },
 }
 
-/// One entry: records written together, with their place in the chain.
+impl fmt::Debug for Record {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Record::Binding { .. } => "Binding { .. }",
+            Record::Acceptance { .. } => "Acceptance { .. }",
+            Record::Pass { .. } => "Pass { .. }",
+            Record::Revocation { .. } => "Revocation { .. }",
+        })
+    }
+}
+
+/// One entry: records written together, with their place in the chain. Its
+/// `Debug` shows the records' kinds only (see [`Record`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Entry {
@@ -268,6 +306,9 @@ pub struct Ledger {
     bytes: u64,
     /// Why the ledger refuses every write, once a write has failed.
     broken: Option<String>,
+    /// Whether the last append was refused and could not be cut back from
+    /// some copy, so that its entry may be replayed at the next start.
+    left: bool,
 }
 
 /// An opened ledger, with every entry for the caller to replay.
@@ -290,6 +331,7 @@ impl Ledger {
     /// replayed (see the module's documentation for the one residual). The
     /// ledger then refuses every write until the server is restarted.
     pub fn append(&mut self, time: u64, records: Vec<Record>) -> Result<Entry, LedgerError> {
+        self.left = false;
         if let Some(why) = &self.broken {
             return err(format!(
                 "the ledger refuses every write until the server is restarted: {why}"
@@ -315,6 +357,7 @@ impl Ledger {
                 // and those written before it.
                 for (copy, name) in self.copies[..=i].iter_mut().zip(NAMES) {
                     if let Err(e) = copy.truncate(self.bytes) {
+                        self.left = true;
                         why.push_str(&format!(
                             "; and {name} could not be cut back ({e}), so the refused entry may be replayed at the next start"
                         ));
@@ -330,6 +373,13 @@ impl Ledger {
         Ok(entry)
     }
 
+    /// Whether the last append was refused and its entry could not be cut
+    /// back from every copy, so that the next start may replay it (the
+    /// module's residual). False after any other append, refused or not.
+    pub fn refused_entry_may_remain(&self) -> bool {
+        self.left
+    }
+
     /// The number of entries.
     pub fn len(&self) -> u64 {
         self.next_seq
@@ -341,7 +391,7 @@ impl Ledger {
     }
 
     #[cfg(test)]
-    fn set_sink(&mut self, copy: usize, sink: Box<dyn Sink>) {
+    pub(crate) fn set_sink(&mut self, copy: usize, sink: Box<dyn Sink>) {
         self.copies[copy] = sink;
     }
 }
@@ -374,7 +424,7 @@ pub fn open(primary: &Path, second: &Path) -> Result<Opened, LedgerError> {
 
 /// [`open`] without the device check, for tests on one device.
 #[cfg(test)]
-fn open_copies(primary: &Path, second: &Path) -> Result<Opened, LedgerError> {
+pub(crate) fn open_copies(primary: &Path, second: &Path) -> Result<Opened, LedgerError> {
     open_inner(primary, second, false)
 }
 
@@ -576,19 +626,25 @@ fn open_inner(primary: &Path, second: &Path, devices: bool) -> Result<Opened, Le
     let behind = entries[long].len() - entries[short].len();
     if behind > 1 {
         return err(format!(
-            "{} of the ledger is {behind} entries behind {}; only one, as a crash between the two writes leaves, is caught up; the server stays shut",
+            "{} of the ledger is {behind} entries behind {}; only one, as a crash or a refused write leaves, is caught up; the server stays shut",
             NAMES[short], NAMES[long]
         ));
     }
 
     // --- Mend. The ledger opens. ---
+    // Modes first, on every existing copy, before anything is created or cut
+    // (server issue #12).
+    for (i, f) in found.iter().enumerate() {
+        if let Some(f) = f {
+            owner_only(&f.file, &paths[i])?;
+        }
+    }
     let mut notes = Vec::new();
     let [a, b] = found;
     let mut files = Vec::with_capacity(2);
     for (i, f) in [a, b].into_iter().enumerate() {
         let file = match f {
             Some(f) => {
-                owner_only(&f.file, &paths[i])?;
                 if keep[i] < f.text.len() {
                     f.file
                         .set_len(keep[i] as u64)
@@ -609,15 +665,23 @@ fn open_inner(primary: &Path, second: &Path, devices: bool) -> Result<Opened, Le
         files.push(file);
     }
     if behind == 1 {
-        // A crash between the two copies' writes.
+        // A crash between the two copies' writes, or a refused write whose
+        // cut back failed (see the module's documentation).
         let missing = entries[long][common].clone();
         let mut text = line(&missing);
         text.push('\n');
         files[short]
             .append(text.as_bytes())
             .map_err(|e| LedgerError(format!("cannot catch up {}: {e}", NAMES[short])))?;
+        let cause = if short == 1 {
+            "left by a crash between the two writes, or by a refused write that could not be cut back from the data directory's copy"
+        } else {
+            // The data directory's copy is written first, so a crash between
+            // the writes never leaves it behind.
+            "which a crash between the two writes never leaves: either it lost its last entry, or a refused write could not be cut back from the second copy, and that refused entry now takes effect"
+        };
         notes.push(format!(
-            "{} was one entry behind {} (entry {}), left by a crash between the two writes; it was caught up",
+            "{} was one entry behind {} (entry {}), {cause}; it was caught up",
             NAMES[short], NAMES[long], missing.seq
         ));
         entries[short].push(missing);
@@ -633,6 +697,7 @@ fn open_inner(primary: &Path, second: &Path, devices: bool) -> Result<Opened, Le
         last_sum: entries.last().map_or(GENESIS, |e| &e.sum).to_string(),
         bytes,
         broken: None,
+        left: false,
     };
     Ok(Opened {
         ledger,
