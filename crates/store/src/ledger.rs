@@ -10,9 +10,10 @@
 //!
 //! *What it holds now.* RFD 0019 M14's records: account bindings to a DID,
 //! terms acceptances, pass records and revocations (RFD 0008 I1, I2, I4, I6
-//! step 5, I9). P32's other permanent records (deaths, crossings,
-//! submissions, quarantines, redactions) are added as [`Record`] kinds by the
-//! work that first writes them; nothing writes any record yet. Only the hash
+//! step 5, I9), which the porter's interface writes ([`crate::enrolment`]).
+//! P32's other permanent records (deaths, crossings, submissions,
+//! quarantines, redactions) are added as [`Record`] kinds by the work that
+//! first writes them. Only the hash
 //! of a pass is ever recorded, never the pass (RFD 0019 M2, M14). DIDs are
 //! recorded, and the ledger is permanent (RFD 0008 I1), so both copies are
 //! owner-only, and neither is ever written to a repository or a log; no
@@ -382,6 +383,12 @@ impl Ledger {
     /// refused that way.
     pub fn refused_entry_may_remain(&self) -> bool {
         self.left
+    }
+
+    /// Whether the ledger refuses every write until the server restarts,
+    /// because a write has failed.
+    pub fn refuses_writes(&self) -> bool {
+        self.broken.is_some()
     }
 
     /// The number of entries.

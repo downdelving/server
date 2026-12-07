@@ -10,6 +10,7 @@
 //! never leaves a half-applied command (P20 a). [`Store`] is the whole
 //! interface, so that another database can replace SQLite.
 
+pub mod enrolment;
 pub mod ledger;
 pub mod passes;
 
