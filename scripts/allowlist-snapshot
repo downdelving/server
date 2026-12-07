@@ -70,7 +70,10 @@ UTF-8) or because writing it fails, removes `current`: both readers then
 refuse every DID until a snapshot succeeds. The fetch said what is merged
 now, and an older snapshot must not go on backing a DID the merged state
 may have removed; deleting the file is one way to remove the last entry.
-In both cases the script exits 1 and says which it was.
+In both cases the script exits 1 and says which it was. If `current`
+itself cannot be removed (an unwritable data directory), it says that the
+fetch succeeded and the earlier snapshot may still be live, until it ages
+out at 24 hours.
 Runs are serialised by a lock on `<data>/allowlist/.lock`.
 
 It prints the snapshot's name, the commit it records and the fetch time, for
@@ -114,6 +117,12 @@ DID_PLC = re.compile(r"did:plc:[a-z2-7]{24}")
 class Refused(Exception):
     """A reason to change nothing, before or at the fetch: `current` is left
     as it was, and ages (M12: "only if the fetch succeeds")."""
+
+
+class CloseFailed(Exception):
+    """The fetch succeeded and what it brought cannot be snapshotted, but
+    `current` could not be removed either: the earlier snapshot may still
+    be live, until it is 24 hours old."""
 
 
 class Closed(Exception):
@@ -298,14 +307,19 @@ def manifest(commit, fetched, files):
     return ("\n".join(out) + "\n").encode("utf-8")
 
 
-def close(top):
+def close(top, why):
     """Takes `current` down, so both readers refuse every DID until a
-    snapshot succeeds. The snapshots stay, unnamed, for the operator to
-    look at; the next successful run removes them."""
+    snapshot succeeds, and raises Closed with `why`. The snapshots stay,
+    unnamed, for the operator to look at; the next successful run removes
+    them. If `current` cannot be removed, raises CloseFailed."""
     path = os.path.join(top, CURRENT)
-    if os.path.islink(path):
-        os.remove(path)
-    sync_dir(top)
+    try:
+        if os.path.islink(path):
+            os.remove(path)
+        sync_dir(top)
+    except OSError as e:
+        raise CloseFailed(f"{why}; and removing `current` failed: {e}")
+    raise Closed(why)
 
 
 def install(top, commit, fetched, files):
@@ -371,7 +385,9 @@ def snapshot(rfd, data, versions, any_origin=False):
 
         # From here the fetch has succeeded: whatever goes wrong closes,
         # rather than leave an older state backing DIDs the merged state may
-        # no longer back (M4, M12).
+        # no longer back (M4, M12). Any exception at all, not only the ones
+        # foreseen: a pathological allowlist can make `tomllib` raise
+        # RecursionError (review of #28).
         try:
             try:
                 commit = git(rfd, "rev-parse", "--verify", "--quiet",
@@ -393,9 +409,8 @@ def snapshot(rfd, data, versions, any_origin=False):
 
             # 4 and 5.
             name = install(top, commit, fetched, files)
-        except (Closed, OSError) as e:
-            close(top)
-            raise Closed(str(e))
+        except Exception as e:
+            close(top, str(e) or type(e).__name__)
         return name, commit, fetched
     finally:
         os.close(lock)
@@ -418,6 +433,15 @@ def main():
     args = parser.parse_args()
     try:
         name, commit, fetched = snapshot(args.rfd, args.data, args.terms, args.any_origin)
+    except CloseFailed as e:
+        print(
+            "allowlist-snapshot: the fetch succeeded, but what it brought cannot be "
+            "snapshotted, and `current` could not be removed, so the earlier "
+            "snapshot may still be live until it is 24 hours old; fix the data "
+            f"directory and run again: {e}",
+            file=sys.stderr,
+        )
+        return 1
     except Closed as e:
         print(
             "allowlist-snapshot: the fetch succeeded, but what it brought cannot be "

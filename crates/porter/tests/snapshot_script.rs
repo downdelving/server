@@ -507,6 +507,43 @@ fn what_cannot_be_snapshotted_after_a_fetch_closes() {
     }
 }
 
+/// The re-review of #28: an allowlist nested so deep that `tomllib` raises
+/// `RecursionError`, which is no error the script foresaw, still closes.
+#[test]
+fn an_unforeseen_error_after_the_fetch_closes() {
+    let w = World::new("recursion");
+    w.snap();
+    let deep = format!("a = {}{}\n", "[".repeat(100_000), "]".repeat(100_000));
+    w.commit(Some(&deep), &[]);
+    let out = w.run(&["1"]);
+    closed(&w, &out);
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("Traceback"));
+}
+
+/// If `current` cannot be removed, the script says the fetch succeeded and
+/// the earlier snapshot may still be live, not that nothing was fetched.
+#[test]
+fn a_close_that_fails_says_the_old_snapshot_may_be_live() {
+    use std::os::unix::fs::PermissionsExt;
+    // Root ignores the mode this test relies on.
+    let uid = Command::new("id").arg("-u").output().unwrap();
+    if String::from_utf8_lossy(&uid.stdout).trim() == "0" {
+        eprintln!("skipped: run as root");
+        return;
+    }
+    let w = World::new("closefails");
+    w.snap();
+    w.commit(None, &[]);
+    fs::set_permissions(w.dir(), fs::Permissions::from_mode(0o500)).unwrap();
+    let out = w.run(&["1"]);
+    fs::set_permissions(w.dir(), fs::Permissions::from_mode(0o700)).unwrap();
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success());
+    assert!(said.contains("the fetch succeeded"), "{said}");
+    assert!(said.contains("may still be live"), "{said}");
+    assert!(!said.contains("nothing was fetched"), "{said}");
+}
+
 #[test]
 fn an_allowlist_directory_that_is_a_link_is_refused() {
     let w = World::new("dirlink");
