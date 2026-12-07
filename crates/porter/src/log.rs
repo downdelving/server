@@ -19,6 +19,18 @@
 //! new file renamed over the old. A line that cannot be written is said on
 //! standard error, and the sign-in goes on: the log is the operator's
 //! record, not a safeguard.
+//!
+//! *Bounded* (review of server #31; issue #18 made the same point of the
+//! interface's log). Any web page he visits can make the porter refuse a
+//! request (a cross-site `POST`, `GET /` while the snapshot is down), so
+//! refusals are written at most [`RATE_LINES`] a minute for each class;
+//! the rest are counted, and one `suppressed` line a class gives the count
+//! when the next line is written in a later minute. And the file is never
+//! let grow past [`MAX_LOG`]: when a line takes it past that, it is
+//! rewritten to half that size, dropping first the oldest refusals of a
+//! request before any page (`request-refused`) and `suppressed` lines, the
+//! ones a web page can cause, and only then, if that is not enough, the
+//! oldest lines of any kind; a `log-truncated` line says how many bytes went.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
@@ -37,6 +49,12 @@ pub const KEEP: u64 = 30 * 24 * 60 * 60;
 
 /// How often the log is pruned while the porter runs: a day.
 const PRUNE_EVERY: u64 = 24 * 60 * 60;
+
+/// The most bytes the log holds: 8 MiB, a guess, months of real use.
+pub const MAX_LOG: u64 = 8 * 1024 * 1024;
+
+/// The most refusal lines of one class written a minute.
+pub const RATE_LINES: u32 = 10;
 
 /// One line's matter.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -70,6 +88,14 @@ pub enum Event {
 }
 
 impl Event {
+    /// The class a refusal is rated by, or `None` for a line always written.
+    fn rated(&self) -> Option<&'static str> {
+        match self {
+            Event::Request { class } | Event::Refused { class, .. } => Some(class),
+            _ => None,
+        }
+    }
+
     fn record(&self) -> Value {
         match self {
             Event::Started { port } => json!({ "event": "started", "port": port }),
@@ -96,6 +122,20 @@ impl Event {
 struct Inner {
     file: File,
     pruned: u64,
+    /// The file's size, as written.
+    size: u64,
+    /// The minute the counts are for.
+    minute: u64,
+    /// Refusal lines this minute, by class: written, and suppressed.
+    counts: std::collections::BTreeMap<&'static str, (u32, u64)>,
+}
+
+/// Whether a line is one a web page can cause, and so dropped first.
+fn floodable(line: &str) -> bool {
+    serde_json::from_str::<Value>(line)
+        .ok()
+        .and_then(|v| v.get("event")?.as_str().map(str::to_string))
+        .is_some_and(|e| e == "request-refused" || e == "suppressed")
 }
 
 /// The open log.
@@ -152,7 +192,13 @@ impl Log {
         let file = open(&path)?;
         let log = Log {
             path,
-            inner: Mutex::new(Inner { file, pruned: 0 }),
+            inner: Mutex::new(Inner {
+                file,
+                pruned: 0,
+                size: 0,
+                minute: 0,
+                counts: Default::default(),
+            }),
         };
         log.prune(now)?;
         Ok(log)
@@ -165,7 +211,14 @@ impl Log {
             .inner
             .lock()
             .map_err(|_| "the log's lock is poisoned")?;
-        let kept: Vec<String> = {
+        self.rewrite(&mut inner, now)
+    }
+
+    /// Rewrites the log without its lines older than [`KEEP`], and, if
+    /// what is left is over [`MAX_LOG`], down to half that (see the
+    /// module's documentation).
+    fn rewrite(&self, inner: &mut Inner, now: u64) -> Result<(), String> {
+        let mut kept: Vec<String> = {
             let f = nofollow::open_read(&self.path, false).map_err(|e| e.to_string())?;
             BufReader::new(f)
                 .lines()
@@ -173,6 +226,35 @@ impl Log {
                 .filter(|l| line_time(l).is_none_or(|t| t + KEEP >= now))
                 .collect()
         };
+        let bytes = |v: &[String]| v.iter().map(|l| l.len() as u64 + 1).sum::<u64>();
+        if bytes(&kept) > MAX_LOG {
+            let target = MAX_LOG / 2;
+            let mut total = bytes(&kept);
+            // The oldest of what a web page can cause, first.
+            let mut keep = vec![true; kept.len()];
+            for (i, l) in kept.iter().enumerate() {
+                if total <= target {
+                    break;
+                }
+                if floodable(l) {
+                    keep[i] = false;
+                    total -= l.len() as u64 + 1;
+                }
+            }
+            // Then the oldest of anything.
+            for (i, l) in kept.iter().enumerate() {
+                if total <= target {
+                    break;
+                }
+                if keep[i] {
+                    keep[i] = false;
+                    total -= l.len() as u64 + 1;
+                }
+            }
+            let mut flags = keep.into_iter();
+            kept.retain(|_| flags.next().unwrap_or(true));
+        }
+        let before = bytes(&kept);
         let tmp = self.path.with_extension("log.new");
         let _ = fs::remove_file(&tmp);
         let mut out = OpenOptions::new()
@@ -190,29 +272,84 @@ impl Log {
         fs::rename(&tmp, &self.path).map_err(|e| format!("cannot prune the log: {e}"))?;
         inner.file = open(&self.path)?;
         inner.pruned = now;
+        inner.size = before;
         Ok(())
     }
 
-    /// Appends `event` at `now`, seconds since the Unix epoch.
+    /// Appends `event` at `now`, seconds since the Unix epoch, unless it is
+    /// a refusal over [`RATE_LINES`] this minute (see the module's
+    /// documentation).
     pub fn write(&self, now: u64, event: Event) {
-        let due = self
-            .inner
-            .lock()
-            .map(|i| now >= i.pruned + PRUNE_EVERY)
-            .unwrap_or(false);
-        if due && let Err(e) = self.prune(now) {
+        let Ok(mut inner) = self.inner.lock() else {
+            eprintln!("downdelving-porter: the log could not be written: its lock is poisoned");
+            return;
+        };
+        let mut lines: Vec<Value> = Vec::new();
+        let minute = now / 60;
+        if minute != inner.minute {
+            for (class, (_, suppressed)) in std::mem::take(&mut inner.counts) {
+                if suppressed > 0 {
+                    lines.push(json!({
+                        "event": "suppressed",
+                        "class": class,
+                        "count": suppressed,
+                        "minute": inner.minute * 60,
+                        "t": now,
+                    }));
+                }
+            }
+            inner.minute = minute;
+        }
+        let write = match event.rated() {
+            None => true,
+            Some(class) => {
+                let c = inner.counts.entry(class).or_default();
+                if c.0 < RATE_LINES {
+                    c.0 += 1;
+                    true
+                } else {
+                    c.1 += 1;
+                    false
+                }
+            }
+        };
+        if write {
+            let mut record = event.record();
+            record["t"] = json!(now);
+            lines.push(record);
+        }
+        if lines.is_empty() {
+            return;
+        }
+        if now >= inner.pruned + PRUNE_EVERY
+            && let Err(e) = self.rewrite(&mut inner, now)
+        {
             eprintln!("downdelving-porter: the log could not be pruned: {e}");
         }
-        let mut record = event.record();
-        record["t"] = json!(now);
-        let mut line = record.to_string();
-        line.push('\n');
-        let written = match self.inner.lock() {
-            Ok(mut i) => i.file.write_all(line.as_bytes()).map_err(|e| e.to_string()),
-            Err(_) => Err("the log's lock is poisoned".to_string()),
-        };
-        if let Err(e) = written {
+        let mut text = String::new();
+        for l in &lines {
+            text.push_str(&l.to_string());
+            text.push('\n');
+        }
+        if let Err(e) = inner.file.write_all(text.as_bytes()) {
             eprintln!("downdelving-porter: the log could not be written: {e}");
+            return;
+        }
+        inner.size += text.len() as u64;
+        if inner.size > MAX_LOG {
+            let before = inner.size;
+            match self.rewrite(&mut inner, now) {
+                Ok(()) => {
+                    let line = format!(
+                        "{}\n",
+                        json!({ "event": "log-truncated", "bytes": before - inner.size, "t": now })
+                    );
+                    if inner.file.write_all(line.as_bytes()).is_ok() {
+                        inner.size += line.len() as u64;
+                    }
+                }
+                Err(e) => eprintln!("downdelving-porter: the log could not be truncated: {e}"),
+            }
         }
     }
 
@@ -278,6 +415,69 @@ mod tests {
         let text = fs::read_to_string(log.path()).unwrap();
         assert!(!text.contains("\"port\":3"), "{text}");
         assert!(text.contains("\"port\":4"));
+    }
+
+    #[test]
+    fn refusals_are_rated_by_class_and_the_rest_counted() {
+        let d = dir("rate");
+        let log = Log::open(&d.0, NOW).unwrap();
+        let m = NOW - NOW % 60;
+        for _ in 0..100 {
+            log.write(m, Event::Request { class: "origin" });
+        }
+        log.write(m, Event::Request { class: "host" });
+        log.write(m, Event::Started { port: 1 });
+        log.write(m + 60, Event::Started { port: 2 });
+        let text = fs::read_to_string(log.path()).unwrap();
+        let lines: Vec<Value> = text
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let n = |e: &str, c: &str| {
+            lines
+                .iter()
+                .filter(|v| v["event"] == e && (c.is_empty() || v["class"] == c))
+                .count()
+        };
+        assert_eq!(n("request-refused", "origin"), RATE_LINES as usize);
+        assert_eq!(n("request-refused", "host"), 1);
+        assert_eq!(n("started", ""), 2, "never rated");
+        let s = lines.iter().find(|v| v["event"] == "suppressed").unwrap();
+        assert_eq!(s["class"], "origin");
+        assert_eq!(s["count"], 100 - RATE_LINES as u64);
+    }
+
+    #[test]
+    fn the_log_never_grows_past_its_cap_and_keeps_sign_ins() {
+        let d = dir("cap");
+        let log = Log::open(&d.0, NOW).unwrap();
+        log.write(
+            NOW,
+            Event::Completed {
+                account: "acct-kept".into(),
+            },
+        );
+        // A flood, a minute at a time, as a web page could make it; each
+        // minute also gets one long line written straight to the file, so
+        // the cap is reached quickly.
+        let mut t = NOW;
+        for _ in 0..3000 {
+            t += 60;
+            log.write(t, Event::Request { class: "origin" });
+            let line = format!(
+                "{}\n",
+                json!({ "event": "request-refused", "class": "x".repeat(4000), "t": t })
+            );
+            let mut i = log.inner.lock().unwrap();
+            i.file.write_all(line.as_bytes()).unwrap();
+            i.size += line.len() as u64;
+        }
+        log.write(t, Event::Started { port: 9 });
+        let size = fs::metadata(log.path()).unwrap().len();
+        assert!(size <= MAX_LOG, "{size}");
+        let text = fs::read_to_string(log.path()).unwrap();
+        assert!(text.contains("acct-kept"), "a sign-in outlives the flood");
+        assert!(text.contains("log-truncated"));
     }
 
     #[test]

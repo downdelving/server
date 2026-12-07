@@ -37,11 +37,15 @@
 //! `authorization_code` grant, public clients (`none`) and client metadata
 //! documents is refused, before anything is sent to it.
 //!
-//! *What is never kept* (M1). The DPoP key, the PKCE verifier, the code and
-//! the tokens are held in [`Pending`] and [`finish`]'s locals, each zeroed
-//! when dropped, and are never written to a log, a page, a file or the
-//! interface. No error here holds one, or a DID, a handle or a URL: errors
-//! are [`Refusal`] classes.
+//! *What is never kept* (M1). The DPoP key (`p256` zeroes it on drop), the
+//! PKCE verifier and the DID are held in [`Pending`], zeroed when it is
+//! dropped; the code, the forms that carry it, the verifier or a token
+//! (`crate::fetch::form`), the token response's body and the tokens parsed
+//! from it are each zeroed when dropped. None is ever written to a log, a
+//! page, a file or the interface. No error here holds one, or a DID, a
+//! handle or a URL: errors are [`Refusal`] classes. Not zeroed: `serde_json`
+//! may make a temporary copy of a token while parsing one that holds escape
+//! sequences, and the HTTP and TLS stacks' own buffers are beyond reach.
 
 use serde_json::Value;
 use zeroize::Zeroizing;
@@ -124,7 +128,7 @@ impl ClientId {
         ClientId {
             client_id: format!(
                 "http://localhost?{}",
-                form(&[("redirect_uri", &redirect_uri), ("scope", "atproto")])
+                *form(&[("redirect_uri", &redirect_uri), ("scope", "atproto")])
             ),
             redirect_uri,
         }
@@ -281,6 +285,12 @@ pub struct Pending {
     nonce: Option<String>,
 }
 
+impl Drop for Pending {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.did);
+    }
+}
+
 impl std::fmt::Debug for Pending {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("Pending(..)")
@@ -293,7 +303,8 @@ impl std::fmt::Debug for Pending {
 /// The nonce the server last gave is kept for the next request to it. A
 /// response without a `DPoP-Nonce` header is refused ("Clients must reject
 /// responses missing a DPoP-Nonce header ... if the request included
-/// DPoP").
+/// DPoP"). Such a response is still returned with the refusal, so that
+/// tokens it may hold can be revoked ([`finish`]).
 fn dpop_post(
     fetch: &dyn Fetch,
     key: &DpopKey,
@@ -302,17 +313,17 @@ fn dpop_post(
     body: &str,
     now: u64,
     otherwise: Refusal,
-) -> Result<Response, Refusal> {
+) -> Result<Response, (Refusal, Option<Response>)> {
     for _ in 0..2 {
         let proof = key
             .proof("POST", url, now, nonce.as_deref())
-            .map_err(|_| Refusal::Internal)?;
+            .map_err(|_| (Refusal::Internal, None))?;
         let res = fetch
             .post_form(url, &proof, body)
-            .map_err(|e| fetch_refusal(e, otherwise))?;
+            .map_err(|e| (fetch_refusal(e, otherwise), None))?;
         let given = res.dpop_nonce.clone();
         let Some(given) = given else {
-            return Err(otherwise);
+            return Err((otherwise, Some(res)));
         };
         let asks = (res.status == 400 || res.status == 401)
             && serde_json::from_slice::<Value>(&res.body)
@@ -324,7 +335,7 @@ fn dpop_post(
         }
         return Ok(res);
     }
-    Err(otherwise)
+    Err((otherwise, None))
 }
 
 /// Begins a sign-in for `did`, a listed `did:plc` (M8 steps 2 and 3): the
@@ -361,7 +372,8 @@ pub fn begin(
         &body,
         now,
         Refusal::Par,
-    )?;
+    )
+    .map_err(|(e, _)| e)?;
     if res.status != 201 && res.status != 200 {
         return Err(Refusal::Par);
     }
@@ -375,7 +387,7 @@ pub fn begin(
     let url = format!(
         "{}{sep}{}",
         server.authorization_endpoint,
-        form(&[
+        *form(&[
             ("client_id", &client.client_id),
             ("request_uri", request_uri)
         ])
@@ -434,6 +446,11 @@ impl Revocation {
 /// Then everything from the provider is dropped (M1). Returns the
 /// revocation's outcome (`None` if no tokens were issued, so there was no
 /// session to end), and whether the identity was proved.
+///
+/// A token response that is refused (not 200, or missing `DPoP-Nonce`)
+/// but whose body holds tokens is still revoked, where revocation is
+/// advertised (M8 step 6: "whatever the checks found"; review of server
+/// #31).
 pub fn finish(
     fetch: &dyn Fetch,
     plc: &str,
@@ -442,14 +459,14 @@ pub fn finish(
     code: &str,
     now: u64,
 ) -> (Option<Revocation>, Result<(), Refusal>) {
-    let body = Zeroizing::new(form(&[
+    let body = form(&[
         ("grant_type", "authorization_code"),
         ("code", code),
         ("redirect_uri", &client.redirect_uri),
         ("code_verifier", &pending.verifier),
         ("client_id", &client.client_id),
-    ]));
-    let (status, bytes) = match dpop_post(
+    ]);
+    let (status, bytes, refused) = match dpop_post(
         fetch,
         &pending.key,
         &mut pending.nonce,
@@ -458,20 +475,27 @@ pub fn finish(
         now,
         Refusal::Token,
     ) {
-        Ok(r) => (r.status, Zeroizing::new(r.body)),
-        Err(e) => return (None, Err(e)),
+        Ok(r) => (r.status, r.body, None),
+        Err((e, Some(r))) => (r.status, r.body, Some(e)),
+        Err((e, None)) => return (None, Err(e)),
     };
-    let tokens: Option<Tokens> = if status == 200 {
-        serde_json::from_slice(&bytes).ok()
-    } else {
-        None
-    };
+    drop(body);
+    // Whatever the status, a body that holds tokens means tokens were
+    // issued, and they are revoked below.
+    let tokens: Option<Tokens> = serde_json::from_slice(&bytes).ok();
+    drop(bytes);
     let Some(tokens) = tokens else {
-        return (None, Err(Refusal::Token));
+        return (None, Err(refused.unwrap_or(Refusal::Token)));
     };
 
     // The checks (M8 steps 4 and 5).
     let checked = (|| {
+        if let Some(r) = refused {
+            return Err(r);
+        }
+        if status != 200 {
+            return Err(Refusal::Token);
+        }
         if !tokens
             .token_type
             .as_deref()
@@ -512,11 +536,11 @@ pub fn finish(
                 Some(r) => (r.as_str(), "refresh_token"),
                 None => (tokens.access_token.as_str(), "access_token"),
             };
-            let body = Zeroizing::new(form(&[
+            let body = form(&[
                 ("token", tok),
                 ("token_type_hint", hint),
                 ("client_id", &client.client_id),
-            ]));
+            ]);
             let url = url.clone();
             match dpop_post(
                 fetch,

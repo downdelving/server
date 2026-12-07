@@ -22,6 +22,13 @@
 //! `the_interface_connects_per_call_and_never_beyond_its_cap`,
 //! `rate_limits`, `sign_ins_in_progress_are_limited`, `revoke_takes_a_pass`,
 //! `passes_lists_and_revokes_while_the_session_lives`.
+//!
+//! And the reviews of server #31: `an_idle_porter_drops_what_has_expired`,
+//! `a_callback_from_another_browser_gets_no_pass`,
+//! `tokens_in_a_refused_token_response_are_revoked`,
+//! `not_listed_at_callback_has_one_answer`,
+//! `the_log_records_the_account_of_passes_and_revoke`,
+//! `a_slow_client_is_cut_off_at_the_deadline`; and `tests/binary.rs`.
 
 mod common;
 
@@ -80,6 +87,15 @@ fn a_full_enrolment() {
 
     let begun = rig.begin(DID, "accept");
     assert_eq!(begun.status, 303);
+    // The sign-in is bound to this browser by a cookie only `/callback`
+    // gets, sent on the provider's cross-site redirect (Lax).
+    let binding = begun.set_cookie_headers();
+    assert_eq!(binding.len(), 1);
+    let binding = binding[0];
+    assert!(binding.starts_with("dd_signin="));
+    for want in ["Path=/callback", "Max-Age=600", "HttpOnly", "SameSite=Lax"] {
+        assert!(binding.contains(want), "{want} in {binding}");
+    }
     let location = begun.header("location").unwrap().to_string();
     let q = query(&location);
     assert_eq!(
@@ -99,10 +115,18 @@ fn a_full_enrolment() {
     // No redirect, no pass in a header (M9).
     assert!(done.header("location").is_none());
     assert!(!done.headers.iter().any(|(_, v)| v.contains(&pass)));
-    let cookie = done.header("set-cookie").unwrap();
-    assert!(cookie.contains("HttpOnly") && cookie.contains("SameSite=Strict"));
-    assert!(cookie.contains("Max-Age=600"));
+    let set = done.set_cookie_headers();
+    let cookie = set.iter().find(|c| c.starts_with("dd_porter=")).unwrap();
+    // The browser session's cookie goes only to /passes, its one use.
+    for want in ["Path=/passes", "Max-Age=600", "HttpOnly", "SameSite=Strict"] {
+        assert!(cookie.contains(want), "{want} in {cookie}");
+    }
     assert!(!cookie.contains(&pass) && !cookie.contains(&pass_hash(&pass)));
+    // The sign-in cookie is spent.
+    assert!(
+        set.iter()
+            .any(|c| c.starts_with("dd_signin=;") && c.contains("Max-Age=0"))
+    );
 
     // The server was asked to admit the pass's hash, with the acceptance.
     let reqs = rig.server.requests();
@@ -388,7 +412,7 @@ fn m8_step_4_a_provider_error_is_refused() {
     let r = rig.get(
         &format!(
             "/callback?{}",
-            form(&[
+            *form(&[
                 ("state", &state),
                 ("iss", ISSUER),
                 ("error", "access_denied")
@@ -468,7 +492,7 @@ fn an_unknown_replayed_or_expired_state_is_refused() {
     let r = rig.get(
         &format!(
             "/callback?{}",
-            form(&[("state", "made-up"), ("iss", ISSUER), ("code", "c")])
+            *form(&[("state", "made-up"), ("iss", ISSUER), ("code", "c")])
         ),
         None,
     );
@@ -500,7 +524,7 @@ fn a_wrong_iss_is_refused_and_uses_up_the_state() {
     let begun = rig.begin(DID, "accept");
     let query = rig.provider.authorize(begun.header("location").unwrap());
     let wrong = query.replace(
-        &form(&[("iss", ISSUER)]),
+        form(&[("iss", ISSUER)]).as_str(),
         &form(&[("iss", "https://auth2.test")]),
     );
     assert_ne!(wrong, query);
@@ -597,9 +621,10 @@ fn origin_refusals() {
         format!("Origin: https://127.0.0.1:{}\r\n", rig.port),
     ] {
         let r = rig.raw(&format!(
-            "POST / HTTP/1.1\r\nHost: {}\r\n{origin}Content-Length: {}\r\n\r\n{body}",
+            "POST / HTTP/1.1\r\nHost: {}\r\n{origin}Content-Length: {}\r\n\r\n{}",
             rig.host(),
-            body.len()
+            body.len(),
+            *body
         ));
         assert_eq!(r.status, 403, "{origin:?}");
     }
@@ -1004,4 +1029,187 @@ fn nothing_listens_beyond_loopback() {
         }
         _ => eprintln!("skipped: no address but loopback"),
     }
+}
+
+/// M7's "at most 10 minutes" holds with no request at all: the sweeper
+/// drops sign-ins in progress (their keys, verifiers and DIDs), browser
+/// sessions and form tokens once they expire.
+#[test]
+fn an_idle_porter_drops_what_has_expired() {
+    let rig = Rig::new("idle");
+    let done = rig.enrol("accept");
+    assert_eq!(done.status, 200);
+    let begun = rig.begin(OTHER, "accept");
+    assert_eq!(begun.status, 303);
+    let held = rig.porter.held();
+    assert_eq!((held.signins, held.sessions), (1, 1));
+    assert!(held.forms > 0);
+    // Not yet: nothing is dropped before its time.
+    rig.advance(599);
+    thread::sleep(Duration::from_millis(200));
+    assert_eq!(rig.porter.held().signins, 1);
+    // Past it, and no request comes.
+    rig.advance(2);
+    let mut held = rig.porter.held();
+    for _ in 0..100 {
+        if held.signins + held.sessions + held.forms == 0 {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+        held = rig.porter.held();
+    }
+    assert_eq!(
+        (held.signins, held.sessions, held.forms),
+        (0, 0, 0),
+        "dropped without a request"
+    );
+}
+
+/// Whoever sees only the callback's URL (an extension, the history, another
+/// local process) cannot take the pass: `/callback` wants the cookie `POST /`
+/// set in the browser that began the sign-in. A callback without it does
+/// not use the sign-in up.
+#[test]
+fn a_callback_from_another_browser_gets_no_pass() {
+    let rig = Rig::new("bind");
+    let begun = rig.begin(DID, "accept");
+    let mine = begun.set_cookies()[0].clone();
+    let query = rig.provider.authorize(begun.header("location").unwrap());
+    let path = format!("/callback?{query}");
+    for cookie in [
+        None,
+        Some("dd_signin=made-up".to_string()),
+        Some(format!("{mine}x")),
+        Some(format!("{mine}; {mine}")),
+    ] {
+        let r = rig.get_exactly(&path, cookie.as_deref());
+        assert_eq!(r.status, 400, "{cookie:?}");
+        assert!(r.body.contains(REFUSED));
+        assert!(r.pass().is_none());
+    }
+    assert!(!rig.server.ops().contains(&"admit".to_string()));
+    assert!(
+        rig.provider.state().revoked.is_empty(),
+        "no code was exchanged"
+    );
+    assert!(refusals(&rig).contains(&"browser".to_string()));
+    // The browser that began it still finishes it.
+    let r = rig.get_exactly(&path, Some(&mine));
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert!(r.pass().is_some());
+}
+
+/// M8 step 6, "whatever the checks found": a token response that is
+/// refused but holds tokens still has them revoked.
+#[test]
+fn tokens_in_a_refused_token_response_are_revoked() {
+    for q in [
+        Quirks {
+            token_no_nonce: true,
+            ..Quirks::default()
+        },
+        Quirks {
+            token_status: Some(400),
+            ..Quirks::default()
+        },
+    ] {
+        let rig = Rig::new("tokrefused");
+        let r = callback_with(&rig, q);
+        assert_eq!(r.status, 400);
+        assert!(r.pass().is_none());
+        let revoked = rig.provider.state().revoked.clone();
+        assert_eq!(revoked.len(), 1, "{revoked:?}");
+        assert!(revoked[0].0.starts_with("refresh-secret-"));
+        assert!(refusals(&rig).contains(&"token".to_string()));
+        assert!(!rig.server.ops().contains(&"admit".to_string()));
+    }
+}
+
+/// One answer for not being listed at `/callback`, whether the snapshot or
+/// the server's `admit` says so (M9).
+#[test]
+fn not_listed_at_callback_has_one_answer() {
+    let rig = Rig::new("nl-admit");
+    rig.server.set(Mode::RefuseAdmit("not-listed"));
+    let by_server = rig.enrol("accept");
+
+    let rig = Rig::new("nl-snap");
+    let begun = rig.begin(DID, "accept");
+    let query = rig.provider.authorize(begun.header("location").unwrap());
+    snapshot(&rig.server_data, "b", &[OTHER], T0 - 60);
+    let by_snapshot = rig.get(&format!("/callback?{query}"), None);
+
+    assert_eq!(by_server.status, by_snapshot.status);
+    assert_eq!(by_server.body, by_snapshot.body);
+    assert!(by_server.body.contains(REFUSED));
+}
+
+/// M7: each interface call's account identifier, on `/passes` and its
+/// revocations too.
+#[test]
+fn the_log_records_the_account_of_passes_and_revoke() {
+    let rig = Rig::new("acctlog");
+    let done = rig.enrol("accept");
+    let cookie = done.cookie().unwrap();
+    let page = rig.get("/passes", Some(&cookie));
+    let tag = pass_tag(&pass_hash(&done.pass().unwrap()));
+    let token = page.form_token().unwrap();
+    let r = rig.post(
+        "/passes",
+        &form(&[("form", &token), ("tag", &tag)]),
+        Some(&cookie),
+    );
+    assert_eq!(r.status, 200, "{}", r.body);
+    let calls: Vec<Value> = events(&rig)
+        .into_iter()
+        .filter(|e| e["event"] == "interface")
+        .collect();
+    for op in ["admit", "passes", "revoke"] {
+        assert!(
+            calls
+                .iter()
+                .filter(|e| e["op"] == op)
+                .all(|e| e["account"] == "acct-aaaabbbbccccddddeeeeffffgggghhhh"),
+            "{op}: {calls:?}"
+        );
+        assert!(calls.iter().any(|e| e["op"] == op), "{op}");
+    }
+}
+
+/// A client that sends a byte every second is cut off at the connection's
+/// deadline, not served for as long as it trickles.
+#[test]
+fn a_slow_client_is_cut_off_at_the_deadline() {
+    use std::io::{Read, Write};
+    let rig = Rig::new("slow");
+    let mut s = TcpStream::connect(("127.0.0.1", rig.port)).unwrap();
+    let start = std::time::Instant::now();
+    let head = format!("GET / HTTP/1.1\r\nHost: {}\r\nX: ", rig.host());
+    s.write_all(head.as_bytes()).unwrap();
+    let mut closed = false;
+    while start.elapsed() < serve::DEADLINE + Duration::from_secs(5) {
+        thread::sleep(Duration::from_secs(1));
+        if s.write_all(b"a").is_err() {
+            closed = true;
+            break;
+        }
+        s.set_read_timeout(Some(Duration::from_millis(10))).unwrap();
+        let mut buf = [0u8; 16];
+        match s.read(&mut buf) {
+            Ok(0) => {
+                closed = true;
+                break;
+            }
+            Err(e)
+                if e.kind() != std::io::ErrorKind::WouldBlock
+                    && e.kind() != std::io::ErrorKind::TimedOut =>
+            {
+                closed = true;
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert!(closed, "still open after {:?}", start.elapsed());
+    assert!(start.elapsed() < serve::DEADLINE + Duration::from_secs(3));
 }

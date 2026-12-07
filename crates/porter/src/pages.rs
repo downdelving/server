@@ -7,11 +7,11 @@
 //! new pass, once, and the account's other live passes with "revoke these"
 //! ticked (M14). `/passes` lists and revokes; `/revoke` takes a pass.
 
-use crate::http::escape;
+use crate::http::{escape, escape_into};
 use crate::interface::Listed;
 
 /// RFD 0005's F15, the content ceiling, verbatim.
-pub const CONTENT_CEILING: &str = "F15. The content ceiling is R. Outside it, even behind a posted edge: sexual content beyond implication; any sexual content involving children; sexual violence shown on the page; detailed dwelling on torture.";
+pub const CONTENT_CEILING: &str = "F15. The content ceiling is R. (Author's proposal, not a ruling.) Outside it, even behind a posted edge: sexual content beyond implication; any sexual content involving children; sexual violence shown on the page; detailed dwelling on torture.";
 
 /// What is recorded, after the terms' point 9 and RFD 0019 M14.
 pub const RECORDED: &str = "If you sign in, the server records in its ledger, permanently: an account identifier, made at your first sign-in; the DID you sign in with, bound to that account for good; the version of the terms you accept, and when; and, for each pass, its hash, its expiry and its terms version. The porter keeps no token from your provider, and asks your provider to end the session it made.";
@@ -29,12 +29,22 @@ pub fn operator_warning(terms: &str) -> Option<&str> {
         .map(str::trim_end)
 }
 
+const HEAD: &str = "<!DOCTYPE html>\n<html lang=\"en\"><head><meta charset=\"utf-8\"><title>";
+const STYLE: &str = "</title><style>body{font-family:sans-serif;max-width:46em;margin:2em auto;padding:0 1em;line-height:1.45}pre{white-space:pre-wrap;background:#f4f4f4;padding:1em}.warn{border:3px solid #a00;padding:1em;margin:1em 0}.pass{font-family:monospace;font-size:1.1em;background:#ffe;padding:1em;border:2px solid #880;word-break:break-all}</style></head><body>\n<h1>";
+const TAIL: &str = "\n</body></html>\n";
+
 fn frame(title: &str, body: &str) -> String {
-    format!(
-        "<!DOCTYPE html>\n<html lang=\"en\"><head><meta charset=\"utf-8\"><title>{}</title><style>body{{font-family:sans-serif;max-width:46em;margin:2em auto;padding:0 1em;line-height:1.45}}pre{{white-space:pre-wrap;background:#f4f4f4;padding:1em}}.warn{{border:3px solid #a00;padding:1em;margin:1em 0}}.pass{{font-family:monospace;font-size:1.1em;background:#ffe;padding:1em;border:2px solid #880;word-break:break-all}}</style></head><body>\n<h1>{}</h1>\n{body}\n</body></html>\n",
-        escape(title),
-        escape(title)
-    )
+    let mut out = String::with_capacity(
+        HEAD.len() + STYLE.len() + TAIL.len() + 12 * title.len() + body.len() + 16,
+    );
+    out.push_str(HEAD);
+    escape_into(&mut out, title);
+    out.push_str(STYLE);
+    escape_into(&mut out, title);
+    out.push_str("</h1>\n");
+    out.push_str(body);
+    out.push_str(TAIL);
+    out
 }
 
 /// A page of one message.
@@ -99,6 +109,10 @@ fn pass_rows(passes: &[Listed], ticked: bool) -> String {
 
 /// `/callback` on success: the pass, once (M9, M14), and the account's
 /// other live passes, ticked to be revoked, if a browser session was made.
+///
+/// The page holds the pass, so it is built in one buffer sized once, with
+/// no copy of the pass made on the way, and is zeroed when the response
+/// that carries it is dropped (`crate::http::Response`).
 pub fn issued(pass: &str, expires: u64, others: Option<(&[Listed], &str)>) -> String {
     let others = match others {
         Some(([], _)) => "<p>You have no other live passes.</p>".to_string(),
@@ -109,14 +123,37 @@ pub fn issued(pass: &str, expires: u64, others: Option<(&[Listed], &str)>) -> St
         ),
         None => "<p>Your other passes can be listed at <a href=\"/passes\">/passes</a> after your next sign-in.</p>".to_string(),
     };
-    frame(
-        "Your pass",
-        &format!(
-            "<p>This is your new pass. It is shown once, here, and nowhere else: the porter does not keep it and cannot show it again. It expires {expires}. Whoever holds it can act as your account until then; revoke it at <a href=\"/revoke\">/revoke</a> if it is ever found where it should not be.</p>\n<p class=\"pass\">{pass}</p>\n{others}\n<p><a href=\"/passes\">Your passes</a> (for the next 10 minutes)</p>",
-            expires = utc(expires),
-            pass = escape(pass),
-        ),
-    )
+    let before = format!(
+        "<p>This is your new pass. It is shown once, here, and nowhere else: the porter does not keep it and cannot show it again. It expires {}. Whoever holds it can act as your account until then; revoke it at <a href=\"/revoke\">/revoke</a> if it is ever found where it should not be.</p>\n<p class=\"pass\">",
+        utc(expires)
+    );
+    let after = "</p>\n";
+    let last = "\n<p><a href=\"/passes\">Your passes</a> (for the next 10 minutes)</p>";
+    let title = "Your pass";
+    let mut out = String::with_capacity(
+        HEAD.len()
+            + STYLE.len()
+            + TAIL.len()
+            + 2 * title.len()
+            + 16
+            + before.len()
+            + 6 * pass.len()
+            + after.len()
+            + others.len()
+            + last.len(),
+    );
+    out.push_str(HEAD);
+    out.push_str(title);
+    out.push_str(STYLE);
+    out.push_str(title);
+    out.push_str("</h1>\n");
+    out.push_str(&before);
+    escape_into(&mut out, pass);
+    out.push_str(after);
+    out.push_str(&others);
+    out.push_str(last);
+    out.push_str(TAIL);
+    out
 }
 
 /// `/passes` (M9).
@@ -169,6 +206,21 @@ mod tests {
         assert!(page.contains("permanently"));
         assert!(page.contains(TEST_INSTANCE));
         assert!(page.contains("value=\"tok\""));
+    }
+
+    #[test]
+    fn the_pass_page_is_one_buffer_never_grown() {
+        let pass = "ddpass1_abc<";
+        let page = issued(pass, 0, None);
+        assert!(page.contains("<p class=\"pass\">ddpass1_abc&lt;</p>"));
+        assert!(page.capacity() >= page.len());
+        assert!(page.starts_with("<!DOCTYPE html>") && page.contains("<h1>Your pass</h1>"));
+        assert_eq!(frame("t", "b"), format!("{HEAD}t{STYLE}t</h1>\nb{TAIL}"));
+    }
+
+    #[test]
+    fn the_ceiling_is_f15_in_full() {
+        assert!(CONTENT_CEILING.contains("(Author's proposal, not a ruling.)"));
     }
 
     #[test]

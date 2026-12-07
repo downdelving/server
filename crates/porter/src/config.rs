@@ -17,11 +17,16 @@
 //!                                   # the server's `porter.terms`
 //! ```
 //!
-//! Every key not shown is an error, and the porter does not start. There is
+//! Every key not shown is an error, and the porter does not start. The two
+//! directories must be apart, neither inside the other (M12): each must be
+//! absolute with no `.` or `..` part, and when the file is read they are
+//! compared again as the system resolves them (each one's deepest existing
+//! ancestor made canonical, links followed), so no spelling and no link
+//! can make them overlap. There is
 //! deliberately no key for the address it listens on (M10: loopback alone),
 //! for the PLC directory, or for anything a test changes.
 
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use toml::{Table, Value};
 
@@ -53,15 +58,23 @@ pub fn parse(text: &str) -> Result<Config, String> {
     };
     let path = |key: &str| -> Result<PathBuf, String> {
         match t.get(key).and_then(Value::as_str) {
-            Some(p) if Path::new(p).is_absolute() => Ok(PathBuf::from(p)),
-            _ => Err(format!("`{key}` must be an absolute path")),
+            Some(p)
+                if Path::new(p).is_absolute()
+                    && Path::new(p)
+                        .components()
+                        .all(|c| matches!(c, Component::RootDir | Component::Normal(_)))
+                    && !p.split('/').any(|part| part == "." || part == "..") =>
+            {
+                Ok(PathBuf::from(p))
+            }
+            _ => Err(format!(
+                "`{key}` must be an absolute path with no `.` or `..` part"
+            )),
         }
     };
     let server_data = path("server_data")?;
     let porter_data = path("porter_data")?;
-    if porter_data.starts_with(&server_data) || server_data.starts_with(&porter_data) {
-        return Err("`porter_data` and `server_data` must be apart (RFD 0019 M12)".into());
-    }
+    apart(&server_data, &porter_data)?;
     let terms = match t.get("terms").and_then(Value::as_str) {
         Some(v) if is_terms_version(v) => v.to_string(),
         _ => return Err("`terms` must be a terms version, such as \"1\"".into()),
@@ -74,11 +87,48 @@ pub fn parse(text: &str) -> Result<Config, String> {
     })
 }
 
-/// Reads and parses the configuration file at `path`.
+fn apart(a: &Path, b: &Path) -> Result<(), String> {
+    if a.starts_with(b) || b.starts_with(a) {
+        return Err("`porter_data` and `server_data` must be apart (RFD 0019 M12)".into());
+    }
+    Ok(())
+}
+
+/// `path` as the system resolves it: its deepest existing ancestor made
+/// canonical, and the rest, which does not exist yet, joined on.
+fn resolved(path: &Path) -> Result<PathBuf, String> {
+    let mut missing = Vec::new();
+    let mut at = path;
+    loop {
+        match std::fs::canonicalize(at) {
+            Ok(mut real) => {
+                real.extend(missing.iter().rev());
+                return Ok(real);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let (Some(parent), Some(name)) = (at.parent(), at.file_name()) else {
+                    return Err(format!("cannot resolve {}", path.display()));
+                };
+                missing.push(name.to_os_string());
+                at = parent;
+            }
+            Err(e) => return Err(format!("cannot resolve {}: {e}", path.display())),
+        }
+    }
+}
+
+/// Reads and parses the configuration file at `path`, and checks the two
+/// directories apart as the system resolves them.
 pub fn read(path: &Path) -> Result<Config, String> {
     let text = std::fs::read_to_string(path)
         .map_err(|e| format!("cannot read the configuration {}: {e}", path.display()))?;
-    parse(&text).map_err(|e| format!("configuration {}: {e}", path.display()))
+    let config = parse(&text).map_err(|e| format!("configuration {}: {e}", path.display()))?;
+    apart(
+        &resolved(&config.server_data)?,
+        &resolved(&config.porter_data)?,
+    )
+    .map_err(|e| format!("configuration {}: {e}", path.display()))?;
+    Ok(config)
 }
 
 #[cfg(test)]
@@ -122,11 +172,46 @@ mod tests {
             GOOD.replace("8790", "\"8790\""),
             GOOD.replace("/d/server", "relative"),
             GOOD.replace("/d/porter", "/d/server/porter"),
+            GOOD.replace("/d/porter", "/d/x/../server"),
+            GOOD.replace("/d/porter", "/d/./server/p"),
+            GOOD.replace("/d/porter", "/d/server/.."),
+            GOOD.replace("/d/server", "/d/porter/../server"),
             GOOD.replace("\"1\"", "\"one\""),
             GOOD.replace("terms = \"1\"\n", ""),
             "not toml".to_string(),
         ] {
             assert!(parse(&bad).is_err(), "{bad}");
         }
+    }
+
+    /// A link that makes one directory the other, or puts one inside the
+    /// other, is caught when the file is read.
+    #[test]
+    fn a_link_cannot_make_the_directories_overlap() {
+        let root = std::env::temp_dir().join(format!("ddp-config-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("server")).unwrap();
+        std::os::unix::fs::symlink(root.join("server"), root.join("alias")).unwrap();
+        let write = |server: &str, porter: &str| {
+            let file = root.join("porter.toml");
+            std::fs::write(
+                &file,
+                format!(
+                    "port = 8790\nserver_data = \"{}\"\nporter_data = \"{}\"\nterms = \"1\"\n",
+                    root.join(server).display(),
+                    root.join(porter).display()
+                ),
+            )
+            .unwrap();
+            read(&file)
+        };
+        assert!(write("server", "porter").is_ok());
+        assert!(
+            write("server", "alias/porter").is_err(),
+            "inside, by a link"
+        );
+        assert!(write("alias", "server").is_err(), "the same, by a link");
+        assert!(write("server/x", "alias").is_err(), "the other way round");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -18,7 +18,16 @@
 //! and connects only to the addresses it checked, so a name cannot be
 //! rebound between the check and the connection. It follows no redirect,
 //! uses no proxy from the environment, sends no cookie, and reads at most
-//! [`MAX_BODY`] bytes of any response, within [`TIMEOUT`].
+//! [`MAX_BODY`] bytes of any response, within [`TIMEOUT`]. Resolving a name
+//! is given [`DNS_TIMEOUT`]: the system's resolver is called on a thread of
+//! its own and abandoned past it, so a slow resolver cannot hold a
+//! connection's thread (the abandoned lookup ends when the system's does).
+//!
+//! *Zeroed* (M7): a response's body (a token response holds the tokens),
+//! a form built here (the code, the verifier, a token) and a form parsed
+//! here ([`Fields`]: the code, a pasted pass) are zeroed when dropped, and
+//! are built in buffers sized once, so no partial copy is left behind by a
+//! reallocation. `ureq`'s and `rustls`'s own buffers are beyond reach.
 //!
 //! *Certificates* are checked against the operating system's trusted roots
 //! (`rustls-native-certs`), by `rustls` with the `aws-lc-rs` provider, which
@@ -28,8 +37,10 @@
 
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs};
-use std::sync::Arc;
+use std::sync::{Arc, mpsc};
 use std::time::Duration;
+
+use zeroize::{Zeroize, Zeroizing};
 
 /// The most bytes of a response body the porter reads: 256 KiB, a guess
 /// well above any DID document or metadata.
@@ -39,6 +50,9 @@ pub const MAX_BODY: u64 = 256 * 1024;
 /// 15 seconds, a guess.
 pub const TIMEOUT: Duration = Duration::from_secs(15);
 
+/// How long resolving one name may take: 5 seconds, a guess.
+pub const DNS_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// One response, as much of it as the porter uses.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Response {
@@ -47,7 +61,8 @@ pub struct Response {
     pub content_type: Option<String>,
     /// `DPoP-Nonce`, if the server gave one.
     pub dpop_nonce: Option<String>,
-    pub body: Vec<u8>,
+    /// Zeroed when dropped.
+    pub body: Zeroizing<Vec<u8>>,
 }
 
 impl fmt::Debug for Response {
@@ -212,12 +227,37 @@ fn is_public_v4(ip: Ipv4Addr) -> bool {
         || a >= 240) // reserved
 }
 
-/// Resolves `host:port` and keeps it only if every address is public.
+/// Runs `lookup` on a thread of its own, and gives up on it after
+/// `timeout`.
+fn within<F>(lookup: F, timeout: Duration) -> Result<Vec<SocketAddr>, FetchError>
+where
+    F: FnOnce() -> std::io::Result<Vec<SocketAddr>> + Send + 'static,
+{
+    let (tx, rx) = mpsc::channel();
+    std::thread::Builder::new()
+        .name("porter-dns".into())
+        .spawn(move || {
+            let _ = tx.send(lookup());
+        })
+        .map_err(|_| FetchError::Failed)?;
+    match rx.recv_timeout(timeout) {
+        Ok(Ok(addrs)) => Ok(addrs),
+        _ => Err(FetchError::Failed),
+    }
+}
+
+/// Resolves `host:port` within [`DNS_TIMEOUT`], and keeps it only if every
+/// address is public.
 fn resolve_public(host: &str, port: u16) -> Result<Vec<SocketAddr>, FetchError> {
-    let addrs: Vec<SocketAddr> = (host, port)
-        .to_socket_addrs()
-        .map_err(|_| FetchError::Failed)?
-        .collect();
+    let host = host.to_string();
+    check_public(within(
+        move || Ok((host.as_str(), port).to_socket_addrs()?.collect()),
+        DNS_TIMEOUT,
+    )?)
+}
+
+/// `addrs`, if there are any and every one is public.
+fn check_public(addrs: Vec<SocketAddr>) -> Result<Vec<SocketAddr>, FetchError> {
     if addrs.is_empty() {
         return Err(FetchError::Failed);
     }
@@ -316,15 +356,16 @@ impl Https {
         });
         let dpop_nonce = header("dpop-nonce");
         let status = res.status().as_u16();
-        let body = res
-            .body_mut()
-            .with_config()
-            .limit(MAX_BODY)
-            .read_to_vec()
-            .map_err(|e| match e {
-                ureq::Error::BodyExceedsLimit(_) => FetchError::TooLarge,
-                _ => FetchError::Failed,
-            })?;
+        let body = Zeroizing::new(
+            res.body_mut()
+                .with_config()
+                .limit(MAX_BODY)
+                .read_to_vec()
+                .map_err(|e| match e {
+                    ureq::Error::BodyExceedsLimit(_) => FetchError::TooLarge,
+                    _ => FetchError::Failed,
+                })?,
+        );
         Ok(Response {
             status,
             content_type,
@@ -361,31 +402,82 @@ impl Fetch for Https {
 /// `text` percent-encoded for a form or query value (RFC 3986's unreserved
 /// characters are left as they are).
 pub fn encode(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
+    let mut out = String::with_capacity(text.len() * 3);
+    encode_into(&mut out, text);
+    out
+}
+
+fn encode_into(out: &mut String, text: &str) {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
     for b in text.bytes() {
         if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
             out.push(char::from(b));
         } else {
-            out.push_str(&format!("%{b:02X}"));
+            out.push('%');
+            out.push(char::from(HEX[usize::from(b >> 4)]));
+            out.push(char::from(HEX[usize::from(b & 15)]));
         }
+    }
+}
+
+/// A form or query string from pairs, in one buffer sized once and zeroed
+/// when dropped: a form may hold a code, a verifier or a token.
+pub fn form(pairs: &[(&str, &str)]) -> Zeroizing<String> {
+    let size = pairs.iter().map(|(k, v)| 3 * (k.len() + v.len()) + 2).sum();
+    let mut out = Zeroizing::new(String::with_capacity(size));
+    for (i, (k, v)) in pairs.iter().enumerate() {
+        if i > 0 {
+            out.push('&');
+        }
+        encode_into(&mut out, k);
+        out.push('=');
+        encode_into(&mut out, v);
     }
     out
 }
 
-/// A form or query string from pairs.
-pub fn form(pairs: &[(&str, &str)]) -> String {
-    pairs
-        .iter()
-        .map(|(k, v)| format!("{}={}", encode(k), encode(v)))
-        .collect::<Vec<_>>()
-        .join("&")
+/// A parsed form or query, its names and values zeroed when dropped.
+pub struct Fields(Vec<(String, String)>);
+
+impl Drop for Fields {
+    fn drop(&mut self) {
+        for (k, v) in &mut self.0 {
+            k.zeroize();
+            v.zeroize();
+        }
+    }
+}
+
+impl Fields {
+    /// Parses `text` (see [`parse_form`]).
+    pub fn parse(text: &str) -> Option<Fields> {
+        parse_form(text).map(Fields)
+    }
+
+    /// The one value of `name`; `None` if absent or given twice.
+    pub fn one(&self, name: &str) -> Option<&str> {
+        let mut found = self.0.iter().filter(|(k, _)| k == name);
+        match (found.next(), found.next()) {
+            (Some((_, v)), None) => Some(v.as_str()),
+            _ => None,
+        }
+    }
+
+    /// Every value of `name`.
+    pub fn all<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a str> + 'a {
+        self.0
+            .iter()
+            .filter(move |(k, _)| k == name)
+            .map(|(_, v)| v.as_str())
+    }
 }
 
 /// Decodes a form or query string (`application/x-www-form-urlencoded`):
-/// `None` if any part is not valid percent-encoded UTF-8.
+/// `None` if any part is not valid percent-encoded UTF-8. Each part is
+/// decoded into a buffer sized once; one that fails is zeroed.
 pub fn parse_form(text: &str) -> Option<Vec<(String, String)>> {
     let decode = |s: &str| -> Option<String> {
-        let mut out = Vec::with_capacity(s.len());
+        let mut out = Zeroizing::new(Vec::with_capacity(s.len()));
         let b = s.as_bytes();
         let mut i = 0;
         while i < b.len() {
@@ -400,17 +492,31 @@ pub fn parse_form(text: &str) -> Option<Vec<(String, String)>> {
             }
             i += 1;
         }
-        String::from_utf8(out).ok()
+        std::str::from_utf8(&out).ok()?;
+        // Moved out, not copied: the checked bytes become the String.
+        String::from_utf8(std::mem::take(&mut *out)).ok()
     };
     if text.is_empty() {
         return Some(Vec::new());
     }
-    text.split('&')
-        .map(|pair| {
-            let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-            Some((decode(k)?, decode(v)?))
-        })
-        .collect()
+    let mut out: Vec<(String, String)> = Vec::new();
+    for pair in text.split('&') {
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        match (decode(k), decode(v)) {
+            (Some(k), Some(v)) => out.push((k, v)),
+            (k, v) => {
+                for mut x in k
+                    .into_iter()
+                    .chain(v)
+                    .chain(out.into_iter().flat_map(|(a, b)| [a, b]))
+                {
+                    x.zeroize();
+                }
+                return None;
+            }
+        }
+    }
+    Some(out)
 }
 
 #[cfg(test)]
@@ -500,6 +606,53 @@ mod tests {
     fn a_name_resolving_to_loopback_is_refused_before_any_connection() {
         // `localhost` resolves without the network, to loopback only.
         assert_eq!(resolve_public("localhost", 443), Err(FetchError::NotPublic));
+        // A private or mixed answer, as a hostile resolver might give.
+        for addrs in [
+            vec!["10.0.0.1:443"],
+            vec!["192.168.1.2:443"],
+            vec!["1.1.1.1:443", "127.0.0.1:443"],
+            vec![],
+        ] {
+            let addrs: Vec<SocketAddr> = addrs.iter().map(|a| a.parse().unwrap()).collect();
+            assert!(check_public(addrs).is_err());
+        }
+    }
+
+    /// The real client goes through [`PublicResolver`]: through the trait
+    /// as `ureq` calls it, and through the agent itself, which refuses a
+    /// name resolving to loopback before connecting. No network: `localhost`
+    /// resolves locally, and nothing is connected to. (`localhost` alone is
+    /// also refused by [`check_url`], so the agent is called directly.)
+    #[test]
+    fn the_https_client_refuses_a_name_resolving_to_loopback() {
+        use ureq::unversioned::resolver::Resolver;
+        let uri: ureq::http::Uri = "https://localhost:443/".parse().unwrap();
+        let config = ureq::Agent::config_builder().build();
+        let r = PublicResolver.resolve(&uri, &config, Default::default());
+        assert!(r.is_err());
+
+        let https = Https::new().unwrap();
+        for url in ["https://localhost/", "https://localhost:8443/x"] {
+            assert_eq!(
+                Https::finish(https.agent.get(url).call()),
+                Err(FetchError::NotPublic),
+                "{url}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_slow_resolver_is_abandoned() {
+        let start = std::time::Instant::now();
+        let slow = within(
+            || {
+                std::thread::sleep(Duration::from_secs(3));
+                Ok(vec!["1.1.1.1:443".parse().unwrap()])
+            },
+            Duration::from_millis(100),
+        );
+        assert_eq!(slow, Err(FetchError::Failed));
+        assert!(start.elapsed() < Duration::from_secs(1));
     }
 
     #[test]
@@ -509,7 +662,7 @@ mod tests {
             ("a b", "c&d=é"),
         ]);
         assert_eq!(
-            f,
+            *f,
             "redirect_uri=http%3A%2F%2F127.0.0.1%3A8790%2Fcallback&a%20b=c%26d%3D%C3%A9"
         );
         assert_eq!(
@@ -529,5 +682,9 @@ mod tests {
         assert!(parse_form("x=%zz").is_none());
         assert!(parse_form("x=%ff").is_none());
         assert!(parse_form("x=%4").is_none());
+        let f = Fields::parse("a=1&b=2&b=3").unwrap();
+        assert_eq!(f.one("a"), Some("1"));
+        assert_eq!(f.one("b"), None);
+        assert_eq!(f.all("b").collect::<Vec<_>>(), vec!["2", "3"]);
     }
 }

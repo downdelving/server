@@ -24,7 +24,7 @@ use std::time::Duration;
 use downdelving_porter::fetch::{Fetch, FetchError, Response, form, parse_form};
 use downdelving_porter::jose::challenge;
 use downdelving_porter::log::Log;
-use downdelving_porter::porter::{Porter, Settings};
+use downdelving_porter::porter::{Porter, Settings, start_sweeper};
 use downdelving_porter::secret::{base64url_decode, pass_tag, sha256_hex};
 use downdelving_porter::serve;
 use p256::ecdsa::signature::Verifier;
@@ -66,6 +66,10 @@ pub struct Quirks {
     pub doc: Option<fn(&mut Value)>,
     /// The PAR endpoint answers 400.
     pub par_fails: bool,
+    /// The token endpoint answers with tokens but no `DPoP-Nonce`.
+    pub token_no_nonce: bool,
+    /// The token endpoint answers with tokens and this status.
+    pub token_status: Option<u16>,
 }
 
 #[derive(Clone)]
@@ -103,7 +107,7 @@ fn json_res(status: u16, v: Value, nonce: Option<String>) -> Response {
         status,
         content_type: Some("application/json".into()),
         dpop_nonce: nonce,
-        body: v.to_string().into_bytes(),
+        body: v.to_string().into_bytes().into(),
     }
 }
 
@@ -145,7 +149,7 @@ impl Provider {
         s.secrets.push(code.clone());
         let state = par.form["state"].clone();
         s.codes.insert(code.clone(), (par, DID.to_string()));
-        form(&[("state", &state), ("iss", ISSUER), ("code", &code)])
+        form(&[("state", &state), ("iss", ISSUER), ("code", &code)]).to_string()
     }
 
     fn doc(&self, did: &str) -> Option<Value> {
@@ -322,7 +326,8 @@ impl Fetch for Provider {
                     }
                     None => {}
                 }
-                Ok(json_res(200, v, nonce))
+                let nonce = if q.token_no_nonce { None } else { nonce };
+                Ok(json_res(q.token_status.unwrap_or(200), v, nonce))
             }
             "/oauth/revoke" => {
                 if s.quirks.revocation_fails {
@@ -334,7 +339,7 @@ impl Fetch for Provider {
                     status: 200,
                     content_type: None,
                     dpop_nonce: nonce,
-                    body: Vec::new(),
+                    body: Vec::new().into(),
                 })
             }
             _ => Ok(json_res(404, json!({}), nonce)),
@@ -548,6 +553,10 @@ pub struct Rig {
     pub seen: Arc<Mutex<Vec<String>>>,
     /// `/callback`'s responses.
     pub callbacks: Arc<Mutex<Vec<String>>>,
+    /// The browser's sign-in cookie, as `POST /` last set it: sent with
+    /// `/callback` when a test gives no cookie of its own, as a browser
+    /// would.
+    pub jar: Arc<Mutex<Option<String>>>,
     stop: Arc<AtomicBool>,
 }
 
@@ -587,6 +596,8 @@ impl Rig {
             log.clone(),
             Arc::new(move || c.load(Ordering::SeqCst)),
         ));
+        // The sweeper, quick, so a test of idle expiry need not wait.
+        start_sweeper(&porter, Duration::from_millis(20));
         let stop = Arc::new(AtomicBool::new(false));
         {
             let (porter, stop) = (porter.clone(), stop.clone());
@@ -604,6 +615,7 @@ impl Rig {
             log,
             seen: Arc::default(),
             callbacks: Arc::default(),
+            jar: Arc::default(),
             stop,
         }
     }
@@ -629,6 +641,13 @@ impl Rig {
         let _ = s.read_to_end(&mut out);
         let text = String::from_utf8(out).unwrap();
         let reply = Reply::parse(&text);
+        if let Some(c) = reply
+            .set_cookies()
+            .into_iter()
+            .find(|c| c.starts_with("dd_signin=") && c.len() > "dd_signin=".len())
+        {
+            *self.jar.lock().unwrap() = Some(c);
+        }
         let path = raw.split(' ').nth(1).unwrap_or("");
         if path.starts_with("/callback") {
             self.callbacks.lock().unwrap().push(text);
@@ -639,6 +658,17 @@ impl Rig {
     }
 
     pub fn get(&self, path: &str, cookie: Option<&str>) -> Reply {
+        let jar = self.jar.lock().unwrap().clone();
+        let cookie = match (cookie, path.starts_with("/callback")) {
+            (Some(c), _) => Some(c.to_string()),
+            (None, true) => jar,
+            (None, false) => None,
+        };
+        self.get_exactly(path, cookie.as_deref())
+    }
+
+    /// `GET path`, with exactly this cookie, or none.
+    pub fn get_exactly(&self, path: &str, cookie: Option<&str>) -> Reply {
         let cookie = cookie
             .map(|c| format!("Cookie: {c}\r\n"))
             .unwrap_or_default();
@@ -737,8 +767,28 @@ impl Reply {
         Some(self.body[i..].split('<').next()?.to_string())
     }
 
+    /// Every `Set-Cookie`, whole.
+    pub fn set_cookie_headers(&self) -> Vec<&str> {
+        self.headers
+            .iter()
+            .filter(|(k, _)| k == "set-cookie")
+            .map(|(_, v)| v.as_str())
+            .collect()
+    }
+
+    /// Every cookie set, as `name=value`.
+    pub fn set_cookies(&self) -> Vec<String> {
+        self.set_cookie_headers()
+            .iter()
+            .filter_map(|v| v.split(';').next())
+            .map(str::to_string)
+            .collect()
+    }
+
     /// The browser session's cookie, as `name=value`.
     pub fn cookie(&self) -> Option<String> {
-        Some(self.header("set-cookie")?.split(';').next()?.to_string())
+        self.set_cookies()
+            .into_iter()
+            .find(|c| c.starts_with("dd_porter="))
     }
 }

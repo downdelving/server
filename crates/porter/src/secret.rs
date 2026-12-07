@@ -23,7 +23,7 @@ use std::fs::File;
 use std::io::Read;
 
 use sha2::{Digest, Sha256};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 /// The fixed, recognisable prefix of every pass (RFD 0008 I4; M14).
 pub const PASS_PREFIX: &str = "ddpass1_";
@@ -41,6 +41,12 @@ const BASE32: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
 /// `bytes` in base32, lowercase, without padding.
 pub fn base32(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len() * 8 / 5 + 1);
+    base32_into(&mut out, bytes);
+    out
+}
+
+/// Appends `bytes` in base32 to `out`.
+fn base32_into(out: &mut String, bytes: &[u8]) {
     let (mut acc, mut bits) = (0u32, 0u32);
     for &b in bytes {
         acc = (acc << 8) | u32::from(b);
@@ -53,7 +59,7 @@ pub fn base32(bytes: &[u8]) -> String {
     if bits > 0 {
         out.push(char::from(BASE32[((acc << (5 - bits)) & 31) as usize]));
     }
-    out
+    acc.zeroize();
 }
 
 /// RFC 4648's base64url alphabet.
@@ -117,13 +123,13 @@ pub fn token() -> std::io::Result<Zeroizing<String>> {
     Ok(Zeroizing::new(base64url(random::<32>()?.as_ref())))
 }
 
-/// A new pass (M14).
+/// A new pass (M14), written straight into one zeroed buffer.
 pub fn new_pass() -> std::io::Result<Zeroizing<String>> {
     let bits = random::<32>()?;
-    Ok(Zeroizing::new(format!(
-        "{PASS_PREFIX}{}",
-        base32(bits.as_ref())
-    )))
+    let mut pass = Zeroizing::new(String::with_capacity(PASS_PREFIX.len() + 52));
+    pass.push_str(PASS_PREFIX);
+    base32_into(&mut pass, bits.as_ref());
+    Ok(pass)
 }
 
 /// A pass's hash, as the server computes it (M14).
