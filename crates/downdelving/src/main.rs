@@ -1,7 +1,8 @@
 //! The Downdelving world server, one binary (RFD 0006, P1).
 //!
 //! ```text
-//! downdelving serve --world <dir> --data <dir>   run the world
+//! downdelving serve --world <dir> --data <dir> [--config <file>]
+//!                                                run the world
 //! downdelving check <world-dir>                  validate a world tree
 //! downdelving doors                              print every door this build exposes
 //! downdelving connect --data <dir>               MCP on stdin/stdout, relayed to the door
@@ -9,11 +10,15 @@
 //!
 //! What stays out of this process (P3): git and GitHub, model calls and
 //! anything that spends money, identity providers. It makes no network
-//! connection of any kind.
+//! connection of any kind. The configuration file (`crate::config`) is read
+//! once at start; without it, the ledger and the porter's interface are off.
 
+mod allowlist;
+mod config;
 mod connect;
 mod door;
 mod doors;
+mod interface;
 mod mcp;
 mod serve;
 mod uselog;
@@ -24,21 +29,54 @@ use std::process::ExitCode;
 use downdelving_content::check;
 
 const USAGE: &str = "usage:
-  downdelving serve --world <dir> --data <dir>   run the world; SIGHUP reloads the world directory
+  downdelving serve --world <dir> --data <dir> [--config <file>]
+                                                 run the world; SIGHUP reloads the world directory
   downdelving check <world-dir>                  validate a world tree; exits 1 on any error
   downdelving doors                              print every door this build exposes
   downdelving connect --data <dir>               speak MCP on stdin/stdout, relayed to the server's door";
 
 enum Cmd {
-    Serve { world: PathBuf, data: PathBuf },
-    Check { world: PathBuf },
+    Serve {
+        world: PathBuf,
+        data: PathBuf,
+        config: Option<PathBuf>,
+    },
+    Check {
+        world: PathBuf,
+    },
     Doors,
-    Connect { data: PathBuf },
+    Connect {
+        data: PathBuf,
+    },
     Help,
 }
 
 /// Reads `--name <value>` flags; every flag in `names` is required, once.
 fn flags(args: &[String], names: &[&str]) -> Result<Vec<PathBuf>, String> {
+    flags_optional(args, names, &[]).map(|(required, _)| required)
+}
+
+/// Reads `--name <value>` flags: each in `names` is required, once; each in
+/// `optional` may be given once.
+#[allow(clippy::type_complexity)]
+fn flags_optional(
+    args: &[String],
+    names: &[&str],
+    optional: &[&str],
+) -> Result<(Vec<PathBuf>, Vec<Option<PathBuf>>), String> {
+    let all: Vec<&str> = names.iter().chain(optional).copied().collect();
+    let mut found = flags_any(args, &all)?;
+    let rest = found.split_off(names.len());
+    let required = found
+        .into_iter()
+        .zip(names)
+        .map(|(v, n)| v.ok_or(format!("{n} is required")))
+        .collect::<Result<_, _>>()?;
+    Ok((required, rest))
+}
+
+/// Reads `--name <value>` flags among `names`, each at most once.
+fn flags_any(args: &[String], names: &[&str]) -> Result<Vec<Option<PathBuf>>, String> {
     let mut found: Vec<Option<PathBuf>> = vec![None; names.len()];
     let mut it = args.iter();
     while let Some(arg) = it.next() {
@@ -50,21 +88,19 @@ fn flags(args: &[String], names: &[&str]) -> Result<Vec<PathBuf>, String> {
             return Err(format!("{arg} given twice"));
         }
     }
-    found
-        .into_iter()
-        .zip(names)
-        .map(|(v, n)| v.ok_or(format!("{n} is required")))
-        .collect()
+    Ok(found)
 }
 
 fn parse(args: &[String]) -> Result<Cmd, String> {
     let (cmd, rest) = args.split_first().ok_or("no command given")?;
     match cmd.as_str() {
         "serve" => {
-            let mut v = flags(rest, &["--world", "--data"])?.into_iter();
+            let (required, optional) = flags_optional(rest, &["--world", "--data"], &["--config"])?;
+            let mut v = required.into_iter();
             Ok(Cmd::Serve {
                 world: v.next().unwrap_or_default(),
                 data: v.next().unwrap_or_default(),
+                config: optional.into_iter().next().flatten(),
             })
         }
         "check" => match rest {
@@ -106,7 +142,14 @@ fn cli(args: &[String]) -> u8 {
             Ok(())
         }
         Cmd::Check { world } => return run_check(&world),
-        Cmd::Serve { world, data } => serve::run(world, data),
+        Cmd::Serve {
+            world,
+            data,
+            config,
+        } => match config.as_deref().map(config::read).transpose() {
+            Ok(config) => serve::run(world, data, config.unwrap_or_default()),
+            Err(e) => Err(e),
+        },
         Cmd::Connect { data } => connect::run(&data),
     };
     match result {
@@ -148,7 +191,11 @@ mod tests {
     fn parses_commands() {
         assert!(matches!(
             parse(&args("serve --data d --world w")),
-            Ok(Cmd::Serve { world, data }) if world.as_os_str() == "w" && data.as_os_str() == "d"
+            Ok(Cmd::Serve { world, data, config: None }) if world.as_os_str() == "w" && data.as_os_str() == "d"
+        ));
+        assert!(matches!(
+            parse(&args("serve --config c --data d --world w")),
+            Ok(Cmd::Serve { config: Some(c), .. }) if c.as_os_str() == "c"
         ));
         assert!(matches!(parse(&args("check w")), Ok(Cmd::Check { .. })));
         assert!(matches!(parse(&args("doors")), Ok(Cmd::Doors)));
@@ -161,6 +208,9 @@ mod tests {
             "serve --world w",
             "serve --world w --data d --data e",
             "serve --world w --data d --port 80",
+            "serve --world w --data d --config",
+            "serve --world w --data d --config a --config b",
+            "serve --world w --config c",
             "check",
             "check a b",
             "doors x",

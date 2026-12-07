@@ -10,8 +10,21 @@
 //!
 //! No door depends on a compile-time feature or an environment variable, and
 //! none is enabled by a setting, so every row is always printed and none
-//! carries `setting`. There is no internal interface (RFD 0011, Z1), so no
-//! `[[interface]]` table is printed.
+//! carries `setting`.
+//!
+//! The table also holds the internal interfaces this binary can serve (RFD
+//! 0011 Z1), [`INTERFACES`]: today the porter's (RFD 0019 M11), which
+//! `interface.rs` serves and `door::bind_interface` binds, from its row and
+//! nothing else. Each is printed as an `[[interface]]` table with its name
+//! and its RFD's number, which is all format 1 carries (`rfd-check doors`
+//! fails unless that RFD is accepted or committed, Z6). An interface is not
+//! a back door and has no registry entry: Z1 makes it a class of its own,
+//! with two members, and M11 is the porter's. Its socket, modes, operations
+//! and the setting that turns it on are printed as comments, since format 1
+//! has no keys for them; printing the setting as a key needs `rfd-check`'s
+//! format to carry one, which is owned tooling (M11, "Printing it").
+//! Meanwhile a reviewer checks the deployment files by hand (RFD 0008
+//! I18).
 //!
 //! The output is format 1, which `rfd-check doors --exposed` in
 //! `downdelving/rfd` reads and compares with `registry/back-doors.toml`
@@ -96,9 +109,55 @@ pub static MILESTONE_SOCKET_DOOR: Door = Door {
     tools: TOOLS,
 };
 
-/// Every door this binary can expose. There is no other listener: no TCP,
-/// no HTTP.
+/// Every door this binary can expose. There is no other listener but the
+/// internal interfaces below: no TCP, no HTTP.
 pub static DOORS: &[&Door] = &[&MILESTONE_SOCKET_DOOR];
+
+/// One internal interface (RFD 0011 Z1): everything its listener and its
+/// dispatcher are given.
+#[derive(Debug)]
+pub struct Interface {
+    /// Its name in Z1's class: `porter` or `courier`.
+    pub name: &'static str,
+    /// The RFD that builds it.
+    pub rfd: u32,
+    /// The socket's directory, under the data directory.
+    pub socket_dir: &'static str,
+    /// The socket's file name in `socket_dir`.
+    pub socket_name: &'static str,
+    /// Mode of the socket.
+    pub socket_mode: u32,
+    /// Mode of `socket_dir`.
+    pub directory_mode: u32,
+    /// The operations it carries out; every other request is refused.
+    pub operations: &'static [&'static str],
+    /// The setting that turns it on; it is off without it.
+    pub setting: &'static str,
+}
+
+impl Interface {
+    /// The socket's path under the data directory `data`.
+    pub fn socket_path(&self, data: &Path) -> PathBuf {
+        data.join(self.socket_dir).join(self.socket_name)
+    }
+}
+
+/// The porter's requests to the server (RFD 0019 M11): JSON, one a line, on
+/// `<data>/porter/porter.sock`, mode 0600, in a directory of mode 0700, off
+/// unless the configuration turns it on. See `crate::interface`.
+pub static PORTER_INTERFACE: Interface = Interface {
+    name: "porter",
+    rfd: 19,
+    socket_dir: "porter",
+    socket_name: "porter.sock",
+    socket_mode: 0o600,
+    directory_mode: 0o700,
+    operations: &["admit", "passes", "revoke", "revoke-pass"],
+    setting: "[porter] interface = true, in the configuration read at start",
+};
+
+/// Every internal interface this binary can serve.
+pub static INTERFACES: &[&Interface] = &[&PORTER_INTERFACE];
 
 /// A TOML basic string. Every escape `serde_json` writes is also one of TOML's.
 fn quote(s: &str) -> String {
@@ -115,7 +174,7 @@ pub fn table() -> String {
     out.push_str("# Doors exposed by this build of downdelving, at format 1.\n");
     out.push_str("# Compare with registry/back-doors.toml in downdelving/rfd:\n");
     out.push_str("#   rfd-check doors --exposed <this output> --today <UTC date>\n");
-    out.push_str("# There is no other listener: no TCP, no HTTP.\n\n");
+    out.push_str("# There is no other listener but the internal interfaces: no TCP, no HTTP.\n\n");
     out.push_str("format = 1\n");
     for door in DOORS {
         let mut methods: Vec<&str> = door.methods.iter().map(|m| m.name()).collect();
@@ -152,6 +211,23 @@ pub fn table() -> String {
             let _ = writeln!(out, "arguments = {}", list(arguments));
         }
     }
+    for iface in INTERFACES {
+        let _ = writeln!(out);
+        let _ = writeln!(out, "[[interface]]");
+        let _ = writeln!(
+            out,
+            "# socket = \"<data>/{}/{}\", socket_mode = \"{:04o}\", directory_mode = \"{:04o}\"",
+            iface.socket_dir, iface.socket_name, iface.socket_mode, iface.directory_mode
+        );
+        let _ = writeln!(
+            out,
+            "# operations = {}",
+            list(iface.operations.iter().map(|o| quote(o)))
+        );
+        let _ = writeln!(out, "# off unless set: {}", iface.setting);
+        let _ = writeln!(out, "name = {}", quote(iface.name));
+        let _ = writeln!(out, "rfd = {}", iface.rfd);
+    }
     out
 }
 
@@ -168,7 +244,7 @@ mod tests {
             r#"# Doors exposed by this build of downdelving, at format 1.
 # Compare with registry/back-doors.toml in downdelving/rfd:
 #   rfd-check doors --exposed <this output> --today <UTC date>
-# There is no other listener: no TCP, no HTTP.
+# There is no other listener but the internal interfaces: no TCP, no HTTP.
 
 format = 1
 
@@ -191,6 +267,13 @@ arguments = [{ name = "exit", type = "identifier" }]
 [[door.tool]]
 name = "look"
 arguments = []
+
+[[interface]]
+# socket = "<data>/porter/porter.sock", socket_mode = "0600", directory_mode = "0700"
+# operations = ["admit", "passes", "revoke", "revoke-pass"]
+# off unless set: [porter] interface = true, in the configuration read at start
+name = "porter"
+rfd = 19
 "#
         );
     }

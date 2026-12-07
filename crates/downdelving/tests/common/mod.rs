@@ -128,20 +128,43 @@ impl Server {
         Server { child }
     }
 
+    /// Starts a server with `--config <config>` and waits until its door
+    /// accepts connections.
+    pub fn start_with(s: &Scratch, config: &Path) -> Server {
+        let mut child = Server::spawn_with(s, Some(config));
+        let socket = s.socket();
+        wait_for("the server's door", || {
+            if let Ok(Some(status)) = child.try_wait() {
+                panic!("server exited with {status}:\n{}", s.server_log());
+            }
+            UnixStream::connect(&socket).is_ok()
+        });
+        Server { child }
+    }
+
     /// Spawns `serve` without waiting for it.
     pub fn spawn(s: &Scratch) -> Child {
+        Server::spawn_with(s, None)
+    }
+
+    /// Spawns `serve`, with `--config <config>` if given, without waiting
+    /// for it.
+    pub fn spawn_with(s: &Scratch, config: Option<&Path>) -> Child {
         let log = fs::OpenOptions::new()
             .create(true)
             .append(true)
             .open(s.root.join("server.log"))
             .unwrap();
-        Command::new(bin())
-            .arg("serve")
+        let mut cmd = Command::new(bin());
+        cmd.arg("serve")
             .arg("--world")
             .arg(s.world())
             .arg("--data")
-            .arg(s.data())
-            .stdin(Stdio::null())
+            .arg(s.data());
+        if let Some(config) = config {
+            cmd.arg("--config").arg(config);
+        }
+        cmd.stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(log)
             .spawn()

@@ -13,7 +13,11 @@
 //! call before it is carried out, and each request that is not one of the
 //! protocol's fixed methods before it is answered) is written to the use log
 //! ([`crate::uselog`]), and a log that cannot be written shuts the door. It
-//! is the server's only listener: there is no TCP and no HTTP.
+//! is the server's only door: there is no TCP and no HTTP. The one other
+//! listener, the porter's interface (RFD 0019 M11), is an internal
+//! interface, not a door (RFD 0011 Z1); it is bound here too, by
+//! [`bind_interface`], so that this module stays the only one that binds a
+//! listener (Z5), and served by `crate::interface`.
 //!
 //! Each connection is one session, attached to the played character. A
 //! connection never touches world state; it sends commands to the world loop
@@ -33,7 +37,7 @@ use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::watch;
 
-use crate::doors::{Door, MILESTONE_SOCKET_DOOR, Transport};
+use crate::doors::{Door, Interface, MILESTONE_SOCKET_DOOR, Transport};
 use crate::mcp::{self, CallError, Incoming, Method, ToolCall};
 use crate::uselog::UseLog;
 
@@ -59,32 +63,61 @@ pub fn bind(data: &Path, door: &Door) -> Result<UnixListener, String> {
     match door.transport {
         Transport::UnixSocket => {}
     }
-    let dir = data.join(door.socket_dir);
+    bind_socket(
+        data,
+        door.socket_dir,
+        &door.socket_path(data),
+        door.directory_mode,
+        door.socket_mode,
+    )
+}
+
+/// Binds an internal interface's listener (RFD 0011 Z1; RFD 0019 M11) from
+/// its row, as [`bind`] binds a door's: the socket's directory and the
+/// socket, with their modes. Called only when the setting turns the
+/// interface on.
+pub fn bind_interface(data: &Path, iface: &Interface) -> Result<UnixListener, String> {
+    bind_socket(
+        data,
+        iface.socket_dir,
+        &iface.socket_path(data),
+        iface.directory_mode,
+        iface.socket_mode,
+    )
+}
+
+fn bind_socket(
+    data: &Path,
+    socket_dir: &str,
+    path: &Path,
+    directory_mode: u32,
+    socket_mode: u32,
+) -> Result<UnixListener, String> {
+    let dir = data.join(socket_dir);
     match fs::symlink_metadata(&dir) {
         Ok(meta) if !meta.is_dir() => {
             return Err(format!("{} exists and is not a directory", dir.display()));
         }
         Ok(_) => {}
         Err(e) if e.kind() == io::ErrorKind::NotFound => fs::DirBuilder::new()
-            .mode(door.directory_mode)
+            .mode(directory_mode)
             .create(&dir)
             .map_err(|e| format!("cannot create {}: {e}", dir.display()))?,
         Err(e) => return Err(format!("cannot inspect {}: {e}", dir.display())),
     }
-    fs::set_permissions(&dir, fs::Permissions::from_mode(door.directory_mode))
+    fs::set_permissions(&dir, fs::Permissions::from_mode(directory_mode))
         .map_err(|e| format!("cannot set the mode of {}: {e}", dir.display()))?;
 
-    let path = door.socket_path(data);
-    match fs::symlink_metadata(&path) {
+    match fs::symlink_metadata(path) {
         Ok(meta) if meta.file_type().is_socket() => {
-            if std::os::unix::net::UnixStream::connect(&path).is_ok() {
+            if std::os::unix::net::UnixStream::connect(path).is_ok() {
                 return Err(format!(
                     "another server is already listening on {}",
                     path.display()
                 ));
             }
             // Nobody is listening: a socket left by a server that was killed.
-            fs::remove_file(&path)
+            fs::remove_file(path)
                 .map_err(|e| format!("cannot remove stale socket {}: {e}", path.display()))?;
         }
         Ok(_) => {
@@ -98,8 +131,8 @@ pub fn bind(data: &Path, door: &Door) -> Result<UnixListener, String> {
     }
 
     let listener =
-        UnixListener::bind(&path).map_err(|e| format!("cannot bind {}: {e}", path.display()))?;
-    fs::set_permissions(&path, fs::Permissions::from_mode(door.socket_mode))
+        UnixListener::bind(path).map_err(|e| format!("cannot bind {}: {e}", path.display()))?;
+    fs::set_permissions(path, fs::Permissions::from_mode(socket_mode))
         .map_err(|e| format!("cannot set the mode of {}: {e}", path.display()))?;
     Ok(listener)
 }

@@ -10,9 +10,10 @@
 //!
 //! *What it holds now.* RFD 0019 M14's records: account bindings to a DID,
 //! terms acceptances, pass records and revocations (RFD 0008 I1, I2, I4, I6
-//! step 5, I9). P32's other permanent records (deaths, crossings,
-//! submissions, quarantines, redactions) are added as [`Record`] kinds by the
-//! work that first writes them; nothing writes any record yet. Only the hash
+//! step 5, I9), which the porter's interface writes ([`crate::enrolment`]).
+//! P32's other permanent records (deaths, crossings, submissions,
+//! quarantines, redactions) are added as [`Record`] kinds by the work that
+//! first writes them. Only the hash
 //! of a pass is ever recorded, never the pass (RFD 0019 M2, M14). DIDs are
 //! recorded, and the ledger is permanent (RFD 0008 I1), so both copies are
 //! owner-only, and neither is ever written to a repository or a log; no
@@ -87,10 +88,11 @@
 //! the ledger before anything else has changed (server issue #12); a `chmod`
 //! to 0600 only narrows access.
 //!
-//! *Not yet proved end to end.* Nothing calls [`open`] at start yet: no step
-//! so far wires the ledger into `serve`. The step that does carries the test
-//! server issue #12 asks for: `serve` exits non-zero, with nothing listening,
-//! on a gap, on copies that disagree, and on a missing second copy.
+//! *At start.* `serve` calls [`open`] when its configuration names the
+//! second copy, before anything listens (RFD 0019 M17 step 3). Its tests
+//! (`crates/downdelving/tests/interface.rs`) check what server issues #12 and
+//! #14 ask: `serve` exits non-zero, with nothing listening, on a gap, on
+//! copies that disagree, and on a missing second copy.
 //!
 //! Anything else stays shut: a gap, a bad checksum, an unreadable line,
 //! copies that disagree, copies more than one entry apart, or a missing copy
@@ -306,8 +308,9 @@ pub struct Ledger {
     bytes: u64,
     /// Why the ledger refuses every write, once a write has failed.
     broken: Option<String>,
-    /// Whether the last append was refused and could not be cut back from
-    /// some copy, so that its entry may be replayed at the next start.
+    /// Whether a refused append could not be cut back from some copy, so
+    /// that its entry may be replayed at the next start. Once set it stays
+    /// set until restart, as the entry does (server issue #15).
     left: bool,
 }
 
@@ -331,7 +334,6 @@ impl Ledger {
     /// replayed (see the module's documentation for the one residual). The
     /// ledger then refuses every write until the server is restarted.
     pub fn append(&mut self, time: u64, records: Vec<Record>) -> Result<Entry, LedgerError> {
-        self.left = false;
         if let Some(why) = &self.broken {
             return err(format!(
                 "the ledger refuses every write until the server is restarted: {why}"
@@ -373,11 +375,21 @@ impl Ledger {
         Ok(entry)
     }
 
-    /// Whether the last append was refused and its entry could not be cut
-    /// back from every copy, so that the next start may replay it (the
-    /// module's residual). False after any other append, refused or not.
+    /// Whether a refused append's entry could not be cut back from every
+    /// copy, so that the next start may replay it (the module's residual).
+    /// Once true it stays true until the server restarts: the ledger refuses
+    /// every later write, and the entry left behind stays where it is, so a
+    /// later refusal, such as a revocation repeated before the restart, must
+    /// still say so (server issue #15). False while no append has been
+    /// refused that way.
     pub fn refused_entry_may_remain(&self) -> bool {
         self.left
+    }
+
+    /// Whether the ledger refuses every write until the server restarts,
+    /// because a write has failed.
+    pub fn refuses_writes(&self) -> bool {
+        self.broken.is_some()
     }
 
     /// The number of entries.
