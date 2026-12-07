@@ -10,11 +10,18 @@ use super::*;
 use crate::allowlist::tests::{COMMIT, DID, OTHER, good};
 use downdelving_store::ledger::LedgerError;
 use downdelving_store::passes::pass_hash;
+use std::fs;
+use std::os::unix::fs::MetadataExt;
 
 const NOW: u64 = 1_765_000_000;
 
 fn hash(n: u32) -> String {
     pass_hash(&format!("ddpass1_{n:052}"))
+}
+
+/// The hash the fake treats as already issued.
+fn hash_of_known() -> String {
+    hash(3)
 }
 
 /// What the fake answers, and every call that reached it.
@@ -39,6 +46,9 @@ impl Registry for Fake {
             return Err(AdmitError::Ledger(LedgerError(
                 "ledger entry 0 refused: the second copy could not be written".into(),
             )));
+        }
+        if hash == hash_of_known() {
+            return Err(AdmitError::Known);
         }
         if accepted.is_some_and(|a| a != in_force) {
             return Err(AdmitError::Terms);
@@ -259,17 +269,201 @@ fn a_stale_or_missing_allowlist_is_refused_by_the_server() {
         assert!(a.reply["message"].as_str().unwrap().contains("stale"));
     }
     fs::remove_dir_all(d.0.join(allowlist::DIR)).unwrap();
-    let a = ask(
-        &mut h,
+    for req in [
         json!({"op":"admit","did":DID,"accepted":"1","hash":hash(1)}),
-    );
-    assert_eq!(a.reply["error"], "allowlist");
+        json!({"op":"passes","did":DID}),
+        json!({"op":"revoke","did":DID,"tags":"all"}),
+    ] {
+        let a = ask(&mut h, req);
+        assert_eq!(a.reply["error"], "allowlist");
+    }
     assert!(h.registry.calls.is_empty(), "nothing reached the ledger");
-    // A revocation is not refused for it: it only narrows.
-    let a = ask(&mut h, json!({"op":"revoke","did":DID,"tags":"all"}));
-    assert_eq!(a.reply["ok"], true);
+    // revoke-pass carries no DID, and is not refused for it: a found pass
+    // is revoked at once (G4).
     let a = ask(&mut h, json!({"op":"revoke-pass","hash":hash(1)}));
     assert_eq!(a.reply["ok"], true);
+}
+
+#[test]
+fn revoke_is_refused_for_an_unlisted_did_or_a_stale_snapshot_and_writes_nothing() {
+    // M3: "any DID", revoke's included.
+    let d = data("revoke-m3");
+    let mut h = handler(&d);
+    for tags in [json!("all"), json!(["abcdefgh"])] {
+        let a = ask(&mut h, json!({"op":"revoke","did":OTHER,"tags":tags}));
+        assert_eq!(a.reply["error"], "not-listed", "{}", a.reply);
+        assert_eq!(a.record["allowlist"], COMMIT);
+    }
+    good(&d.0, "b", DID, NOW - allowlist::MAX_AGE - 1);
+    let a = ask(&mut h, json!({"op":"revoke","did":DID,"tags":"all"}));
+    assert_eq!(a.reply["error"], "allowlist");
+    assert!(h.registry.calls.is_empty(), "nothing reached the ledger");
+    // Listed and fresh again, it reaches the ledger.
+    good(&d.0, "c", DID, NOW);
+    let a = ask(&mut h, json!({"op":"revoke","did":DID,"tags":"all"}));
+    assert_eq!(a.reply["ok"], true);
+    assert_eq!(a.record["allowlist"], COMMIT);
+    assert_eq!(h.registry.calls.len(), 1);
+}
+
+#[test]
+fn a_known_hash_is_answered_as_failed_without_naming_it() {
+    let d = data("known");
+    let mut h = handler(&d);
+    let a = ask(
+        &mut h,
+        json!({"op":"admit","did":DID,"accepted":"1","hash":hash_of_known()}),
+    );
+    assert_eq!(
+        a.reply,
+        json!({"ok":false,"error":"failed","message":FAILED})
+    );
+    // Only the log says why.
+    assert!(
+        a.record["detail"]
+            .as_str()
+            .unwrap()
+            .contains("already known")
+    );
+}
+
+#[test]
+fn a_key_given_twice_is_invalid() {
+    let d = data("dup-keys");
+    let mut h = handler(&d);
+    for line in [
+        format!(
+            r#"{{"op":"admit","op":"revoke-pass","hash":"{}"}}"#,
+            hash(1)
+        ),
+        format!(
+            r#"{{"op":"revoke-pass","hash":"{}","hash":"{}"}}"#,
+            hash(1),
+            hash(2)
+        ),
+        format!(r#"{{"op":"passes","did":"{DID}","d\u0069d":"{DID}"}}"#),
+    ] {
+        let a = h.handle(line.as_bytes(), NOW);
+        no_did_or_hash(&a);
+        assert_eq!(a.reply["error"], "invalid", "{line}");
+        assert!(a.reply["message"].as_str().unwrap().contains("twice"));
+    }
+    assert!(h.registry.calls.is_empty());
+    // A key's text inside a value is no key.
+    let a = ask(&mut h, json!({"op":"revoke","did":DID,"tags":["abcdefgh"]}));
+    assert_eq!(a.reply["ok"], true);
+    assert!(!repeats_a_key(br#"{"op":"x","s":""op":1,\"}"#));
+}
+
+// --- The log ----------------------------------------------------------------
+
+#[test]
+fn the_log_refuses_a_link() {
+    let d = data("log-link");
+    let dir = d.0.join(PORTER_INTERFACE.socket_dir);
+    fs::create_dir_all(&dir).unwrap();
+    let target = d.0.join("elsewhere.log");
+    fs::write(&target, "").unwrap();
+    std::os::unix::fs::symlink(&target, dir.join(INTERFACE_LOG)).unwrap();
+    assert!(InterfaceLog::open(&d.0).is_err());
+    assert_eq!(fs::read_to_string(&target).unwrap(), "");
+    fs::remove_file(dir.join(INTERFACE_LOG)).unwrap();
+    let log = InterfaceLog::open(&d.0).unwrap();
+    log.write(json!({"op":"passes"}));
+    assert!(
+        fs::read_to_string(dir.join(INTERFACE_LOG))
+            .unwrap()
+            .contains("passes")
+    );
+}
+
+// --- Limits -----------------------------------------------------------------
+
+fn shared(d: &Data, max: usize, idle: Duration) -> Arc<Shared<Fake>> {
+    fs::create_dir_all(d.0.join(PORTER_INTERFACE.socket_dir)).unwrap();
+    let own_uid = fs::metadata(&d.0).unwrap().uid();
+    let mut s = Shared::new(handler(d), InterfaceLog::open(&d.0).unwrap(), own_uid);
+    s.max_connections = max;
+    s.idle = idle;
+    Arc::new(s)
+}
+
+/// Opens a connection served by `shared`; returns the porter's end.
+fn connect(
+    shared: &Arc<Shared<Fake>>,
+    stop: &watch::Receiver<bool>,
+) -> (tokio::net::UnixStream, tokio::task::JoinHandle<()>) {
+    let (ours, theirs) = tokio::net::UnixStream::pair().unwrap();
+    let task = tokio::spawn(serve_connection(theirs, shared.clone(), stop.clone()));
+    (ours, task)
+}
+
+async fn ask_on(stream: &mut tokio::net::UnixStream, request: &Value) -> Option<Value> {
+    let mut line = request.to_string();
+    line.push('\n');
+    stream.write_all(line.as_bytes()).await.ok()?;
+    let mut reply = String::new();
+    let mut reader = BufReader::new(stream);
+    match reader.read_line(&mut reply).await {
+        Ok(0) | Err(_) => None,
+        Ok(_) => serde_json::from_str(&reply).ok(),
+    }
+}
+
+#[tokio::test]
+async fn connections_beyond_the_cap_are_closed_unanswered() {
+    let d = data("cap");
+    let s = shared(&d, 2, Duration::from_secs(30));
+    let (_stop, stopping) = watch::channel(false);
+    let passes = json!({"op":"passes","did":DID});
+    let (mut a, _) = connect(&s, &stopping);
+    let (mut b, _) = connect(&s, &stopping);
+    assert!(ask_on(&mut a, &passes).await.is_some());
+    assert!(ask_on(&mut b, &passes).await.is_some());
+    let (mut c, task) = connect(&s, &stopping);
+    task.await.unwrap();
+    assert!(
+        ask_on(&mut c, &passes).await.is_none(),
+        "the third is closed"
+    );
+    // One closes; a new one is served.
+    drop(a);
+    for _ in 0..100 {
+        if s.open.load(Ordering::SeqCst) < 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let (mut e, _) = connect(&s, &stopping);
+    assert!(ask_on(&mut e, &passes).await.is_some());
+    let log = fs::read_to_string(d.0.join("porter").join(INTERFACE_LOG)).unwrap();
+    assert!(log.contains("refused-connection"), "{log}");
+}
+
+#[tokio::test]
+async fn an_idle_connection_is_closed() {
+    let d = data("idle");
+    let s = shared(&d, 4, Duration::from_millis(200));
+    let (_stop, stopping) = watch::channel(false);
+    let (mut a, task) = connect(&s, &stopping);
+    assert!(
+        ask_on(&mut a, &json!({"op":"passes","did":DID}))
+            .await
+            .is_some()
+    );
+    tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .expect("closed after the idle limit")
+        .unwrap();
+    assert_eq!(s.open.load(Ordering::SeqCst), 0);
+    let log = fs::read_to_string(d.0.join("porter").join(INTERFACE_LOG)).unwrap();
+    assert!(log.contains("closed-idle"), "{log}");
+}
+
+#[test]
+fn the_limits_are_small_and_fixed() {
+    assert_eq!(MAX_CONNECTIONS, 4);
+    assert_eq!(IDLE_TIMEOUT, Duration::from_secs(30));
 }
 
 #[test]

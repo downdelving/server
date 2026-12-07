@@ -56,9 +56,12 @@
 //!
 //! [`read`] refuses, so `admit` and `passes` refuse, when:
 //!
-//! - `current` or the snapshot it names cannot be read, or is not a link to
-//!   a directory beside it; a file the manifest lists is missing, is not a
-//!   regular file, or does not match its `sha256`;
+//! - `<data>/allowlist` is not a directory (a link is refused); `current`
+//!   or the snapshot it names cannot be read, or is not a link to a
+//!   directory beside it; a file the manifest lists is missing, is not a
+//!   regular file (a link is refused), or does not match its `sha256`. Each
+//!   file is opened once, without following a link, and checked and read
+//!   through that one handle;
 //! - the manifest or the allowlist does not parse as format 1 says, or has a
 //!   key this server does not know;
 //! - a file names a commit other than the manifest's ("its files name
@@ -80,7 +83,10 @@
 
 use std::collections::HashSet;
 use std::fs;
+use std::io::Read;
 use std::path::{Component, Path};
+
+use downdelving_content::nofollow;
 
 use downdelving_store::enrolment::is_did_plc;
 use downdelving_store::passes::pass_hash;
@@ -144,15 +150,40 @@ fn is_hex(s: &str, lens: &[usize]) -> bool {
 }
 
 /// Reads a regular file, not through a link, no larger than [`MAX_FILE`].
+/// The file is opened once, without following a link as its last component
+/// and without blocking on a FIFO, and the checks are made on what was
+/// opened, so nothing can be swapped in between the check and the read.
 fn read_file(path: &Path, what: &str) -> Result<Vec<u8>, String> {
-    match fs::symlink_metadata(path) {
-        Ok(m) if m.file_type().is_file() && m.len() <= MAX_FILE => {}
-        Ok(m) if m.file_type().is_file() => return Err(format!("{what} is too large")),
-        Ok(_) => return Err(format!("{what} is not a regular file")),
+    let file = match nofollow::open_read(path, false) {
+        Ok(f) => f,
+        // ELOOP: the last component is a link.
+        Err(e) if e.raw_os_error() == Some(LOOP) => {
+            return Err(format!("{what} is not a regular file"));
+        }
         Err(e) => return Err(format!("{what} cannot be read: {e}")),
+    };
+    let m = file
+        .metadata()
+        .map_err(|e| format!("{what} cannot be read: {e}"))?;
+    if !m.is_file() {
+        return Err(format!("{what} is not a regular file"));
     }
-    fs::read(path).map_err(|e| format!("{what} cannot be read: {e}"))
+    let mut bytes = Vec::new();
+    file.take(MAX_FILE + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("{what} cannot be read: {e}"))?;
+    if bytes.len() as u64 > MAX_FILE {
+        return Err(format!("{what} is too large"));
+    }
+    Ok(bytes)
 }
+
+/// `ELOOP`, which an open without following a link fails with on a link:
+/// 62 on macOS and the BSDs, 40 on Linux.
+#[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
+const LOOP: i32 = 62;
+#[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "freebsd")))]
+const LOOP: i32 = 40;
 
 /// The keys of `table`, refused if any is not in `known`.
 fn only(table: &Table, known: &[&str], what: &str) -> Result<(), String> {
@@ -174,6 +205,11 @@ fn string<'a>(table: &'a Table, key: &str, what: &str) -> Result<&'a str, String
 /// says why it was refused, without quoting it.
 pub fn read(data: &Path, terms: &str, now: u64) -> Result<Snapshot, String> {
     let dir = data.join(DIR);
+    match fs::symlink_metadata(&dir) {
+        Ok(m) if m.file_type().is_dir() => {}
+        Ok(_) => return Err(format!("`{DIR}` in the data directory is not a directory")),
+        Err(e) => return Err(format!("the allowlist snapshot cannot be read: {e}")),
+    }
     let target = fs::read_link(dir.join(CURRENT))
         .map_err(|e| format!("the allowlist snapshot's link `{CURRENT}` cannot be read: {e}"))?;
     let mut parts = target.components();
@@ -547,6 +583,32 @@ pub(crate) mod tests {
         let moved = d.0.join("elsewhere.toml");
         fs::rename(&list, &moved).unwrap();
         symlink(&moved, &list).unwrap();
+        assert!(refused(&d.0).contains("not a regular file"));
+    }
+
+    #[test]
+    fn the_allowlist_directory_must_not_be_a_link() {
+        let d = data("dirlink");
+        let elsewhere = d.0.join("elsewhere");
+        fs::create_dir_all(&elsewhere).unwrap();
+        good(&elsewhere, "a", DID, NOW);
+        symlink(elsewhere.join(DIR), d.0.join(DIR)).unwrap();
+        assert!(refused(&d.0).contains("not a directory"));
+    }
+
+    #[test]
+    fn a_fifo_in_place_of_a_file_is_refused_without_blocking() {
+        let d = data("fifo");
+        good(&d.0, "a", DID, NOW);
+        let list = d.0.join(DIR).join("a").join(ALLOWLIST);
+        fs::remove_file(&list).unwrap();
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&list)
+                .status()
+                .unwrap()
+                .success()
+        );
         assert!(refused(&d.0).contains("not a regular file"));
     }
 }

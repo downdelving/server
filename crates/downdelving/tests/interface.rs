@@ -265,14 +265,21 @@ fn each_operation_over_the_socket() {
     let listed = p.ask(json!({"op":"passes","did":DID}));
     assert_eq!(listed, json!({"ok":true,"passes":[]}));
 
-    // An unlisted DID is refused by the server.
+    // An unlisted DID is refused by the server, at admit, passes and
+    // revoke (M3), and nothing is written (the count at restart, below).
     let r = p.ask(json!({"op":"admit","did":OTHER,"accepted":"1","hash":pass_hash(&pass(3))}));
+    assert_eq!(r["error"], "not-listed", "{r}");
+    let r = p.ask(json!({"op":"passes","did":OTHER}));
+    assert_eq!(r["error"], "not-listed", "{r}");
+    let r = p.ask(json!({"op":"revoke","did":OTHER,"tags":"all"}));
     assert_eq!(r["error"], "not-listed", "{r}");
 
     // A stale snapshot is refused by the server, read at this call with no
     // restart; a fresh one is taken at the next.
     snapshot(&s, "b", DID, now() - 25 * 3600);
     let r = p.ask(json!({"op":"admit","did":DID,"accepted":"1","hash":pass_hash(&pass(3))}));
+    assert_eq!(r["error"], "allowlist", "{r}");
+    let r = p.ask(json!({"op":"revoke","did":DID,"tags":"all"}));
     assert_eq!(r["error"], "allowlist", "{r}");
     snapshot(&s, "c", DID, now());
     let r = p.ask(json!({"op":"admit","did":DID,"accepted":"1","hash":pass_hash(&pass(3))}));
@@ -307,7 +314,8 @@ fn each_operation_over_the_socket() {
     server.signal("TERM");
     assert!(server.wait_exit());
     // Two admits, a revoke, a revoke-pass and a third admit before the
-    // restart; the unknown and repeated revoke-pass wrote nothing.
+    // restart; the unknown and repeated revoke-pass, and every refusal,
+    // wrote nothing.
     assert!(
         s.server_log().contains("ledger: 5 entries replayed"),
         "{}",

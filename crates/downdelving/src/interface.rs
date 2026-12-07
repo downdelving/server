@@ -42,7 +42,14 @@
 //! line (UTF-8, each line ending in `\n`, at most [`MAX_REQUEST`] bytes),
 //! one reply for each request, in order. A connection may carry any number
 //! of requests. A longer line is answered `invalid` and the connection is
-//! closed. Every key not listed is refused as `invalid`.
+//! closed. Every key not listed, and any key given twice, is refused as
+//! `invalid`.
+//!
+//! *Limits.* At most [`MAX_CONNECTIONS`] connections are served at once; a
+//! further one is closed unanswered, and logged. A connection on which no
+//! request arrives for [`IDLE_TIMEOUT`] is closed. The porter connects for a
+//! call or a short run of calls, and connects again after either (M18: any
+//! process of the server's user can still use these up for a while).
 //!
 //! Requests:
 //!
@@ -95,12 +102,30 @@
 //!   the revocation is refused in memory until the server restarts, and is
 //!   to be repeated after it (see `downdelving_store::passes`);
 //! - `failed`: the server could not carry the request out, and changed
-//!   nothing.
+//!   nothing. Its message is always [`FAILED`], whatever the cause, which
+//!   only the log names.
 //!
-//! `admit` and `passes` read the allowlist snapshot at every call (M12) and
-//! refuse a DID it does not back (M3). `revoke` and `revoke-pass` do not: a
-//! revocation only narrows, and refusing one because the snapshot went
-//! stale would leave a pass live that its holder wants dead (RFD 0008 G4).
+//! `admit`, `passes` and `revoke`, the three operations that carry a DID,
+//! read the allowlist snapshot at every call (M12) and refuse a DID it does
+//! not back, or every DID when the snapshot cannot be used (M3: "The server
+//! itself refuses any DID that the merged allowlist does not back"). Such a
+//! refusal writes nothing. `revoke-pass` carries no DID and does not read
+//! it: a found pass is revoked by presenting it (M14, O6), "at once" (RFD
+//! 0008 G4), which a stale snapshot must not stop. `revoke` serves `/passes`,
+//! which needs a sign-in, which needs a listed DID and a fresh snapshot
+//! (M8 step 1), so the check costs it almost nothing.
+//!
+//! *A hash already known.* `admit` with the hash of a pass already issued,
+//! live or revoked, is refused as `failed`, with [`FAILED`], the reply a
+//! request gets when the server cannot carry it out; the log says why. So
+//! the reply does not name the hash as known. It cannot hide everything: a
+//! hash never seen would have been admitted, so a caller who holds a hash
+//! and is refused may guess. The porter never sends a hash twice (each pass
+//! is 256 fresh random bits, M14), so only a caller replaying a hash it
+//! already holds meets this, and M16 already concedes that any process of
+//! the server's user may call `admit`. `revoke-pass`'s alike answer is
+//! therefore not the only place a hash's standing could be probed, and
+//! step 4 must not rely on it as such.
 //!
 //! *No reply holds a DID or a hash* (M3), nor any part of one: a pass is
 //! named by its tag, which is no part of its hash
@@ -126,10 +151,11 @@
 //! standard error, and the call stands. It is never rotated or cut by the
 //! server; keeping it 30 days (W21) is the operator's for now.
 
-use std::fs::{self, File, OpenOptions};
+use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -145,9 +171,21 @@ use crate::allowlist;
 use crate::door::stopping;
 use crate::doors::{Interface, PORTER_INTERFACE};
 use crate::uselog::utc_timestamp;
+use downdelving_content::nofollow;
 
 /// The longest request line, in bytes.
 pub const MAX_REQUEST: usize = 16 * 1024;
+
+/// The most connections served at once: 4, a guess, above the porter's
+/// need (its sign-ins are themselves limited to 16 at once, M7, and each
+/// call is short).
+pub const MAX_CONNECTIONS: usize = 4;
+
+/// How long a connection may wait between requests: 30 seconds, a guess.
+pub const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The message of every `failed` refusal.
+pub const FAILED: &str = "the server could not carry the request out, and changed nothing";
 
 /// The most tags one `revoke` may name.
 pub const MAX_TAGS: usize = 64;
@@ -240,6 +278,9 @@ fn parse(line: &[u8], iface: &Interface) -> Result<Request, String> {
     let Value::Object(map) = value else {
         return Err("not a JSON object".into());
     };
+    if repeats_a_key(line) {
+        return Err("a key is given twice".into());
+    }
     let op = match map.get("op") {
         Some(Value::String(op)) => op.as_str(),
         _ => return Err("no `op`".into()),
@@ -322,6 +363,51 @@ fn parse(line: &[u8], iface: &Interface) -> Result<Request, String> {
         },
         _ => Request::RevokePass { hash: hash(&map)? },
     })
+}
+
+/// Whether the top-level object in `line`, already parsed as valid JSON,
+/// gives any key twice. `serde_json` keeps the last silently, so the keys
+/// are read again here, as written. Only the top level is read: no key of
+/// this format takes an object, so a nested one is refused by its type.
+fn repeats_a_key(line: &[u8]) -> bool {
+    let mut keys = std::collections::HashSet::new();
+    let (mut depth, mut in_string, mut escaped) = (0usize, false, false);
+    let mut expect_key = false;
+    let mut start = 0;
+    for (i, &b) in line.iter().enumerate() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+                if depth == 1 && expect_key {
+                    expect_key = false;
+                    // A JSON string literal, which serde_json decodes.
+                    let key: Option<String> = serde_json::from_slice(&line[start..=i]).ok();
+                    if !key.is_some_and(|k| keys.insert(k)) {
+                        return true;
+                    }
+                }
+            }
+            continue;
+        }
+        match b {
+            b'"' => {
+                in_string = true;
+                start = i;
+            }
+            b'{' | b'[' => {
+                depth += 1;
+                expect_key = depth == 1 && b == b'{';
+            }
+            b'}' | b']' => depth = depth.saturating_sub(1),
+            b',' if depth == 1 => expect_key = true,
+            _ => {}
+        }
+    }
+    false
 }
 
 /// One request's reply, and its line in the log.
@@ -422,6 +508,14 @@ impl<R: Registry> Handler<R> {
                         a.record["outcome"] = json!("invalid");
                         a
                     }
+                    // Answered as any request the server cannot carry out
+                    // (see the module's documentation); only the log says
+                    // why.
+                    Err(e @ AdmitError::Known) => {
+                        let mut a = refused(op, "failed", FAILED);
+                        a.record["detail"] = json!(e.to_string());
+                        a
+                    }
                     Err(AdmitError::Terms) => refused(
                         op,
                         "terms",
@@ -462,6 +556,10 @@ impl<R: Registry> Handler<R> {
                 }
             }
             Request::Revoke { did, which } => {
+                let commit = match self.listed("revoke", &did, now) {
+                    Ok(c) => c,
+                    Err(a) => return a,
+                };
                 let account = self.registry.account(&did);
                 let mut answer = match self.registry.revoke(now, &did, &which) {
                     Ok(n) => Answer {
@@ -472,6 +570,7 @@ impl<R: Registry> Handler<R> {
                     Err(e) => refused(op, "ledger", &e.to_string()),
                 };
                 answer.record["account"] = json!(account);
+                answer.record["allowlist"] = json!(commit);
                 answer
             }
             Request::RevokePass { hash } => match self.registry.revoke_pass(now, &hash) {
@@ -493,17 +592,30 @@ pub struct InterfaceLog {
 
 impl InterfaceLog {
     /// Opens the log in the socket's directory, which `bind_interface` has
-    /// made, creating it owner-only.
+    /// made, creating it owner-only. As the use log does (`crate::uselog`),
+    /// it opens without following a link, and refuses anything but a
+    /// regular file, so a link put in its place is refused rather than
+    /// written through, and its target's mode is left alone.
     pub fn open(data: &Path) -> Result<InterfaceLog, String> {
         let path = data.join(PORTER_INTERFACE.socket_dir).join(INTERFACE_LOG);
+        let shown = path.display();
         let file = OpenOptions::new()
             .create(true)
             .append(true)
             .mode(0o600)
+            .custom_flags(nofollow::NOFOLLOW | nofollow::NONBLOCK)
             .open(&path)
-            .map_err(|e| format!("cannot open {}: {e}", path.display()))?;
-        fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600))
-            .map_err(|e| format!("cannot set the mode of {}: {e}", path.display()))?;
+            .map_err(|e| format!("cannot open {shown} (a link there is refused): {e}"))?;
+        let m = file
+            .metadata()
+            .map_err(|e| format!("cannot inspect {shown}: {e}"))?;
+        if !m.is_file() {
+            return Err(format!(
+                "{shown} exists and is not a regular file; move it aside and start again"
+            ));
+        }
+        file.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600))
+            .map_err(|e| format!("cannot set the mode of {shown}: {e}"))?;
         Ok(InterfaceLog {
             file: Mutex::new(file),
         })
@@ -532,19 +644,57 @@ fn unix_now() -> u64 {
 }
 
 /// What every connection shares.
-pub struct Shared {
-    pub handler: Mutex<Handler<Enrolment>>,
+pub struct Shared<R = Enrolment> {
+    pub handler: Mutex<Handler<R>>,
     pub log: InterfaceLog,
     /// The server's own user, read from the socket it bound.
     pub own_uid: u32,
+    /// Connections being served now, against [`MAX_CONNECTIONS`].
+    pub open: AtomicUsize,
+    /// [`MAX_CONNECTIONS`], and [`IDLE_TIMEOUT`], outside tests.
+    pub max_connections: usize,
+    pub idle: Duration,
 }
 
-/// Serves one connection until the porter closes it or the server stops.
-pub async fn serve_connection(
+impl<R: Registry> Shared<R> {
+    /// Shares `handler`, with the fixed limits.
+    pub fn new(handler: Handler<R>, log: InterfaceLog, own_uid: u32) -> Shared<R> {
+        Shared {
+            handler: Mutex::new(handler),
+            log,
+            own_uid,
+            open: AtomicUsize::new(0),
+            max_connections: MAX_CONNECTIONS,
+            idle: IDLE_TIMEOUT,
+        }
+    }
+}
+
+/// Counts a connection as open while it lives.
+struct Slot<'a>(&'a AtomicUsize);
+
+impl Drop for Slot<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Serves one connection until the porter closes it, it idles past the
+/// limit, or the server stops.
+pub async fn serve_connection<R: Registry>(
     stream: UnixStream,
-    shared: Arc<Shared>,
+    shared: Arc<Shared<R>>,
     mut stop: watch::Receiver<bool>,
 ) {
+    if shared.open.fetch_add(1, Ordering::SeqCst) >= shared.max_connections {
+        shared.open.fetch_sub(1, Ordering::SeqCst);
+        shared.log.write(json!({
+            "event": "refused-connection",
+            "detail": format!("{} connections are open already", shared.max_connections),
+        }));
+        return;
+    }
+    let _slot = Slot(&shared.open);
     // Only the server's own user, or the superuser (M11: "owned by the
     // server's user. The porter runs as that user").
     match stream.peer_cred() {
@@ -571,11 +721,15 @@ pub async fn serve_connection(
         let read = tokio::select! {
             biased;
             () = stopping(&mut stop) => break,
-            read = limited.read_until(b'\n', &mut buf) => read,
+            read = tokio::time::timeout(shared.idle, limited.read_until(b'\n', &mut buf)) => read,
         };
         match read {
-            Ok(0) | Err(_) => break,
-            Ok(_) => {}
+            Err(_) => {
+                shared.log.write(json!({ "event": "closed-idle" }));
+                break;
+            }
+            Ok(Ok(0) | Err(_)) => break,
+            Ok(Ok(_)) => {}
         }
         let started = tokio::time::Instant::now();
         let too_long = buf.len() > MAX_REQUEST;
@@ -596,11 +750,13 @@ pub async fn serve_connection(
             .await;
             match carried {
                 Ok(Ok(answer)) => answer,
-                _ => refused(
-                    None,
-                    "failed",
-                    "the server could not carry the request out, and changed nothing; it refuses every request until it is restarted",
-                ),
+                _ => {
+                    let mut a = refused(None, "failed", FAILED);
+                    a.record["detail"] = json!(
+                        "a request panicked; the interface refuses every request until the server is restarted"
+                    );
+                    a
+                }
             }
         };
         shared.log.write(answer.record.clone());

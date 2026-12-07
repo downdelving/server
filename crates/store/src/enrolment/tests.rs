@@ -300,12 +300,12 @@ fn a_hash_already_known_is_refused_and_writes_nothing() {
     e.admit(1_000, DID_A, Some("1"), "1", &hash(1)).unwrap();
     assert!(matches!(
         e.admit(1_100, DID_B, Some("1"), "1", &hash(1)),
-        Err(AdmitError::Invalid(_))
+        Err(AdmitError::Known)
     ));
     e.revoke_pass(1_200, &hash(1)).unwrap();
     assert!(matches!(
         e.admit(1_300, DID_A, Some("1"), "1", &hash(1)),
-        Err(AdmitError::Invalid(_))
+        Err(AdmitError::Known)
     ));
     // One enrolment and one revocation, and nothing for B.
     assert_eq!(d.entries().len(), 2);

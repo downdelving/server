@@ -25,7 +25,11 @@
 //! it cannot be shown whole, or its records cannot be read with certainty,
 //! the server exits non-zero with nothing listening (A6; server issues #12
 //! and #14). Only the porter's interface writes to it so far, and the
-//! interface needs it.
+//! interface needs it. The ledger is one chained file with one writer,
+//! held by the interface's `Enrolment` behind its lock; when the world loop
+//! comes to write P32's other records (deaths, crossings, redactions), either
+//! the loop owns the ledger and the interface goes through it, or both take
+//! one lock (RFD 0006 A1). That is for the step that adds those records.
 
 use std::fs;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
@@ -219,11 +223,11 @@ async fn listen(
             let own_uid = fs::metadata(&path)
                 .map(|m| std::os::unix::fs::MetadataExt::uid(&m))
                 .map_err(|e| format!("cannot inspect {}: {e}", path.display()))?;
-            let shared = Arc::new(Shared {
-                handler: std::sync::Mutex::new(Handler::new(p.enrolment, data_dir, &p.terms)),
-                log: InterfaceLog::open(data_dir)?,
+            let shared = Arc::new(Shared::new(
+                Handler::new(p.enrolment, data_dir, &p.terms),
+                InterfaceLog::open(data_dir)?,
                 own_uid,
-            });
+            ));
             say(format!(
                 "the porter's interface is on, at {}, terms version {}",
                 path.display(),

@@ -139,8 +139,12 @@ pub struct Admitted {
 #[derive(Debug)]
 pub enum AdmitError {
     /// The request is not one this server takes: a DID that is not a
-    /// `did:plc`, a hash not in its form, or a hash already known.
+    /// `did:plc`, or a hash not in its form.
     Invalid(&'static str),
+    /// A pass with this hash is already known, live or revoked. The
+    /// interface does not tell its caller so: it answers as it does when it
+    /// cannot carry a request out (see `crates/downdelving/src/interface.rs`).
+    Known,
     /// The acceptance is not of the version in force, or there is none on a
     /// first enrolment.
     Terms,
@@ -152,6 +156,7 @@ impl fmt::Display for AdmitError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             AdmitError::Invalid(why) => write!(f, "invalid: {why}"),
+            AdmitError::Known => f.write_str("a pass with this hash is already known"),
             AdmitError::Terms => f.write_str(
                 "terms: the acceptance is not of the version in force, or a first enrolment has none",
             ),
@@ -283,9 +288,7 @@ impl Enrolment {
             return Err(AdmitError::Invalid("not a pass hash"));
         }
         if self.passes.knows(hash) {
-            return Err(AdmitError::Invalid(
-                "a pass with this hash was issued before",
-            ));
+            return Err(AdmitError::Known);
         }
         let existing = self.accounts.get(did).cloned();
         let terms = match (accepted, &existing) {
