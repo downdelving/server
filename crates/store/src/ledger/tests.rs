@@ -133,6 +133,20 @@ impl Sink for CannotCut {
     }
 }
 
+/// A copy that takes the bytes, fails its sync, and then cannot be cut back:
+/// a failing device, whose truncate fails with it (issue #12).
+struct WritesThenCannotCut(File);
+
+impl Sink for WritesThenCannotCut {
+    fn append(&mut self, line: &[u8]) -> io::Result<()> {
+        self.0.write_all(line)?;
+        Err(io::Error::other("sync failed"))
+    }
+    fn truncate(&mut self, _len: u64) -> io::Result<()> {
+        Err(io::Error::other("device gone"))
+    }
+}
+
 fn appender(path: &Path) -> File {
     fs::OpenOptions::new().append(true).open(path).unwrap()
 }
@@ -375,6 +389,40 @@ fn a_refused_entry_that_cannot_be_cut_back_says_so() {
     opened.ledger.set_sink(1, Box::new(Failing));
     let err = opened.ledger.append(1, enrolment(0)).unwrap_err();
     assert!(err.0.contains("may be replayed"), "{err}");
+}
+
+#[test]
+fn a_refused_entry_left_in_the_second_copy_is_replayed_and_said() {
+    // The residual's likelier half (issue #12): the second copy takes the
+    // line, fails its sync and cannot be cut back; the data directory's copy
+    // is cut back. At the next start the data directory's copy is one behind
+    // and is caught up, so the refused entry takes effect. The note must not
+    // blame a crash between the two writes, which never leaves the data
+    // directory's copy behind.
+    let d = dir("refused-second-stuck");
+    {
+        let mut opened = d.open().unwrap();
+        opened.ledger.append(1, enrolment(0)).unwrap();
+        opened
+            .ledger
+            .set_sink(1, Box::new(WritesThenCannotCut(appender(&d.second()))));
+        let err = opened.ledger.append(2, enrolment(1)).unwrap_err();
+        assert!(err.0.contains("second copy could not be cut back"), "{err}");
+        assert!(err.0.contains("may be replayed"), "{err}");
+    }
+    assert_eq!(lines(&d.primary()).len(), 1);
+    assert_eq!(lines(&d.second()).len(), 2);
+    let opened = d.open().unwrap();
+    assert_eq!(opened.entries.len(), 2);
+    assert_eq!(lines(&d.primary()), lines(&d.second()));
+    let note = opened
+        .notes
+        .iter()
+        .find(|n| n.contains("data directory's copy was one entry behind"))
+        .expect("a note on the catch-up");
+    assert!(!note.contains("left by a crash between"), "{note}");
+    assert!(note.contains("lost its last entry"), "{note}");
+    assert!(note.contains("could not be cut back"), "{note}");
 }
 
 #[test]
