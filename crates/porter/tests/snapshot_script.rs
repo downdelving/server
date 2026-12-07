@@ -150,16 +150,29 @@ impl World {
         String::from_utf8(out.stdout).unwrap().trim().to_string()
     }
 
+    /// Runs the script on this world's checkout, with `--any-origin`: its
+    /// origin is a path, not downdelving/rfd.
     fn run(&self, terms: &[&str]) -> Output {
+        self.run_with(&self.rfd(), terms, true, &[])
+    }
+
+    fn run_with(
+        &self,
+        rfd: &Path,
+        terms: &[&str],
+        any_origin: bool,
+        env: &[(&str, &Path)],
+    ) -> Output {
         let mut cmd = Command::new(script());
-        cmd.arg("--rfd")
-            .arg(self.rfd())
-            .arg("--data")
-            .arg(self.data())
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", "/dev/null");
+        cmd.arg("--rfd").arg(rfd).arg("--data").arg(self.data());
+        if any_origin {
+            cmd.arg("--any-origin");
+        }
         for t in terms {
             cmd.args(["--terms", t]);
+        }
+        for (k, v) in env {
+            cmd.env(k, v);
         }
         let out = cmd.output().unwrap();
         let said = format!(
@@ -301,39 +314,197 @@ fn a_failed_fetch_writes_nothing() {
     assert_eq!(w.entries(), entries);
 }
 
-#[test]
-fn what_cannot_be_snapshotted_leaves_current_as_it_was() {
-    let w = World::new("refuse");
-    w.snap();
-    let (before, entries) = (w.current(), w.entries());
+/// Asserts that a run closed: it failed, said that `current` is removed,
+/// and both `current` and the porter's reader refuse.
+fn closed(w: &World, out: &Output) {
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{said}");
+    assert!(said.contains("`current` is removed"), "{said}");
+    assert!(!w.dir().join(CURRENT).exists());
+    assert!(snapshot::read(&w.data(), "1", now()).is_err());
+}
 
-    // No terms file for a version asked for.
-    assert!(!w.run(&["1", "2"]).status.success());
-    // Not a terms version, or none at all.
-    assert!(!w.run(&["one"]).status.success());
-    assert!(!w.run(&[]).status.success());
-    // A terms version found twice.
-    w.commit(
-        Some(&allowlist_with(&[DID])),
-        &[("rfd/0099-later/terms-1.md", "Another.\n")],
-    );
-    assert!(!w.run(&["1"]).status.success());
-    // No allowlist in rfd at all.
-    fs::remove_file(w.up().join("rfd/0099-later/terms-1.md")).unwrap();
-    w.commit(None, &[]);
-    let out = w.run(&["1"]);
-    assert!(!out.status.success());
-    assert!(String::from_utf8_lossy(&out.stderr).contains("registry/allowlist.toml"));
-    // An allowlist that is not UTF-8.
-    fs::create_dir_all(w.up().join("registry")).unwrap();
-    fs::write(w.up().join("registry/allowlist.toml"), [0xff, 0xfe]).unwrap();
-    git(&w.up(), &["add", "-A"]);
-    git(&w.up(), &["commit", "-q", "-m", "bad"]);
-    assert!(!w.run(&["1"]).status.success());
-
+/// Asserts that a run changed nothing: it failed, said so, and the snapshot
+/// in force is the one before.
+fn unchanged(w: &World, out: &Output, before: &Path, entries: &[String]) {
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{said}");
+    assert!(said.contains("unchanged"), "{said}");
     assert_eq!(w.current(), before);
     assert_eq!(w.entries(), entries);
     assert!(snapshot::read(&w.data(), "1", now()).unwrap().backs(DID));
+}
+
+#[test]
+fn refusals_before_the_fetch_change_nothing() {
+    let w = World::new("before");
+    w.snap();
+    let (before, entries) = (w.current(), w.entries());
+    // Not a terms version, or none at all.
+    unchanged(&w, &w.run(&["one"]), &before, &entries);
+    unchanged(&w, &w.run(&[]), &before, &entries);
+    // `--rfd` not the top of a checkout.
+    fs::create_dir_all(w.rfd().join("sub")).unwrap();
+    let out = w.run_with(&w.rfd().join("sub"), &["1"], true, &[]);
+    unchanged(&w, &out, &before, &entries);
+}
+
+/// The reviewer's third reproduction on #28: an origin that is a local
+/// mirror, made before a removal, is refused unless `--any-origin` is given,
+/// so it cannot renew the fetch time on stale state.
+#[test]
+fn an_origin_that_is_not_downdelving_rfd_over_https_is_refused() {
+    let w = World::new("origin");
+    w.snap();
+    let (before, entries) = (w.current(), w.entries());
+    let out = w.run_with(&w.rfd(), &["1"], false, &[]);
+    unchanged(&w, &out, &before, &entries);
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("not https://github.com/downdelving/rfd")
+    );
+    // A fork, or the right repository over SSH: refused before any fetch.
+    for url in [
+        "https://github.com/someone/rfd",
+        "git@github.com:downdelving/rfd.git",
+        "http://github.com/downdelving/rfd",
+    ] {
+        git(&w.rfd(), &["remote", "set-url", "origin", url]);
+        let out = w.run_with(&w.rfd(), &["1"], false, &[]);
+        unchanged(&w, &out, &before, &entries);
+    }
+}
+
+/// git runs without the caller's `GIT_*` variables: a `GIT_DIR` naming
+/// another repository does not change what is read.
+#[test]
+fn the_callers_git_environment_is_ignored() {
+    let w = World::new("gitenv");
+    let other = w.s.0.join("other");
+    fs::create_dir_all(&other).unwrap();
+    git(&other, &["init", "-q", "-b", "main"]);
+    git(&other, &["commit", "-q", "--allow-empty", "-m", "other"]);
+    let out = w.run_with(
+        &w.rfd(),
+        &["1"],
+        true,
+        &[("GIT_DIR", &other.join(".git")), ("GIT_WORK_TREE", &other)],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let snap = snapshot::read(&w.data(), "1", now()).unwrap();
+    assert_eq!(snap.commit, w.head());
+    assert!(snap.backs(DID));
+}
+
+/// The reviewer's first reproduction on #28: upstream deletes the
+/// allowlist, which is one way to remove its last entry. The fetch
+/// succeeds; the earlier snapshot must not go on backing the DID.
+#[test]
+fn deleting_the_allowlist_upstream_closes() {
+    let w = World::new("deleted");
+    w.snap();
+    w.commit(None, &[]);
+    let out = w.run(&["1"]);
+    closed(&w, &out);
+    assert!(String::from_utf8_lossy(&out.stderr).contains("registry/allowlist.toml"));
+    // A later good state opens again.
+    w.commit(Some(&allowlist_with(&[OTHER])), &[]);
+    w.snap();
+    let snap = snapshot::read(&w.data(), "1", now()).unwrap();
+    assert!(!snap.backs(DID) && snap.backs(OTHER));
+}
+
+/// The reviewer's second reproduction on #28: a removal whose commit also
+/// moves or duplicates a terms file. The removed DID must not stay backed.
+#[test]
+fn a_removal_that_also_breaks_the_terms_closes() {
+    let w = World::new("removebreak");
+    w.snap();
+    // Duplicated.
+    w.commit(
+        Some(&allowlist_with(&[OTHER])),
+        &[("rfd/0099-later/terms-1.md", TERMS_TEXT)],
+    );
+    closed(&w, &w.run(&["1"]));
+    // Moved out of any RFD's directory.
+    fs::remove_file(w.up().join("rfd/0099-later/terms-1.md")).unwrap();
+    fs::rename(w.up().join(TERMS), w.up().join("terms-1.md")).unwrap();
+    w.commit(Some(&allowlist_with(&[OTHER])), &[]);
+    closed(&w, &w.run(&["1"]));
+}
+
+#[test]
+fn what_cannot_be_snapshotted_after_a_fetch_closes() {
+    let w = World::new("closes");
+    // What is wrong, how to make it so upstream, and the terms asked for.
+    type Case<'a> = (&'a str, Box<dyn Fn(&World)>, Vec<&'a str>);
+    let cases: Vec<Case> = vec![
+        (
+            "no terms file for a version asked for",
+            Box::new(|_| {}),
+            vec!["1", "2"],
+        ),
+        (
+            "an empty terms file",
+            Box::new(|w| w.commit(Some(&allowlist_with(&[DID])), &[(TERMS, " \n")])),
+            vec!["1"],
+        ),
+        (
+            "an allowlist that does not parse",
+            Box::new(|w| w.commit(Some("[[entry]\n"), &[])),
+            vec!["1"],
+        ),
+        (
+            "an allowlist with a key format 1 does not name",
+            Box::new(|w| w.commit(Some(&format!("{}extra = 1\n", allowlist_with(&[DID]))), &[])),
+            vec!["1"],
+        ),
+        (
+            "an entry that is not a did:plc",
+            Box::new(|w| w.commit(Some(&allowlist_with(&["did:web:example.com"])), &[])),
+            vec!["1"],
+        ),
+        (
+            "an allowlist that is not UTF-8",
+            Box::new(|w| {
+                fs::write(w.up().join("registry/allowlist.toml"), [0xff, 0xfe]).unwrap();
+                git(&w.up(), &["add", "-A"]);
+                git(&w.up(), &["commit", "-q", "-m", "bad"]);
+            }),
+            vec!["1"],
+        ),
+        (
+            "an allowlist that is a link in the tree",
+            Box::new(|w| {
+                let reg = w.up().join("registry/allowlist.toml");
+                fs::write(w.up().join("registry/real.toml"), allowlist_with(&[DID])).unwrap();
+                fs::remove_file(&reg).unwrap();
+                symlink("real.toml", &reg).unwrap();
+                git(&w.up(), &["add", "-A"]);
+                git(&w.up(), &["commit", "-q", "-m", "link"]);
+            }),
+            vec!["1"],
+        ),
+    ];
+    for (what, break_it, terms) in cases {
+        // From a good state each time.
+        let _ = fs::remove_file(w.up().join("registry/real.toml"));
+        let _ = fs::remove_file(w.up().join("registry/allowlist.toml"));
+        w.commit(Some(&allowlist_with(&[DID])), &[(TERMS, TERMS_TEXT)]);
+        w.snap();
+        assert!(
+            snapshot::read(&w.data(), "1", now()).unwrap().backs(DID),
+            "{what}"
+        );
+        break_it(&w);
+        let out = w.run(&terms);
+        let said = String::from_utf8_lossy(&out.stderr).to_string();
+        assert!(!said.contains("example.com"), "{what}: {said}");
+        closed(&w, &out);
+    }
 }
 
 #[test]

@@ -300,3 +300,19 @@ fn a_fifo_in_place_of_a_file_is_refused_without_blocking() {
     );
     assert!(refused(&d.0).contains("not a regular file"));
 }
+
+/// The fixtures shared with the server's reader (`cases.rs`): this reader
+/// makes of each what the case says, as the server's must.
+#[test]
+fn the_shared_cases() {
+    let d = data("cases");
+    let now = 1_765_000_000;
+    for case in super::cases::cases() {
+        super::cases::write(&d.0, &case, now, &sha256_hex);
+        let got = match read(&d.0, "1", now) {
+            Ok(snap) => super::cases::Want::Backs(snap.backs(super::cases::DID)),
+            Err(_) => super::cases::Want::Refused,
+        };
+        assert_eq!(got, case.want, "{}", case.name);
+    }
+}

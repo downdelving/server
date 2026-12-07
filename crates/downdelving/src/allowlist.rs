@@ -354,6 +354,13 @@ pub fn read(data: &Path, terms: &str, now: u64) -> Result<Snapshot, String> {
     })
 }
 
+// The fixtures shared with the porter's copy of this reader, which it keeps
+// because it links neither the store nor the server (RFD 0019 M6): both
+// readers must make the same of each.
+#[cfg(test)]
+#[path = "../../porter/src/snapshot/cases.rs"]
+mod cases;
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -419,6 +426,25 @@ pub(crate) mod tests {
         let _ = fs::remove_dir_all(&d);
         fs::create_dir_all(&d).unwrap();
         Data(d)
+    }
+
+    /// The fixtures shared with the porter's reader: this reader makes of
+    /// each what the case says, as the porter's must. `pass_hash` hashes a
+    /// string; a case's bytes that are not UTF-8 are refused before any
+    /// hash is compared, so the lossy form never matters.
+    #[test]
+    fn the_shared_cases() {
+        let d = data("cases");
+        for case in super::cases::cases() {
+            super::cases::write(&d.0, &case, NOW, &|b: &[u8]| {
+                pass_hash(&String::from_utf8_lossy(b))
+            });
+            let got = match read(&d.0, "1", NOW) {
+                Ok(snap) => super::cases::Want::Backs(snap.backs(super::cases::DID)),
+                Err(_) => super::cases::Want::Refused,
+            };
+            assert_eq!(got, case.want, "{}", case.name);
+        }
     }
 
     fn refused(d: &Path) -> String {
@@ -663,7 +689,7 @@ pub(crate) mod tests {
             .arg(d.0.join("rfd"))
             .arg("--data")
             .arg(&data_dir)
-            .args(["--terms", "1"])
+            .args(["--terms", "1", "--any-origin"])
             .output()
             .unwrap();
         assert!(

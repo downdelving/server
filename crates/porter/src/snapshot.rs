@@ -321,4 +321,6 @@ pub fn read(data: &Path, terms: &str, now: u64) -> Result<Snapshot, String> {
 }
 
 #[cfg(test)]
+mod cases;
+#[cfg(test)]
 mod tests;
