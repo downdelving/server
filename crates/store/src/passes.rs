@@ -22,10 +22,15 @@
 //! by timing does not lead back to the pass.
 //!
 //! *Revocation* writes a revocation record to the ledger, then applies it.
-//! Only a live pass is revoked: an unknown, expired or already revoked hash
-//! writes nothing, so that `revoke-pass`, which "replies the same either way"
-//! (M11), cannot be used to fill the permanent ledger. A hash once revoked
-//! is refused however the ledger orders its records.
+//! Any known pass not already revoked is revoked, expired ones included:
+//! expiry is by the server's clock, which may be wrong (P22), and a pass
+//! that looks expired to a clock running fast is live again once the clock
+//! is put right, so a found pass is revoked whatever the clock says (G4).
+//! This reads M11's "Revokes it if live" as "unless already dead for good".
+//! An unknown or already revoked hash writes nothing, so that `revoke-pass`,
+//! which "replies the same either way" (M11), cannot be used to fill the
+//! permanent ledger: every revocation written names a real pass record. A
+//! hash once revoked is refused however the ledger orders its records.
 //!
 //! *A revocation the ledger refuses is honoured in memory until restart.*
 //! The reviewer of server #10 suggested this; this step adopts it, having
@@ -47,15 +52,37 @@
 //!   passes, and a revocation the ledger refused never became one. After a
 //!   restart the pass is live again, as the record says, and the revocation
 //!   has to be repeated; the error says so, and [`PassTable::unrecorded`]
-//!   counts what would be lost, for the operator's log.
+//!   counts what would be lost, for the operator's log. In the ledger's one
+//!   residual, a refused entry that could not be cut back from a copy, the
+//!   revocation may instead take effect at the next start; the error then
+//!   says that, and that repeating it is still safe
+//!   ([`Ledger::refused_entry_may_remain`]).
 //!
-//! *A ledger the table cannot read keeps the server shut* (A6, M4): a pass
-//! or revocation naming a hash function other than [`PASS_HASH_FN`], a hash
-//! not in its form, or two pass records with one hash, whose owner the table
-//! could not tell. The ledger checks none of these values (see
-//! [`Record`]); this server never writes such records, so one means the
-//! ledger is not what this server wrote. As with the ledger's own errors, no
-//! error here quotes a record's contents.
+//! *A ledger the table cannot read keeps the server shut* (A6, M4). The
+//! ledger checks no record's values (see [`Record`]), so the table does, at
+//! replay. Its rule: it refuses a record whose effect it cannot be sure of
+//! in the safe direction, and accepts one that this server would not write
+//! but that can only refuse a pass. Refused, so the server stays shut:
+//!
+//! - a pass or revocation naming a hash function other than
+//!   [`PASS_HASH_FN`], or a hash not in its form. A revocation in either
+//!   could never match the pass it was meant for, so taking it in would
+//!   leave that pass live; a pass record in either is held to the same
+//!   reading, since both sides of a hash must be read alike;
+//! - two pass records with one hash, whose owner the table could not tell:
+//!   a session could be given the wrong account.
+//!
+//! Accepted, because each only refuses or is dead data, and shutting the
+//! server for it would trade a harmless oddity for an outage:
+//!
+//! - a revocation of a hash no pass record has, or not yet has: it refuses
+//!   that hash and nothing else (a 256-bit hash names no other pass);
+//! - a revocation repeated: revoking twice is revoking once;
+//! - a pass whose expiry is at or before its entry's time: it is refused as
+//!   expired at every lookup, whatever the clock says.
+//!
+//! As with the ledger's own errors, no error here quotes a record's
+//! contents, and no `Debug` here prints a hash or account.
 //!
 //! This step adds no door, interface, command or listener (RFD 0011). The
 //! interface's operations (M11, step 3) and the world process's revocation
@@ -82,7 +109,7 @@ fn well_formed(hash: &str) -> bool {
 }
 
 /// A pass record, as the table holds it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 struct Issued {
     account: String,
     terms: String,
@@ -100,7 +127,9 @@ pub enum Lookup {
 }
 
 /// A live pass's record (RFD 0008 I4, I14): what a session opened with it
-/// carries, and dies with.
+/// carries, and dies with. It holds no hash. Its `Debug` shows the account
+/// identifier, which public records name (RFD 0008 I1) and the interface's
+/// log holds (M7).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LivePass {
     /// The account it proves.
@@ -127,14 +156,15 @@ pub enum Refusal {
 /// What a revocation did, when it did not fail.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Revoked {
-    /// The pass was live; its revocation is in the ledger.
+    /// The pass was known and not revoked; its revocation is in the ledger.
     Recorded,
-    /// The hash names no live pass; nothing was written.
-    NotLive,
+    /// The hash names no pass, or one already revoked; nothing was written.
+    Unchanged,
 }
 
-/// The live-pass table: every pass record and revocation, replayed.
-#[derive(Debug, Default)]
+/// The live-pass table: every pass record and revocation, replayed. Its
+/// `Debug` shows counts only, never a hash or account.
+#[derive(Default)]
 pub struct PassTable {
     /// Pass records by hash.
     passes: HashMap<String, Issued>,
@@ -143,6 +173,16 @@ pub struct PassTable {
     /// Hashes whose revocation the ledger refused, refused in memory until
     /// the server restarts (see the module's documentation).
     held: HashSet<String>,
+}
+
+impl std::fmt::Debug for PassTable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PassTable")
+            .field("passes", &self.passes.len())
+            .field("revoked", &self.revoked.len())
+            .field("unrecorded", &self.held.len())
+            .finish()
+    }
 }
 
 impl PassTable {
@@ -233,7 +273,11 @@ impl PassTable {
         }
         match self.passes.get(hash) {
             None => Lookup::Refused(Refusal::Unknown),
-            Some(p) if now >= p.expires => Lookup::Refused(Refusal::Expired),
+            // A record that expires at or before its issue is expired
+            // whatever the clock says (see the module's documentation).
+            Some(p) if now >= p.expires || p.expires <= p.issued => {
+                Lookup::Refused(Refusal::Expired)
+            }
             Some(p) => Lookup::Live(LivePass {
                 account: p.account.clone(),
                 terms: p.terms.clone(),
@@ -243,23 +287,24 @@ impl PassTable {
         }
     }
 
-    /// Revokes the pass whose hash is `hash`, if it is live at `time`, by
-    /// writing a revocation to `ledger` at `time` and applying it.
+    /// Revokes the pass whose hash is `hash`, if a pass record has it and it
+    /// is not already revoked, expired or not, by writing a revocation to
+    /// `ledger` at `time` and applying it.
     ///
     /// An error means the ledger refused the revocation. The pass is then
-    /// refused in memory until the server restarts, and live again after,
-    /// so the caller says the revocation was not recorded and must be
-    /// repeated after a restart (see the module's documentation). The error
-    /// holds no hash.
+    /// refused in memory until the server restarts. After it, the pass is
+    /// live again, unless the refused entry was left in a copy and replayed;
+    /// the error says which, and in both the caller repeats the revocation
+    /// after the restart, which is safe either way (see the module's
+    /// documentation). The error holds no hash.
     pub fn revoke(
         &mut self,
         ledger: &mut Ledger,
         time: u64,
         hash: &str,
     ) -> Result<Revoked, LedgerError> {
-        let held = self.held.contains(hash);
-        if !held && !matches!(self.lookup_hash(hash, time), Lookup::Live(_)) {
-            return Ok(Revoked::NotLive);
+        if !self.passes.contains_key(hash) || self.revoked.contains(hash) {
+            return Ok(Revoked::Unchanged);
         }
         let record = Record::Revocation {
             hash_fn: PASS_HASH_FN.to_string(),
@@ -272,8 +317,13 @@ impl PassTable {
             }
             Err(LedgerError(why)) => {
                 self.held.insert(hash.to_string());
+                let after = if ledger.refused_entry_may_remain() {
+                    "after it, the refused revocation may take effect or the pass may be live again"
+                } else {
+                    "after it, the pass is live again"
+                };
                 Err(LedgerError(format!(
-                    "a revocation was refused ({why}); the pass is refused until the server restarts, and live again after, so the revocation must be repeated then"
+                    "a revocation was refused ({why}); the pass is refused until the server restarts; {after}; repeat the revocation after the restart"
                 )))
             }
         }

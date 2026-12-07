@@ -155,7 +155,10 @@ fn err<T>(why: impl Into<String>) -> Result<T, LedgerError> {
 /// identifiers (RFD 0008 I1); hashes are a pass's SHA-256 in lowercase hex;
 /// terms versions are as `AGENTS.md` names them, such as `"1"`. The ledger
 /// checks none of these values: the caller does, before writing.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// Its `Debug` shows the kind only, never a DID, account or hash, so that
+/// `{:?}` in a log cannot leak one (RFD 0012 W21; RFD 0019 M7, M11).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum Record {
     /// An account bound to a DID, at its first enrolment (RFD 0008 I2, I6
@@ -179,7 +182,19 @@ pub enum Record {
     Revocation { hash_fn: String, hash: String },
 }
 
-/// One entry: records written together, with their place in the chain.
+impl fmt::Debug for Record {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Record::Binding { .. } => "Binding { .. }",
+            Record::Acceptance { .. } => "Acceptance { .. }",
+            Record::Pass { .. } => "Pass { .. }",
+            Record::Revocation { .. } => "Revocation { .. }",
+        })
+    }
+}
+
+/// One entry: records written together, with their place in the chain. Its
+/// `Debug` shows the records' kinds only (see [`Record`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Entry {
@@ -291,6 +306,9 @@ pub struct Ledger {
     bytes: u64,
     /// Why the ledger refuses every write, once a write has failed.
     broken: Option<String>,
+    /// Whether the last append was refused and could not be cut back from
+    /// some copy, so that its entry may be replayed at the next start.
+    left: bool,
 }
 
 /// An opened ledger, with every entry for the caller to replay.
@@ -313,6 +331,7 @@ impl Ledger {
     /// replayed (see the module's documentation for the one residual). The
     /// ledger then refuses every write until the server is restarted.
     pub fn append(&mut self, time: u64, records: Vec<Record>) -> Result<Entry, LedgerError> {
+        self.left = false;
         if let Some(why) = &self.broken {
             return err(format!(
                 "the ledger refuses every write until the server is restarted: {why}"
@@ -338,6 +357,7 @@ impl Ledger {
                 // and those written before it.
                 for (copy, name) in self.copies[..=i].iter_mut().zip(NAMES) {
                     if let Err(e) = copy.truncate(self.bytes) {
+                        self.left = true;
                         why.push_str(&format!(
                             "; and {name} could not be cut back ({e}), so the refused entry may be replayed at the next start"
                         ));
@@ -351,6 +371,13 @@ impl Ledger {
         self.last_sum.clone_from(&entry.sum);
         self.bytes += text.len() as u64;
         Ok(entry)
+    }
+
+    /// Whether the last append was refused and its entry could not be cut
+    /// back from every copy, so that the next start may replay it (the
+    /// module's residual). False after any other append, refused or not.
+    pub fn refused_entry_may_remain(&self) -> bool {
+        self.left
     }
 
     /// The number of entries.
@@ -670,6 +697,7 @@ fn open_inner(primary: &Path, second: &Path, devices: bool) -> Result<Opened, Le
         last_sum: entries.last().map_or(GENESIS, |e| &e.sum).to_string(),
         bytes,
         broken: None,
+        left: false,
     };
     Ok(Opened {
         ledger,

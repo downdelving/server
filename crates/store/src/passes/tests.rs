@@ -219,31 +219,50 @@ fn a_revocation_is_honoured_wherever_it_falls_in_the_ledger() {
 // --- Revoking ---------------------------------------------------------------
 
 #[test]
-fn only_a_live_pass_is_revoked_and_nothing_else_is_written() {
-    // `revoke-pass` "Revokes it if live. Replies the same either way" (M11):
-    // an unknown, expired or already revoked hash writes nothing, so a
-    // stranger cannot fill the permanent ledger with revocations.
-    let d = dir("not-live");
+fn an_unknown_or_already_revoked_hash_writes_nothing() {
+    // `revoke-pass` "Replies the same either way" (M11): a hash that names
+    // no pass, or one already revoked, writes nothing, so a stranger cannot
+    // fill the permanent ledger with revocations.
+    let d = dir("unchanged");
     let (mut opened, mut table) = d.start();
     issue(&mut opened, &mut table, 1, 100, 1_000);
-    issue(&mut opened, &mut table, 2, 100, 150);
     table
         .revoke(&mut opened.ledger, 200, &pass_hash(&pass(1)))
         .unwrap();
     let before = opened.ledger.len();
     for hash in [
         pass_hash(&pass(1)), // already revoked
-        pass_hash(&pass(2)), // expired at 150
         pass_hash(&pass(3)), // unknown
         "not a hash".into(),
     ] {
         assert_eq!(
             table.revoke(&mut opened.ledger, 200, &hash),
-            Ok(Revoked::NotLive),
+            Ok(Revoked::Unchanged),
             "{hash}"
         );
     }
     assert_eq!(opened.ledger.len(), before);
+}
+
+#[test]
+fn an_expired_pass_is_still_revoked() {
+    // A clock running fast makes a found pass look expired; once the clock
+    // is put right it would be live again, unrevoked (P22, G4).
+    let d = dir("expired-revoked");
+    {
+        let (mut opened, mut table) = d.start();
+        issue(&mut opened, &mut table, 1, 100, 1_000);
+        assert_eq!(
+            table.revoke(&mut opened.ledger, 5_000, &pass_hash(&pass(1))),
+            Ok(Revoked::Recorded)
+        );
+    }
+    let (_opened, table) = d.start();
+    // The clock put back: still refused, as revoked.
+    assert_eq!(
+        table.lookup(&pass(1), 300),
+        Lookup::Refused(Refusal::Revoked)
+    );
 }
 
 #[test]
@@ -262,6 +281,8 @@ fn a_revocation_the_ledger_refuses_is_honoured_until_restart() {
             .unwrap_err();
         assert!(err.0.contains("refused"), "{err}");
         assert!(err.0.contains("until the server restarts"), "{err}");
+        assert!(err.0.contains("the pass is live again"), "{err}");
+        assert!(!err.0.contains("may take effect"), "{err}");
         assert!(!err.0.contains(&pass_hash(&pass(1))), "{err}");
         assert_eq!(
             table.lookup(&pass(1), 300),
@@ -279,6 +300,56 @@ fn a_revocation_the_ledger_refuses_is_honoured_until_restart() {
     let (_opened, table) = d.start();
     assert!(matches!(table.lookup(&pass(1), 300), Lookup::Live(_)));
     assert_eq!(table.unrecorded(), 0);
+}
+
+/// A copy that takes the line, fails its sync and cannot be cut back: the
+/// ledger's residual.
+struct WritesThenCannotCut(std::fs::File);
+
+impl Sink for WritesThenCannotCut {
+    fn append(&mut self, line: &[u8]) -> io::Result<()> {
+        use std::io::Write;
+        self.0.write_all(line)?;
+        Err(io::Error::other("sync failed"))
+    }
+    fn truncate(&mut self, _len: u64) -> io::Result<()> {
+        Err(io::Error::other("device gone"))
+    }
+}
+
+#[test]
+fn a_refused_revocation_left_in_a_copy_says_it_may_take_effect() {
+    // The ledger's residual: the second copy keeps the refused revocation,
+    // and the next start replays it. The error must not promise the pass is
+    // live again, and repeating it after the restart writes nothing more.
+    let d = dir("held-left");
+    {
+        let (mut opened, mut table) = d.start();
+        issue(&mut opened, &mut table, 1, 100, 1_000);
+        let second = std::fs::OpenOptions::new()
+            .append(true)
+            .open(d.0.join("second/ledger"))
+            .unwrap();
+        opened
+            .ledger
+            .set_sink(1, Box::new(WritesThenCannotCut(second)));
+        let err = table
+            .revoke(&mut opened.ledger, 200, &pass_hash(&pass(1)))
+            .unwrap_err();
+        assert!(err.0.contains("may take effect"), "{err}");
+        assert!(!err.0.contains("the pass is live again"), "{err}");
+        assert!(err.0.contains("repeat the revocation"), "{err}");
+        assert!(!err.0.contains(&pass_hash(&pass(1))), "{err}");
+    }
+    let (mut opened, mut table) = d.start();
+    assert_eq!(
+        table.lookup(&pass(1), 300),
+        Lookup::Refused(Refusal::Revoked)
+    );
+    assert_eq!(
+        table.revoke(&mut opened.ledger, 300, &pass_hash(&pass(1))),
+        Ok(Revoked::Unchanged)
+    );
 }
 
 #[test]
@@ -316,7 +387,10 @@ fn replay_err(tag: &str, records: Vec<Vec<Record>>) -> LedgerError {
     }
     drop(opened);
     let opened = open_copies(&d.0.join("data/ledger"), &d.0.join("second/ledger")).unwrap();
-    PassTable::replay(&opened.entries).expect_err("replay must refuse")
+    match PassTable::replay(&opened.entries) {
+        Ok(_) => panic!("replay must refuse"),
+        Err(e) => e,
+    }
 }
 
 #[test]
@@ -410,4 +484,87 @@ fn bindings_and_acceptances_are_not_the_table_s() {
     }
     let (_opened, table) = d.start();
     assert!(matches!(table.lookup(&pass(1), 300), Lookup::Live(_)));
+}
+
+#[test]
+fn an_entry_the_table_refuses_changes_nothing() {
+    // A good pass and an unreadable revocation in one entry: neither is
+    // taken in.
+    let d = dir("atomic");
+    let (mut opened, mut table) = d.start();
+    let entry = opened
+        .ledger
+        .append(
+            100,
+            vec![
+                pass_record(1, 1_000),
+                Record::Revocation {
+                    hash_fn: "md5".into(),
+                    hash: pass_hash(&pass(2)),
+                },
+            ],
+        )
+        .unwrap();
+    assert!(table.apply(&entry).is_err());
+    assert_eq!(
+        table.lookup(&pass(1), 300),
+        Lookup::Refused(Refusal::Unknown)
+    );
+}
+
+#[test]
+fn records_that_can_only_refuse_are_accepted_at_replay() {
+    // See the module's documentation for why these do not shut the server:
+    // a revocation of an unknown hash, a repeated revocation, and a pass
+    // that expires before it was issued.
+    let d = dir("accepted");
+    let revocation = |n: u32| Record::Revocation {
+        hash_fn: PASS_HASH_FN.into(),
+        hash: pass_hash(&pass(n)),
+    };
+    {
+        let (mut opened, _) = d.start();
+        opened.ledger.append(100, vec![revocation(9)]).unwrap();
+        opened
+            .ledger
+            .append(100, vec![pass_record(1, 1_000)])
+            .unwrap();
+        opened.ledger.append(200, vec![revocation(1)]).unwrap();
+        opened.ledger.append(201, vec![revocation(1)]).unwrap();
+        opened
+            .ledger
+            .append(300, vec![pass_record(2, 250)])
+            .unwrap();
+    }
+    let (_opened, table) = d.start();
+    assert_eq!(
+        table.lookup(&pass(9), 300),
+        Lookup::Refused(Refusal::Revoked)
+    );
+    assert_eq!(
+        table.lookup(&pass(1), 300),
+        Lookup::Refused(Refusal::Revoked)
+    );
+    for now in [0, 250, 300] {
+        assert_eq!(
+            table.lookup(&pass(2), now),
+            Lookup::Refused(Refusal::Expired),
+            "{now}"
+        );
+    }
+}
+
+// --- Logs -------------------------------------------------------------------
+
+#[test]
+fn debug_never_shows_a_hash_or_account() {
+    let d = dir("debug");
+    let (mut opened, mut table) = d.start();
+    issue(&mut opened, &mut table, 1, 100, 1_000);
+    issue(&mut opened, &mut table, 2, 100, 1_000);
+    table
+        .revoke(&mut opened.ledger, 200, &pass_hash(&pass(2)))
+        .unwrap();
+    let shown = format!("{table:?}");
+    assert_eq!(shown, "PassTable { passes: 2, revoked: 1, unrecorded: 0 }");
 }

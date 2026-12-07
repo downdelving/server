@@ -350,6 +350,7 @@ fn a_refused_entry_is_not_present_after_a_reopen() {
         let first = opened.ledger.append(1, enrolment(0)).unwrap();
         opened.ledger.set_sink(1, Box::new(Failing));
         opened.ledger.append(2, enrolment(1)).unwrap_err();
+        assert!(!opened.ledger.refused_entry_may_remain());
         first
     };
     assert_eq!(lines(&d.primary()).len(), 1);
@@ -389,6 +390,10 @@ fn a_refused_entry_that_cannot_be_cut_back_says_so() {
     opened.ledger.set_sink(1, Box::new(Failing));
     let err = opened.ledger.append(1, enrolment(0)).unwrap_err();
     assert!(err.0.contains("may be replayed"), "{err}");
+    assert!(opened.ledger.refused_entry_may_remain());
+    // The next append is refused outright, and leaves nothing.
+    opened.ledger.append(2, enrolment(1)).unwrap_err();
+    assert!(!opened.ledger.refused_entry_may_remain());
 }
 
 #[test]
@@ -667,4 +672,20 @@ fn a_second_opener_is_refused() {
     let _first = d.open().unwrap();
     let err = d.open().err().expect("a second opener must be refused");
     assert!(err.0.contains("in use"), "{err}");
+}
+
+// --- Logs -------------------------------------------------------------------
+
+#[test]
+fn debug_never_shows_a_record_s_contents() {
+    // `{:?}` of a record or entry may reach a log; it shows kinds only.
+    let d = dir("debug");
+    let entry = written(&d, 1).remove(0);
+    let shown = format!("{entry:?} {:?}", entry.records);
+    for kind in ["Binding", "Acceptance", "Pass"] {
+        assert!(shown.contains(kind), "{shown}");
+    }
+    for secret in ["did:plc", "acct-", &format!("{:064x}", 0)] {
+        assert!(!shown.contains(secret), "{shown}");
+    }
 }
