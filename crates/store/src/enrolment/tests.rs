@@ -479,9 +479,7 @@ fn one_did_bound_twice_keeps_the_server_shut() {
                 .unwrap();
         }
         let opened = d.opened();
-        let err = Enrolment::start(opened.ledger, &opened.entries)
-            .err()
-            .expect("shut");
+        let err = Enrolment::start(opened.ledger, &opened.entries).expect_err("shut");
         assert!(err.0.contains("stays shut"), "{err}");
         holds_no_did_or_hash(&err.0);
         assert!(!err.0.contains("acct-"), "{err}");
