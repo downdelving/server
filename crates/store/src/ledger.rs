@@ -306,8 +306,9 @@ pub struct Ledger {
     bytes: u64,
     /// Why the ledger refuses every write, once a write has failed.
     broken: Option<String>,
-    /// Whether the last append was refused and could not be cut back from
-    /// some copy, so that its entry may be replayed at the next start.
+    /// Whether a refused append could not be cut back from some copy, so
+    /// that its entry may be replayed at the next start. Once set it stays
+    /// set until restart, as the entry does (server issue #15).
     left: bool,
 }
 
@@ -331,7 +332,6 @@ impl Ledger {
     /// replayed (see the module's documentation for the one residual). The
     /// ledger then refuses every write until the server is restarted.
     pub fn append(&mut self, time: u64, records: Vec<Record>) -> Result<Entry, LedgerError> {
-        self.left = false;
         if let Some(why) = &self.broken {
             return err(format!(
                 "the ledger refuses every write until the server is restarted: {why}"
@@ -373,9 +373,13 @@ impl Ledger {
         Ok(entry)
     }
 
-    /// Whether the last append was refused and its entry could not be cut
-    /// back from every copy, so that the next start may replay it (the
-    /// module's residual). False after any other append, refused or not.
+    /// Whether a refused append's entry could not be cut back from every
+    /// copy, so that the next start may replay it (the module's residual).
+    /// Once true it stays true until the server restarts: the ledger refuses
+    /// every later write, and the entry left behind stays where it is, so a
+    /// later refusal, such as a revocation repeated before the restart, must
+    /// still say so (server issue #15). False while no append has been
+    /// refused that way.
     pub fn refused_entry_may_remain(&self) -> bool {
         self.left
     }
