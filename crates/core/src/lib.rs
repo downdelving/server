@@ -373,3 +373,4 @@ fn render(world: &World, place: &Place) -> String {
 
 #[cfg(test)]
 mod tests;
+// Exercise (RFD 0020 S7.4): a throwaway line, never to merge.
