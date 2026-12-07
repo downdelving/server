@@ -424,6 +424,11 @@ impl Enrolment {
         Ok(())
     }
 
+    /// The account bound to `did`, if any, for the interface's log (M7).
+    pub fn account(&self, did: &str) -> Option<&str> {
+        self.accounts.get(did).map(String::as_str)
+    }
+
     /// Looks up a presented pass at `now` (see [`PassTable::lookup`]).
     pub fn lookup(&self, pass: &str, now: u64) -> Lookup {
         self.passes.lookup(pass, now)

@@ -88,10 +88,11 @@
 //! the ledger before anything else has changed (server issue #12); a `chmod`
 //! to 0600 only narrows access.
 //!
-//! *Not yet proved end to end.* Nothing calls [`open`] at start yet: no step
-//! so far wires the ledger into `serve`. The step that does carries the test
-//! server issue #12 asks for: `serve` exits non-zero, with nothing listening,
-//! on a gap, on copies that disagree, and on a missing second copy.
+//! *At start.* `serve` calls [`open`] when its configuration names the
+//! second copy, before anything listens (RFD 0019 M17 step 3). Its tests
+//! (`crates/downdelving/tests/interface.rs`) check what server issues #12 and
+//! #14 ask: `serve` exits non-zero, with nothing listening, on a gap, on
+//! copies that disagree, and on a missing second copy.
 //!
 //! Anything else stays shut: a gap, a bad checksum, an unreadable line,
 //! copies that disagree, copies more than one entry apart, or a missing copy
