@@ -47,9 +47,12 @@
 //!
 //! *Limits.* At most [`MAX_CONNECTIONS`] connections are served at once; a
 //! further one is closed unanswered, and logged. A connection on which no
-//! request arrives for [`IDLE_TIMEOUT`] is closed. The porter connects for a
-//! call or a short run of calls, and connects again after either (M18: any
-//! process of the server's user can still use these up for a while).
+//! request arrives for [`IDLE_TIMEOUT`] is closed. The porter connects for
+//! each call, treats a connection closed unanswered as a failure, and never
+//! holds more connections than the cap (`crates/porter/src/interface.rs`;
+//! server issue #18). Any process of the server's user can still hold the
+//! cap's connections, and so lock the porter out, for as long as it holds
+//! them; that fails closed, and M16 and M18 already concede as much.
 //!
 //! Requests:
 //!

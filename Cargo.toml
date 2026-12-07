@@ -13,12 +13,18 @@ publish = false
 downdelving-content = { path = "crates/content" }
 downdelving-core = { path = "crates/core" }
 downdelving-store = { path = "crates/store" }
+p256 = { version = "0.14", default-features = false, features = ["ecdsa"] }
 rusqlite = { version = "0.43", features = ["bundled"] }
+rustix = { version = "1", default-features = false, features = ["std", "process"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
+rustls-native-certs = "0.8"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = { version = "0.11", default-features = false }
 tokio = { version = "1", default-features = false }
 toml = { version = "1", default-features = false, features = ["parse", "serde", "std"] }
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider"] }
+zeroize = { version = "1", features = ["serde"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
