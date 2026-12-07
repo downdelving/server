@@ -2,7 +2,11 @@
 //! door, and reload on SIGHUP.
 //!
 //! The data directory holds everything the server writes: `live.sqlite` (live
-//! state), `use.log` (the door's use log) and `door/world.sock`. It is created
+//! state), `use.log` (the door's use log) and `door/world.sock`; and, when the
+//! configuration turns them on (`crate::config`), `ledger`, the ledger's
+//! first copy (RFD 0006 P32), and `porter/`, the porter's interface's socket
+//! and log (RFD 0019 M11). It also holds `allowlist/`, the allowlist
+//! snapshot, which the server reads and never writes (M12). It is created
 //! owner-only (0700) if missing. One that already exists must not be open to
 //! group or others, or the server refuses to start; while it runs, the use
 //! log checks it again before every record (see [`crate::uselog`]). Every
@@ -15,6 +19,17 @@
 //! are given [`DRAIN`] for that; whatever is still open after it is named in
 //! the `stop` record. If the world loop stops on its own (a panic), the
 //! server does the same and exits non-zero.
+//!
+//! *The ledger* is opened and replayed at start when the configuration names
+//! its second copy, after the store's lock and before anything listens. If
+//! it cannot be shown whole, or its records cannot be read with certainty,
+//! the server exits non-zero with nothing listening (A6; server issues #12
+//! and #14). Only the porter's interface writes to it so far, and the
+//! interface needs it. The ledger is one chained file with one writer,
+//! held by the interface's `Enrolment` behind its lock; when the world loop
+//! comes to write P32's other records (deaths, crossings, redactions), either
+//! the loop owns the ledger and the interface goes through it, or both take
+//! one lock (RFD 0006 A1). That is for the step that adds those records.
 
 use std::fs;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
@@ -25,16 +40,30 @@ use std::time::{Duration, SystemTime};
 use downdelving_content::{Problem, World};
 use downdelving_core::WorldHandle;
 use downdelving_store::SqliteStore;
+use downdelving_store::enrolment::Enrolment;
+use downdelving_store::ledger;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 
+use crate::config::Config;
 use crate::door;
-use crate::doors::DOORS;
+use crate::doors::{DOORS, PORTER_INTERFACE};
+use crate::interface::{self, Handler, InterfaceLog, Shared};
 use crate::uselog::{UseLog, sync_dir, utc_timestamp};
 
 /// The live state store's file name in the data directory.
 pub const STORE_FILE: &str = "live.sqlite";
+
+/// The ledger's first copy's file name in the data directory (P32).
+pub const LEDGER_FILE: &str = "ledger";
+
+/// The porter's interface, ready to bind: the replayed ledger and the
+/// terms version in force.
+struct PorterInterface {
+    enrolment: Enrolment,
+    terms: String,
+}
 
 /// How long connections are given, at a stop, to finish the calls already
 /// handed to the world and record them.
@@ -50,7 +79,7 @@ fn say_problems(kind: &str, problems: &[Problem]) {
     }
 }
 
-pub fn run(world_dir: PathBuf, data_dir: PathBuf) -> Result<(), String> {
+pub fn run(world_dir: PathBuf, data_dir: PathBuf, config: Config) -> Result<(), String> {
     let (world, findings) = World::load(&world_dir).map_err(|errors| {
         say_problems("error", &errors);
         format!(
@@ -69,6 +98,34 @@ pub fn run(world_dir: PathBuf, data_dir: PathBuf) -> Result<(), String> {
     let store: Box<dyn downdelving_store::Store> = Box::new(store);
     #[cfg(test)]
     let store = tests::wrap_store(store);
+
+    // The ledger, if configured, before anything listens (A6).
+    let enrolment = match &config.ledger_second {
+        None => None,
+        Some(second) => {
+            let opened = ledger::open(&data_dir.join(LEDGER_FILE), second).map_err(|e| {
+                format!("the ledger cannot be opened, so the server stays shut: {e}")
+            })?;
+            for note in &opened.notes {
+                say(format!("ledger: {note}"));
+            }
+            let entries = opened.entries.len();
+            let enrolment = Enrolment::start(opened.ledger, &opened.entries).map_err(|e| {
+                format!("the ledger cannot be replayed, so the server stays shut: {e}")
+            })?;
+            say(format!("ledger: {entries} entries replayed"));
+            Some(enrolment)
+        }
+    };
+    let porter = match (config.porter, enrolment) {
+        (Some(p), Some(enrolment)) => Some(PorterInterface {
+            enrolment,
+            terms: p.terms,
+        }),
+        // The configuration refuses the interface without the ledger.
+        (Some(_), None) => return Err("the porter's interface needs the ledger".into()),
+        (None, _) => None,
+    };
     let (handle, world_loop, notes) =
         downdelving_core::start(world, store).map_err(|e| e.to_string())?;
     for note in notes {
@@ -88,7 +145,7 @@ pub fn run(world_dir: PathBuf, data_dir: PathBuf) -> Result<(), String> {
         .enable_all()
         .build()
         .map_err(|e| format!("cannot start the runtime: {e}"))?;
-    let result = runtime.block_on(listen(&world_dir, &data_dir, handle, log.clone()));
+    let result = runtime.block_on(listen(&world_dir, &data_dir, handle, log.clone(), porter));
     // Connections have finished, or been given up on after DRAIN. Dropping
     // the runtime's tasks drops every world handle, so the world loop
     // finishes any command still queued (each logged before it was queued),
@@ -141,6 +198,7 @@ async fn listen(
     data_dir: &Path,
     world: WorldHandle,
     log: Arc<UseLog>,
+    porter: Option<PorterInterface>,
 ) -> Result<(), String> {
     // Signal handlers go in before the socket exists, so that nobody who can
     // reach the door can see a server that SIGHUP would kill.
@@ -148,6 +206,36 @@ async fn listen(
     let mut hangup = sig(SignalKind::hangup())?;
     let mut terminate = sig(SignalKind::terminate())?;
     let mut interrupt = sig(SignalKind::interrupt())?;
+
+    // The porter's interface, only when the setting turned it on (M11).
+    // Bound before the door, so that once the door answers, the interface,
+    // if on, is listening with its modes set.
+    let porter = match porter {
+        None => {
+            say("the porter's interface is off");
+            None
+        }
+        Some(p) => {
+            let listener = door::bind_interface(data_dir, &PORTER_INTERFACE)?;
+            let path = PORTER_INTERFACE.socket_path(data_dir);
+            // The socket was made by this process, so its owner is the
+            // server's own user, which std gives no other way to read.
+            let own_uid = fs::metadata(&path)
+                .map(|m| std::os::unix::fs::MetadataExt::uid(&m))
+                .map_err(|e| format!("cannot inspect {}: {e}", path.display()))?;
+            let shared = Arc::new(Shared::new(
+                Handler::new(p.enrolment, data_dir, &p.terms),
+                InterfaceLog::open(data_dir)?,
+                own_uid,
+            ));
+            say(format!(
+                "the porter's interface is on, at {}, terms version {}",
+                path.display(),
+                p.terms
+            ));
+            Some((listener, shared, path))
+        }
+    };
 
     // The row is taken from the table `doors` prints. Serving more than one
     // door would need a listener and an accept loop for each.
@@ -191,6 +279,22 @@ async fn listen(
                 }
                 Err(e) => say(format!("accept failed: {e}")),
             },
+            accepted = async {
+                match &porter {
+                    Some((l, _, _)) => l.accept().await,
+                    None => std::future::pending().await,
+                }
+            } => match (accepted, &porter) {
+                (Ok((stream, _)), Some((_, shared, _))) => {
+                    connections.spawn(interface::serve_connection(
+                        stream,
+                        shared.clone(),
+                        stopping.clone(),
+                    ));
+                }
+                (Err(e), _) => say(format!("the porter's interface: accept failed: {e}")),
+                (Ok(_), None) => {}
+            },
             // Reap connections that have ended.
             Some(_) = connections.join_next(), if !connections.is_empty() => {}
             _ = terminate.recv() => break false,
@@ -203,6 +307,10 @@ async fn listen(
     reloader.abort();
     drop(listener);
     let _ = fs::remove_file(&socket);
+    if let Some((l, _, path)) = porter {
+        drop(l);
+        let _ = fs::remove_file(path);
+    }
 
     // Let every connection finish what the world has been handed, record it,
     // and close its session.

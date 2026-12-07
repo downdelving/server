@@ -84,9 +84,10 @@
 //! As with the ledger's own errors, no error here quotes a record's
 //! contents, and no `Debug` here prints a hash or account.
 //!
-//! This step adds no door, interface, command or listener (RFD 0011). The
-//! interface's operations (M11, step 3) and the world process's revocation
-//! of a pass it finds (W12) will call this table.
+//! This module adds no door, interface, command or listener (RFD 0011). The
+//! interface's operations (M11, step 3) reach it through
+//! [`crate::enrolment`]; the world process's revocation of a pass it finds
+//! (W12) will call it too.
 
 use std::collections::{HashMap, HashSet};
 
@@ -267,7 +268,8 @@ impl PassTable {
         self.lookup_hash(&pass_hash(pass), now)
     }
 
-    fn lookup_hash(&self, hash: &str, now: u64) -> Lookup {
+    /// Looks up a pass by its hash at `now`.
+    pub(crate) fn lookup_hash(&self, hash: &str, now: u64) -> Lookup {
         if self.revoked.contains(hash) || self.held.contains(hash) {
             return Lookup::Refused(Refusal::Revoked);
         }
@@ -327,6 +329,25 @@ impl PassTable {
                 )))
             }
         }
+    }
+
+    /// Whether `hash` is known at all: a pass record has it, or it is
+    /// revoked, in the ledger or in memory. A new pass with such a hash is
+    /// refused before anything is written (M11's `admit`), since the table
+    /// would refuse its record at replay, or it would be born revoked.
+    pub(crate) fn knows(&self, hash: &str) -> bool {
+        self.passes.contains_key(hash) || self.revoked.contains(hash) || self.held.contains(hash)
+    }
+
+    /// The hashes of every pass record naming `account`, revoked or not,
+    /// for enrolment's `passes` and `revoke` (M11). Only this crate sees
+    /// them; they go into no answer.
+    pub(crate) fn hashes_of(&self, account: &str) -> Vec<&str> {
+        self.passes
+            .iter()
+            .filter(|(_, p)| p.account == account)
+            .map(|(h, _)| h.as_str())
+            .collect()
     }
 
     /// How many revocations are held only in memory, because the ledger

@@ -340,6 +340,15 @@ fn a_refused_revocation_left_in_a_copy_says_it_may_take_effect() {
         assert!(!err.0.contains("the pass is live again"), "{err}");
         assert!(err.0.contains("repeat the revocation"), "{err}");
         assert!(!err.0.contains(&pass_hash(&pass(1))), "{err}");
+        // Repeated before the restart, it is refused again, and still must
+        // not promise the pass is live again: the left entry is still there
+        // (server issue #15).
+        let again = table
+            .revoke(&mut opened.ledger, 250, &pass_hash(&pass(1)))
+            .unwrap_err();
+        assert!(again.0.contains("may take effect"), "{again}");
+        assert!(!again.0.contains("the pass is live again"), "{again}");
+        assert!(again.0.contains("repeat the revocation"), "{again}");
     }
     let (mut opened, mut table) = d.start();
     assert_eq!(

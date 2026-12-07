@@ -391,9 +391,12 @@ fn a_refused_entry_that_cannot_be_cut_back_says_so() {
     let err = opened.ledger.append(1, enrolment(0)).unwrap_err();
     assert!(err.0.contains("may be replayed"), "{err}");
     assert!(opened.ledger.refused_entry_may_remain());
-    // The next append is refused outright, and leaves nothing.
-    opened.ledger.append(2, enrolment(1)).unwrap_err();
-    assert!(!opened.ledger.refused_entry_may_remain());
+    // The next append is refused outright and writes nothing, but the
+    // entry left behind is still there until the restart, so the flag stays
+    // set (server issue #15).
+    let err = opened.ledger.append(2, enrolment(1)).unwrap_err();
+    assert!(err.0.contains("may be replayed"), "{err}");
+    assert!(opened.ledger.refused_entry_may_remain());
 }
 
 #[test]
