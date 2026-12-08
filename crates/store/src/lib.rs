@@ -642,6 +642,35 @@ mod tests {
         assert!(!copy.exists());
     }
 
+    /// A store whose schema is newer than this server knows is refused and
+    /// left as it was: no migration, no copy, no version written back. A
+    /// build that has a later migration, such as one that marks a scratch
+    /// test instance's store (RFD 0023 U2), can therefore never have its
+    /// store served by an older build.
+    #[test]
+    fn a_newer_store_is_refused_and_left_alone() {
+        let dir = TempDir::new("newer");
+        let path = dir.0.join("live.sqlite");
+        drop(SqliteStore::open(&path).unwrap());
+        let newer = MIGRATIONS.len() as i64 + 2;
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.pragma_update(None, "user_version", newer).unwrap();
+        }
+        let before = std::fs::read(&path).unwrap();
+        let err = SqliteStore::open(&path).err().expect("must refuse");
+        assert!(err.0.contains("newer than this server knows"), "{err}");
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        for version in 0..=MIGRATIONS.len() + 2 {
+            assert!(!snapshot_path(&path, version).exists());
+        }
+        let conn = Connection::open(&path).unwrap();
+        let version: i64 = conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, newer);
+    }
+
     #[test]
     fn a_new_store_is_not_copied() {
         let dir = TempDir::new("fresh");

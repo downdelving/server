@@ -6,7 +6,7 @@
 
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
@@ -330,4 +330,49 @@ impl Drop for Client {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
+}
+
+/// A fresh directory on a device other than the scratch directory's, or
+/// `None`. The ledger's second copy must be on a different device from the
+/// data directory (RFD 0006 P32), so tests that open the ledger need one:
+/// `$DD_TEST_SECOND_DEVICE` if set, else `/dev/shm`, a tmpfs on Linux, so
+/// on CI. Where there is none (macOS, by default) such tests are skipped.
+pub fn second_device(tag: &str) -> Option<Second> {
+    let base = std::env::var_os("DD_TEST_SECOND_DEVICE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/dev/shm"));
+    let here = fs::metadata(std::env::temp_dir()).ok()?.dev();
+    if fs::metadata(&base).ok()?.dev() == here {
+        return None;
+    }
+    let dir = base.join(format!("dd-second-{tag}-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).ok()?;
+    Some(Second(dir))
+}
+
+/// A directory on a second device, removed on drop.
+pub struct Second(pub PathBuf);
+
+impl Drop for Second {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Returns a [`Second`] from the enclosing test, or prints that the test was
+/// skipped and returns from it.
+#[macro_export]
+macro_rules! second_device_or_skip {
+    ($tag:expr) => {
+        match common::second_device($tag) {
+            Some(d) => d,
+            None => {
+                eprintln!(
+                    "skipped: no directory on a second device (set DD_TEST_SECOND_DEVICE, or run on Linux with /dev/shm)"
+                );
+                return;
+            }
+        }
+    };
 }

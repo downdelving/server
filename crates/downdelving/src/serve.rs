@@ -21,12 +21,18 @@
 //! server does the same and exits non-zero.
 //!
 //! *The ledger* is opened and replayed at start when the configuration names
-//! its second copy, after the store's lock and before anything listens. If
+//! its second copy, before the store is opened and before anything listens. If
 //! it cannot be shown whole, or its records cannot be read with certainty,
 //! the server exits non-zero with nothing listening (A6; server issues #12
-//! and #14). Only the porter's interface writes to it so far, and the
-//! interface needs it. The ledger is one chained file with one writer,
-//! held by the run's one `Enrolment` behind one lock
+//! and #14). When no second copy is configured, a ledger found in the data
+//! directory is still read, before anything is changed and without being
+//! opened or locked (nothing relies on its being checked under a lock), and
+//! one that is not whole or holds a kind this server does not
+//! know keeps the server shut: so a scratch test instance's marked ledger
+//! (RFD 0023 U2) is never served by plain `serve` (J1). Only the porter's
+//! interface writes to the ledger so far, and the interface needs it. The
+//! ledger is one chained file with one writer, held by the run's one
+//! `Enrolment` behind one lock
 //! ([`interface::SharedEnrolment`]), which the interface holds and a front
 //! door will hold too (RFD 0012 W7, W12); when the world loop
 //! comes to write P32's other records (deaths, crossings, redactions), either
@@ -92,16 +98,23 @@ pub fn run(world_dir: PathBuf, data_dir: PathBuf, config: Config) -> Result<(), 
     })?;
     say_problems("finding", &findings);
 
+    // With no `[ledger]`, a ledger left in the data directory is still
+    // checked, changing nothing, before anything else: a marked one (RFD
+    // 0023 U2), or any this server cannot read with certainty, keeps the
+    // server shut (J1; A6).
+    if config.ledger_second.is_none() {
+        ledger::check_unopened(&data_dir.join(LEDGER_FILE))
+            .map_err(|e| format!("the ledger cannot be checked: {e}"))?;
+    }
+
     prepare_data_dir(&data_dir)?;
 
-    // The store's lock comes first, so a second server on this data directory
-    // stops here, before it touches the use log or the socket.
-    let store = SqliteStore::open(&data_dir.join(STORE_FILE)).map_err(|e| e.to_string())?;
-    let store: Box<dyn downdelving_store::Store> = Box::new(store);
-    #[cfg(test)]
-    let store = tests::wrap_store(store);
-
-    // The ledger, if configured, before anything listens (A6).
+    // The ledger, if configured, before the store and before anything
+    // listens (A6). It comes first so that a ledger that keeps the server
+    // shut, a marked one (RFD 0023 J1) included, leaves the data directory
+    // as it was found: `ledger::open` changes nothing until it knows the
+    // ledger opens. Its copies' locks stop a second server here, before it
+    // touches the store.
     let enrolment = match &config.ledger_second {
         None => None,
         Some(second) => {
@@ -119,6 +132,13 @@ pub fn run(world_dir: PathBuf, data_dir: PathBuf, config: Config) -> Result<(), 
             Some(enrolment)
         }
     };
+
+    // The store's lock comes before the use log and the socket, so a second
+    // server on this data directory stops here if the ledger did not stop it.
+    let store = SqliteStore::open(&data_dir.join(STORE_FILE)).map_err(|e| e.to_string())?;
+    let store: Box<dyn downdelving_store::Store> = Box::new(store);
+    #[cfg(test)]
+    let store = tests::wrap_store(store);
     let porter = match (config.porter, enrolment) {
         (Some(p), Some(enrolment)) => Some(PorterInterface {
             enrolment: interface::share(enrolment),
