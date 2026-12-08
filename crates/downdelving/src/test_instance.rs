@@ -3,9 +3,21 @@
 //! copy or the store is created or changed; and, once it has decided, how
 //! it makes or reopens one.
 //!
+//! *The second copy.* Under `--test-instance`, the profile's
+//! `[ledger] second` names a root directory on the second device, not a
+//! file. Each instance's second copy is `<root>/<instance id>/ledger`, in a
+//! directory of its own made at its genesis, mode 0700, and refused if it
+//! exists. An instance finds its second copy by the genesis in the data
+//! directory's own copy, and only there: the second copy may repair the
+//! first, never supply its mark, so a directory never marked cannot take
+//! another instance's genesis, and two instances never share a copy (the
+//! review of #48).
+//!
 //! [`decide`] only looks. It reads the instance's own file
-//! (`crate::config`'s [`TEST_INSTANCE_FILE`]), looks at both ledger copies
-//! with [`ledger::look`], which holds them locked and changes nothing, and
+//! (`crate::config`'s [`TEST_INSTANCE_FILE`]), reads the data directory's
+//! own copy's first line with [`ledger::first_entry`], looks at both
+//! ledger copies with [`ledger::look`], which holds them locked and
+//! changes nothing, and
 //! looks at the store with [`SqliteStore::look`], which creates, migrates
 //! and copies nothing. Every refusal below is made there, with the cause
 //! named and no pass, hash or DID in it. Only then does `serve` create the
@@ -22,10 +34,12 @@
 //!
 //! *`serve --test-instance` on a path that does not exist* (ruling 6)
 //! makes a new instance. It refuses first, creating nothing: without
-//! `[ledger]`, with the porter's interface on (J5), when the second copy
-//! holds anything or is not a regular file (J1: never another ledger's), or
-//! when the second copy's directory is on the data directory's device (P32).
-//! Then [`begin`] writes the genesis, durably in both copies and their
+//! `[ledger]`, with the porter's interface on (J5), when the root is not a
+//! directory, when it is on the data directory's device (P32), or when the
+//! new path's parent looks like a data directory. Then [`begin`] makes the
+//! instance's own second directory and the data directory, each refused if
+//! it exists, removing both if it fails before the genesis is in both
+//! copies; it writes the genesis, durably in both copies and their
 //! directories, before any other instance data (the M1 review's J1
 //! reasoning rests on this order), and then the store, born marked with
 //! the genesis identifier in its first transaction. A new instance has no
@@ -40,8 +54,10 @@
 //! - an `allowlist` in the data directory, in any form, a link included
 //!   (J5);
 //! - an instance's own file that cannot be read or is malformed;
-//! - a ledger with no mark: an unmarked directory never becomes an
-//!   instance (U2, J1), and if accounts are declared the refusal says so;
+//! - a data directory whose own ledger copy has no genesis in its first
+//!   entry, whatever any second copy holds: an unmarked directory never
+//!   becomes an instance (U2, J1), and if accounts are declared the
+//!   refusal says so;
 //! - a torn genesis: a first start that stopped while writing its mark, so
 //!   the directory never became an instance, and is deleted, not reopened;
 //! - a store whose mark is not this ledger's genesis, or that has none: a
@@ -55,11 +71,13 @@
 //!
 //! Then [`reopen`] mends and replays the ledger (replay refuses a DID
 //! binding, an acceptance and any record this code does not write, J5),
-//! opens the store, creates any declared account still missing, and
+//! checks every declaration, makes a missing store before the ledger gains
+//! anything, creates any declared account still missing, and
 //! settles the declared passes by the server's clock (U3 step 2, U4). It
 //! does the last two at every start, with an empty list when nothing is
 //! declared, so that a changed terms version is refused even with no new
-//! account (ruling 12) and a removed declaration revokes (ruling 10).
+//! account (ruling 12) and a removed declaration revokes (ruling 10). Its
+//! log line names any account no longer declared, which holds no pass.
 //!
 //! A start that stops part way leaves what was written: the genesis, then
 //! the store, then each account entry and pass entry, each durable before
@@ -67,11 +85,11 @@
 //! list above says, and repeats nothing.
 
 use std::fs;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
-use downdelving_store::enrolment::{Enrolment, Settled};
-use downdelving_store::ledger::{self, Looked, Record};
+use downdelving_store::enrolment::{Enrolment, Settled, is_instance_id, new_instance};
+use downdelving_store::ledger::{self, FirstEntry, Looked, Record};
 use downdelving_store::{SqliteStore, StoreLook};
 
 use crate::config::{Config, TEST_INSTANCE_FILE, TestInstance, read_test_instance};
@@ -93,8 +111,9 @@ pub enum Start {
     /// Plain `serve`. The ledger, if `[ledger]` names its second copy and
     /// the data directory exists, looked at and held, not yet opened.
     Plain { looked: Option<Box<Looked>> },
-    /// A new test instance at a path that does not exist.
-    New { second: PathBuf },
+    /// A new test instance at a path that does not exist. `root` is the
+    /// directory under which its second copy gets a directory of its own.
+    New { root: PathBuf },
     /// An existing test instance.
     Reopen(Box<Reopen>),
 }
@@ -147,7 +166,17 @@ fn decide_plain(data: &Path, config: &Config) -> Result<Start, String> {
             None
         }
         Some(second) if data_exists => {
-            let looked = ledger::look(&data.join(LEDGER_FILE), second).map_err(|e| {
+            let primary = data.join(LEDGER_FILE);
+            // A test instance's own copy is marked whatever its second copy
+            // is: under a test instance's profile `ledger.second` names a
+            // directory, so the look below cannot get that far.
+            if matches!(
+                ledger::first_entry(&primary),
+                Ok(FirstEntry::Genesis(_) | FirstEntry::TornGenesis)
+            ) {
+                return Err(MARKED_PLAIN.into());
+            }
+            let looked = ledger::look(&primary, second).map_err(|e| {
                 format!("the ledger cannot be opened, so the server stays shut: {e}")
             })?;
             if looked.look.is_marked() {
@@ -205,35 +234,44 @@ fn decide_test_instance(data: &Path, config: &Config) -> Result<Start, String> {
         });
     };
 
+    // Under `--test-instance`, `ledger.second` names a root directory on
+    // the second device. Each instance's second copy is
+    // `<root>/<instance id>/ledger`, in a directory of its own, mode 0700,
+    // made at its genesis, so that no instance can find, take in or write
+    // another's (RFD 0023 J1; the review of #48).
+    let root = second;
+    match fs::symlink_metadata(&root) {
+        Ok(m) if m.file_type().is_dir() => {}
+        _ => {
+            return Err(format!(
+                "under `--test-instance`, `ledger.second` ({}) must name an existing directory on the second device, not a link, under which each instance's second copy gets a directory of its own. The server stays shut, and nothing was created",
+                root.display()
+            ));
+        }
+    }
+
     // A path that does not exist is a new instance (ruling 6). A link to
     // nothing exists, and is refused below as not a directory.
     if !path_exists(data)? {
-        match fs::symlink_metadata(&second) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Ok(m) if m.file_type().is_file() && m.len() == 0 => {}
-            Ok(_) => {
-                return Err(format!(
-                    "the ledger's second copy, {}, already holds something, or is not a regular file; a new test instance starts only on an empty ledger, so it never takes in another ledger (RFD 0023 J1). The server stays shut, and nothing was created",
-                    second.display()
-                ));
-            }
-            Err(e) => return Err(format!("cannot inspect {}: {e}", second.display())),
-        }
-        let second_dir = second.parent().filter(|p| !p.as_os_str().is_empty());
-        let second_dev = fs::metadata(second_dir.unwrap_or(Path::new(".")))
-            .map_err(|e| {
-                format!(
-                    "the ledger's second copy's directory cannot be used: {e}; nothing was created"
-                )
-            })?
-            .dev();
-        if device_of_nearest(data) == Some(second_dev) {
+        if device_of_nearest(data) == fs::metadata(&root).ok().map(|m| m.dev()) {
             return Err(format!(
-                "the ledger's second copy, {}, would be on the data directory's device; RFD 0006 P32 requires another. The server stays shut, and nothing was created",
-                second.display()
+                "the ledger's second copies' directory, {}, is on the data directory's device; RFD 0006 P32 requires another. The server stays shut, and nothing was created",
+                root.display()
             ));
         }
-        return Ok(Start::New { second });
+        // A slip such as `--data <a data directory>/x`: a new instance is
+        // never made inside a data directory.
+        if let Some(parent) = data.parent().filter(|p| !p.as_os_str().is_empty())
+            && [LEDGER_FILE, STORE_FILE, TEST_INSTANCE_FILE]
+                .iter()
+                .any(|f| fs::symlink_metadata(parent.join(f)).is_ok())
+        {
+            return Err(format!(
+                "{} is inside what looks like a data directory (it holds a ledger, a store or a test instance's file); a new test instance is never made there. The server stays shut, and nothing was created",
+                parent.display()
+            ));
+        }
+        return Ok(Start::New { root });
     }
 
     match fs::metadata(data) {
@@ -255,7 +293,45 @@ fn decide_test_instance(data: &Path, config: &Config) -> Result<Start, String> {
     let declared = read_test_instance(&own).map_err(|e| {
         format!("the test instance's own file cannot be used: {e}. The server stays shut")
     })?;
-    let looked = ledger::look(&data.join(LEDGER_FILE), &second)
+    // The instance is known by the data directory's own copy of its
+    // genesis, never by the second copy alone: the second copy may repair
+    // the first, never supply its mark (the review of #48). The first copy
+    // is written first, so no crash leaves it without a genesis the second
+    // has.
+    let primary = data.join(LEDGER_FILE);
+    let own_genesis = ledger::first_entry(&primary)
+        .map_err(|e| format!("the ledger cannot be read: {e}; the server stays shut"))?;
+    let id = match own_genesis {
+        FirstEntry::Genesis(id) if is_instance_id(&id) => Some(id),
+        FirstEntry::Genesis(_) => {
+            return Err(
+                "the ledger's genesis record holds an instance identifier not in its form (RFD 0023 U2). The server stays shut"
+                    .into(),
+            );
+        }
+        FirstEntry::TornGenesis => {
+            return Err(format!(
+                "the ledger ends in a torn genesis record: this instance's first start stopped while writing its mark, so it never became a test instance. Delete {} and its second copy's directory, and start again. The server stays shut",
+                data.display()
+            ));
+        }
+        FirstEntry::None | FirstEntry::Other => None,
+    };
+    let Some(id) = id else {
+        return Err(if declared.is_some() {
+            format!(
+                "project accounts are declared, in {}, and the data directory's ledger carries no test instance's mark (RFD 0023 U2). The server stays shut, and nothing was changed",
+                own.display()
+            )
+        } else {
+            format!(
+                "`--test-instance` on {}, an existing data directory whose own ledger copy carries no test instance's mark: a directory not born a test instance never becomes one, and a second copy never makes it one (RFD 0023 U2, J1). The server stays shut, and nothing was changed",
+                data.display()
+            )
+        });
+    };
+    let second = second_copy(&root, &id);
+    let looked = ledger::look(&primary, &second)
         .map_err(|e| format!("the ledger cannot be opened, so the server stays shut: {e}"))?;
     if !looked.look.is_marked() {
         return Err(if declared.is_some() {
@@ -282,6 +358,12 @@ fn decide_test_instance(data: &Path, config: &Config) -> Result<Start, String> {
                 .into(),
         );
     };
+    if instance != id {
+        return Err(
+            "the ledger's two copies begin with different genesis records. The server stays shut"
+                .into(),
+        );
+    }
     let store_missing = match SqliteStore::look(&data.join(STORE_FILE))
         .map_err(|e| format!("{e}; the server stays shut"))?
     {
@@ -346,29 +428,155 @@ fn decide_test_instance(data: &Path, config: &Config) -> Result<Start, String> {
     })))
 }
 
-/// Makes a new test instance in `data`, which `serve` has just created:
-/// the ledger, marked by its genesis, durably in both copies and their
-/// directories, then the store, born marked. Returns the replayed ledger,
-/// the store and the instance identifier.
+/// The second copy of the instance `id` under the root `root`.
+pub fn second_copy(root: &Path, id: &str) -> PathBuf {
+    root.join(id).join(LEDGER_FILE)
+}
+
+/// Makes a new test instance at `data`, which does not exist: draws its
+/// identifier; makes the second copy's own directory, `<root>/<id>`, mode
+/// 0700, refusing one that exists; makes `data` itself, refusing one that
+/// appeared since [`decide`] looked; then the ledger, marked by its
+/// genesis, durably in both copies and their directories; and only then
+/// the store, born marked. Should anything before the genesis fail, what
+/// it made is removed, so no half-made directory is left to be taken for
+/// an instance. Returns the replayed ledger, the store and the instance
+/// identifier.
 pub fn begin(
     data: &Path,
-    second: &Path,
+    root: &Path,
     now: u64,
 ) -> Result<(Enrolment, SqliteStore, String), String> {
-    let opened = ledger::open(&data.join(LEDGER_FILE), second)
-        .map_err(|e| format!("the ledger cannot be opened, so the server stays shut: {e}"))?;
-    if !opened.entries.is_empty() {
-        return Err(
-            "the new test instance's ledger is not empty; a new instance starts only on an empty ledger (RFD 0023 J1). The server stays shut"
-                .into(),
-        );
+    let id = new_instance()
+        .map_err(|e| format!("cannot draw an instance identifier: {e}; the server stays shut"))?;
+    begin_as(data, root, &id, now)
+}
+
+fn begin_as(
+    data: &Path,
+    root: &Path,
+    id: &str,
+    now: u64,
+) -> Result<(Enrolment, SqliteStore, String), String> {
+    let enrolment = mark_new(data, root, id, now)?;
+    let store = SqliteStore::create_marked(&data.join(STORE_FILE), id)
+        .map_err(|e| format!("{e}; the test instance {id} is marked, and the next `--test-instance` start makes its store"))?;
+    Ok((enrolment, store, id.to_string()))
+}
+
+/// Everything of [`begin`] before the store: the directories and the
+/// ledger, marked durably in both copies.
+fn mark_new(data: &Path, root: &Path, id: &str, now: u64) -> Result<Enrolment, String> {
+    let own = root.join(id);
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&own)
+        .map_err(|e| {
+            format!(
+                "cannot make the second copy's own directory {}: {e}; a new instance never shares one. The server stays shut, and nothing was created",
+                own.display()
+            )
+        })?;
+    let made = |dir_made: bool| Made {
+        data: dir_made.then_some(data),
+        own: &own,
+    };
+    if let Err(e) =
+        fs::set_permissions(&own, fs::Permissions::from_mode(0o700)).and_then(|()| sync_dir(root))
+    {
+        made(false).undo();
+        return Err(format!(
+            "cannot make {} private and durable: {e}; the server stays shut, and nothing was left",
+            own.display()
+        ));
     }
-    let mut enrolment = Enrolment::start(opened.ledger, &opened.entries)
-        .map_err(|e| format!("the ledger cannot be replayed, so the server stays shut: {e}"))?;
-    let instance = mark_durably(&mut enrolment, data, second, now)?;
-    let store = SqliteStore::create_marked(&data.join(STORE_FILE), &instance)
-        .map_err(|e| format!("{e}; the test instance {instance} is marked, and the next `--test-instance` start makes its store"))?;
-    Ok((enrolment, store, instance))
+    if let Err(e) = make_new_data_dir(data) {
+        made(false).undo();
+        return Err(e);
+    }
+    let marked = (|| {
+        let opened = ledger::open(&data.join(LEDGER_FILE), &own.join(LEDGER_FILE))
+            .map_err(|e| format!("the ledger cannot be opened, so the server stays shut: {e}"))?;
+        if !opened.entries.is_empty() {
+            return Err(
+                "the new test instance's ledger is not empty; a new instance starts only on an empty ledger (RFD 0023 J1). The server stays shut"
+                    .to_string(),
+            );
+        }
+        let mut enrolment = Enrolment::start(opened.ledger, &opened.entries)
+            .map_err(|e| format!("the ledger cannot be replayed, so the server stays shut: {e}"))?;
+        mark_durably(&mut enrolment, data, &own, id, now)?;
+        Ok(enrolment)
+    })();
+    let enrolment = match marked {
+        Ok(e) => e,
+        Err(e) if is_marked_in_both(data, &own) => return Err(e),
+        Err(e) => {
+            made(true).undo();
+            return Err(format!("{e}; nothing was left"));
+        }
+    };
+    Ok(enrolment)
+}
+
+/// Whether both copies hold a whole genesis: once they do, the instance
+/// exists, and nothing is removed.
+fn is_marked_in_both(data: &Path, own: &Path) -> bool {
+    [data.join(LEDGER_FILE), own.join(LEDGER_FILE)]
+        .iter()
+        .all(|c| matches!(ledger::first_entry(c), Ok(FirstEntry::Genesis(_))))
+}
+
+/// What a new instance's start made before its genesis was durable, to be
+/// removed if it fails. Only what it made: the files it creates in
+/// directories it created.
+struct Made<'a> {
+    data: Option<&'a Path>,
+    own: &'a Path,
+}
+
+impl Made<'_> {
+    fn undo(&self) {
+        for dir in [self.data, Some(self.own)].into_iter().flatten() {
+            let _ = fs::remove_file(dir.join(LEDGER_FILE));
+            let _ = fs::remove_dir(dir);
+        }
+    }
+}
+
+/// Makes a new data directory, mode 0700: its parents as needed, and the
+/// directory itself only if nothing is there, so that a directory made by
+/// another process since [`decide`] looked is refused, not taken over.
+fn make_new_data_dir(data: &Path) -> Result<(), String> {
+    let shown = data.display();
+    if let Some(parent) = data.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(parent)
+            .map_err(|e| {
+                format!(
+                    "cannot create {}: {e}; the server stays shut",
+                    parent.display()
+                )
+            })?;
+    }
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(data)
+        .map_err(|e| {
+            format!("cannot create {shown}: {e}; a new test instance is made only where nothing is. The server stays shut")
+        })?;
+    let parent = data
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    fs::set_permissions(data, fs::Permissions::from_mode(0o700))
+        .and_then(|()| sync_dir(parent))
+        .map_err(|e| {
+            let _ = fs::remove_dir(data);
+            format!("cannot make {shown} private and durable: {e}; the server stays shut")
+        })
 }
 
 /// Writes the genesis (RFD 0023 U2) and makes it durable before anything
@@ -379,13 +587,14 @@ pub fn begin(
 fn mark_durably(
     enrolment: &mut Enrolment,
     data: &Path,
-    second: &Path,
+    own: &Path,
+    id: &str,
     now: u64,
-) -> Result<String, String> {
-    let instance = enrolment.mark(now).map_err(|e| {
+) -> Result<(), String> {
+    enrolment.mark_with(now, id).map_err(|e| {
         format!("the ledger refused the test instance's genesis, so the server stays shut: {e}")
     })?;
-    for dir in [Some(data), second.parent()] {
+    for dir in [Some(data), Some(own)] {
         let dir = dir
             .filter(|d| !d.as_os_str().is_empty())
             .unwrap_or(Path::new("."));
@@ -396,7 +605,7 @@ fn mark_durably(
             )
         })?;
     }
-    Ok(instance)
+    Ok(())
 }
 
 /// Reopens the test instance [`decide`] checked: mends and replays the
@@ -409,7 +618,7 @@ pub fn reopen(
     data: &Path,
     now: u64,
     say: impl Fn(String),
-) -> Result<(Enrolment, SqliteStore, Settled), String> {
+) -> Result<(Enrolment, SqliteStore, String), String> {
     let Reopen {
         looked,
         instance,
@@ -448,6 +657,18 @@ pub fn reopen(
     enrolment
         .check_project_passes(now, passes, &pending)
         .map_err(|e| format!("{e}; the server stays shut"))?;
+    // A first start that stopped before its store: the store is made now,
+    // before the ledger gains anything but its genesis, so that a failure
+    // here leaves the instance as it was, reopenable (the review of #48).
+    let path = data.join(STORE_FILE);
+    let made = if store_missing {
+        Some(
+            SqliteStore::create_marked(&path, &instance)
+                .map_err(|e| format!("{e}; the ledger is as it was, and the server stays shut"))?,
+        )
+    } else {
+        None
+    };
     if !labels.is_empty() || !enrolment.project_accounts().is_empty() {
         let terms = terms.as_deref().ok_or(
             "`porter.terms` names no terms version for the project accounts (RFD 0023 U1); the server stays shut",
@@ -459,27 +680,26 @@ pub fn reopen(
     let settled = enrolment
         .settle_project_passes(now, passes)
         .map_err(|e| format!("{e}; the server stays shut"))?;
-    // The store last: opening it may touch its files, so it comes after
-    // every refusal above.
-    let path = data.join(STORE_FILE);
-    let store = if store_missing {
-        SqliteStore::create_marked(&path, &instance)
-    } else {
-        SqliteStore::open(&path)
-    }
-    .map_err(|e| e.to_string())?;
+    // An existing store last: opening it may touch its files, so it comes
+    // after every refusal above.
+    let store = match made {
+        Some(store) => store,
+        None => SqliteStore::open(&path).map_err(|e| e.to_string())?,
+    };
     if store.instance().map_err(|e| e.to_string())?.as_deref() != Some(instance.as_str()) {
         return Err(
             "the store's mark is not this ledger's genesis (RFD 0023 U2); the server stays shut"
                 .into(),
         );
     }
-    Ok((enrolment, store, settled))
+    let declared: Vec<String> = labels.iter().map(|l| l.to_string()).collect();
+    let line = describe(&enrolment, &settled, &declared);
+    Ok((enrolment, store, line))
 }
 
 /// The line `serve` logs for a test instance: its identifier and its
 /// project accounts' labels and identifiers (U7), never a hash.
-pub fn describe(enrolment: &Enrolment, settled: &Settled) -> String {
+fn describe(enrolment: &Enrolment, settled: &Settled, declared: &[String]) -> String {
     let instance = enrolment.instance().unwrap_or("?");
     let accounts: Vec<String> = enrolment
         .project_accounts()
@@ -491,8 +711,24 @@ pub fn describe(enrolment: &Enrolment, settled: &Settled) -> String {
     } else {
         accounts.join(", ")
     };
+    // Accounts are permanent: one no longer declared keeps no pass, and is
+    // named so that a dropped or renamed label is seen.
+    let undeclared: Vec<String> = enrolment
+        .project_accounts()
+        .iter()
+        .filter(|p| !declared.contains(&p.label))
+        .map(|p| format!("{} {}", p.label, p.account))
+        .collect();
+    let undeclared = if undeclared.is_empty() || enrolment.project_accounts().is_empty() {
+        String::new()
+    } else {
+        format!(
+            "; not declared, so holding no pass: {}",
+            undeclared.join(", ")
+        )
+    };
     format!(
-        "scratch test instance {instance} (RFD 0023); project accounts: {accounts}; passes issued at this start: {}; revoked: {}",
+        "scratch test instance {instance} (RFD 0023); project accounts: {accounts}{undeclared}; passes issued at this start: {}; revoked: {}",
         if settled.issued.is_empty() {
             "none".to_string()
         } else {
@@ -534,40 +770,77 @@ mod tests {
         Some(dir)
     }
 
+    const ID: &str = "inst-abcdefghijklmnopqrstuvwxyz234567";
+
+    fn names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+
     #[test]
     fn the_genesis_is_durable_in_both_copies_before_the_store_is_made() {
-        // The store cannot be made (a directory stands where it goes), so
-        // `begin` stops there: both copies already hold the genesis, alone
-        // and whole, and nothing else of the instance was written.
-        let Some(second_dir) = second_device("begin") else {
+        // `begin` makes the store only after this returns: both copies
+        // then hold the genesis, alone and whole, the second in its own
+        // private directory, and nothing else of the instance is written.
+        let Some(root) = second_device("begin") else {
             return;
         };
-        let root = std::env::temp_dir().join(format!("dd-begin-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-        let data = root.join("data");
-        fs::create_dir_all(data.join(STORE_FILE)).unwrap();
-        let second = second_dir.join("ledger");
-        let err = begin(&data, &second, 1_765_000_000)
-            .err()
-            .expect("the store cannot be made here");
-        assert!(
-            err.contains("the next `--test-instance` start makes its store"),
-            "{err}"
-        );
+        let base = std::env::temp_dir().join(format!("dd-begin-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let data = base.join("data");
+        mark_new(&data, &root, ID, 1_765_000_000).unwrap();
+        let second = second_copy(&root, ID);
         for copy in [data.join(LEDGER_FILE), second.clone()] {
             let text = fs::read_to_string(&copy).unwrap();
             let look = ledger::check_unopened(&copy).unwrap();
             assert!(text.ends_with('\n'), "{text}");
             assert_eq!(look.entries.len(), 1);
-            assert!(look.instance().is_some_and(|i| err.contains(i)), "{err}");
+            assert_eq!(look.instance(), Some(ID));
         }
-        let mut names: Vec<String> = fs::read_dir(&data)
-            .unwrap()
-            .map(|e| e.unwrap().file_name().into_string().unwrap())
-            .collect();
-        names.sort();
-        assert_eq!(names, [LEDGER_FILE, STORE_FILE]);
+        assert_eq!(names(&data), [LEDGER_FILE]);
+        for dir in [&data, &root.join(ID)] {
+            assert_eq!(fs::metadata(dir).unwrap().mode() & 0o777, 0o700);
+        }
+        // A second instance with the same directory is refused, and makes
+        // nothing.
+        let other = base.join("other");
+        let err = mark_new(&other, &root, ID, 1_765_000_001).unwrap_err();
+        assert!(err.contains("never shares one"), "{err}");
+        assert!(!other.exists());
+        let _ = fs::remove_dir_all(&base);
         let _ = fs::remove_dir_all(&root);
-        let _ = fs::remove_dir_all(&second_dir);
+    }
+
+    #[test]
+    fn a_refused_new_instance_leaves_nothing_behind() {
+        // The second copies' root on the data directory's device: the
+        // ledger refuses it (P32) after both directories were made, and
+        // `begin` removes them, so no half-made instance is left (the
+        // review of #48).
+        let base = std::env::temp_dir().join(format!("dd-begin-undo-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let root = base.join("root");
+        fs::create_dir_all(&root).unwrap();
+        let data = base.join("data");
+        let err = begin_as(&data, &root, ID, 1_765_000_000)
+            .err()
+            .expect("one device is refused");
+        assert!(err.contains("nothing was left"), "{err}");
+        assert!(!data.exists());
+        assert_eq!(names(&root), Vec::<String>::new());
+        // And a data directory that appeared since `decide` looked is
+        // refused, untouched.
+        fs::create_dir_all(&data).unwrap();
+        let err = begin_as(&data, &root, ID, 1_765_000_000)
+            .err()
+            .expect("an existing directory is refused");
+        assert!(err.contains("only where nothing is"), "{err}");
+        assert_eq!(names(&data), Vec::<String>::new());
+        assert_eq!(names(&root), Vec::<String>::new());
+        let _ = fs::remove_dir_all(&base);
     }
 }

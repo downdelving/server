@@ -1700,3 +1700,16 @@ fn passes_for_accounts_still_to_be_created_are_checked_first() {
     }
     assert_eq!(bytes(&d), before);
 }
+
+#[test]
+fn mark_with_takes_only_an_identifier_in_its_form() {
+    let d = dir("mark-with");
+    let mut e = d.start();
+    for bad in ["inst-1", "../x", "acct-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"] {
+        assert!(e.mark_with(1_000, bad).is_err());
+    }
+    assert!(d.entries().is_empty());
+    e.mark_with(1_000, INSTANCE).unwrap();
+    assert_eq!(e.instance(), Some(INSTANCE));
+    assert!(e.mark_with(1_001, INSTANCE).is_err());
+}

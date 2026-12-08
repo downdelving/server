@@ -588,6 +588,65 @@ pub fn check_unopened(primary: &Path) -> Result<Look, LedgerError> {
     })
 }
 
+/// What the first line of a ledger copy shows, read without opening,
+/// locking or changing it ([`first_entry`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FirstEntry {
+    /// Nothing there, or an empty file.
+    None,
+    /// Entry 0 is whole and holds a genesis record alone, with this
+    /// instance identifier (unchecked: replay checks it).
+    Genesis(String),
+    /// The only line is torn, and shows a genesis record or its start.
+    TornGenesis,
+    /// Anything else: an ordinary first entry, or a torn first line that
+    /// shows no genesis.
+    Other,
+}
+
+/// Reads the first line of the copy at `path` and says what it shows,
+/// changing nothing. `serve --test-instance` asks this of the data
+/// directory's own copy, so that a test instance is known by its own copy
+/// of the genesis, never by the second copy alone (RFD 0023 U2, J1). A link
+/// or anything but a regular file, and a whole first line that is not an
+/// entry this server writes, chained from [`GENESIS`], are errors.
+pub fn first_entry(path: &Path) -> Result<FirstEntry, LedgerError> {
+    let shown = path.display();
+    let looked = match fs::symlink_metadata(path) {
+        Ok(m) if m.file_type().is_file() => m,
+        Ok(_) => return err(format!("{shown} is not a regular file")),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(FirstEntry::None),
+        Err(e) => return err(format!("cannot inspect {shown}: {e}")),
+    };
+    let mut file =
+        File::open(path).map_err(|e| LedgerError(format!("cannot open {shown}: {e}")))?;
+    let opened = file
+        .metadata()
+        .map_err(|e| LedgerError(format!("cannot inspect {shown}: {e}")))?;
+    if (opened.dev(), opened.ino()) != (looked.dev(), looked.ino()) {
+        return err(format!("{shown} changed while it was being opened"));
+    }
+    let mut text = Vec::new();
+    file.read_to_end(&mut text)
+        .map_err(|e| LedgerError(format!("cannot read {shown}: {e}")))?;
+    if text.is_empty() {
+        return Ok(FirstEntry::None);
+    }
+    let Some(nl) = text.iter().position(|&b| b == b'\n') else {
+        return Ok(if torn_shows_genesis(&text) {
+            FirstEntry::TornGenesis
+        } else {
+            FirstEntry::Other
+        });
+    };
+    let entries = parse(&text[..=nl])
+        .map_err(|why| LedgerError(format!("the ledger at {shown} is not whole: {why}")))?;
+    Ok(match &entries[0].records[..] {
+        [Record::Genesis { instance, .. }] => FirstEntry::Genesis(instance.clone()),
+        _ => FirstEntry::Other,
+    })
+}
+
 /// What a look at the ledger found, before anything was changed.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Look {

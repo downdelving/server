@@ -159,7 +159,11 @@ pub fn run(
         .map_err(|_| "the clock is before 1970; the server stays shut".to_string())?
         .as_secs();
 
-    prepare_data_dir(&data_dir)?;
+    // A new test instance makes its own data directory, refusing one that
+    // appeared since `decide` looked (`test_instance::begin`).
+    if !matches!(start, test_instance::Start::New { .. }) {
+        prepare_data_dir(&data_dir)?;
+    }
 
     // The ledger, if configured, before the store and before anything
     // listens (A6). It comes first so that a ledger that keeps the server
@@ -202,16 +206,16 @@ pub fn run(
             let store = SqliteStore::open(&data_dir.join(STORE_FILE)).map_err(|e| e.to_string())?;
             (enrolment, store)
         }
-        test_instance::Start::New { second } => {
-            let (enrolment, store, instance) = test_instance::begin(&data_dir, &second, now)?;
+        test_instance::Start::New { root } => {
+            let (enrolment, store, instance) = test_instance::begin(&data_dir, &root, now)?;
             say(format!(
                 "a new scratch test instance, {instance}, is marked (RFD 0023 U2); it has no project accounts until its own file declares them"
             ));
             (Some(enrolment), store)
         }
         test_instance::Start::Reopen(r) => {
-            let (enrolment, store, settled) = test_instance::reopen(*r, &data_dir, now, say)?;
-            say(test_instance::describe(&enrolment, &settled));
+            let (enrolment, store, line) = test_instance::reopen(*r, &data_dir, now, say)?;
+            say(line);
             (Some(enrolment), store)
         }
     };

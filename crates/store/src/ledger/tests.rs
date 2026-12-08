@@ -1212,3 +1212,32 @@ fn a_genesis_anywhere_marks_a_look() {
     assert!(looked.look.is_marked());
     assert_eq!(looked.look.instance(), None, "not alone in entry 0");
 }
+
+#[test]
+fn the_first_entry_is_read_without_change() {
+    let d = dir("first");
+    assert_eq!(first_entry(&d.primary()), Ok(FirstEntry::None));
+    fs::write(d.primary(), b"").unwrap();
+    assert_eq!(first_entry(&d.primary()), Ok(FirstEntry::None));
+    let marked = chained_by_hand(GENESIS, 0, &[&[GENESIS_RECORD], &[ACCOUNT_RECORD]]);
+    write_lines(&d.primary(), &marked);
+    assert_eq!(
+        first_entry(&d.primary()),
+        Ok(FirstEntry::Genesis(
+            "inst-abcdefghijklmnopqrstuvwxyz234567".into()
+        ))
+    );
+    fs::write(d.primary(), &marked[0].as_bytes()[..50]).unwrap();
+    assert_eq!(first_entry(&d.primary()), Ok(FirstEntry::TornGenesis));
+    let before = fs::read(d.primary()).unwrap();
+    assert_eq!(fs::read(d.primary()).unwrap(), before);
+    fs::remove_file(d.primary()).unwrap();
+    written(&d, 2);
+    assert_eq!(first_entry(&d.primary()), Ok(FirstEntry::Other));
+    // A first line not chained from the start, and a link, are refused.
+    write_lines(&d.primary(), &marked[1..]);
+    assert!(first_entry(&d.primary()).is_err());
+    fs::remove_file(d.primary()).unwrap();
+    std::os::unix::fs::symlink(d.second(), d.primary()).unwrap();
+    assert!(first_entry(&d.primary()).is_err());
+}

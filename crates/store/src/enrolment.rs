@@ -637,16 +637,31 @@ impl Enrolment {
     /// instance identifier, which it returns. Refused on a ledger with any
     /// entry, so no ledger already in use can gain the mark this way.
     pub fn mark(&mut self, now: u64) -> Result<String, LedgerError> {
-        if self.instance.is_some() || !self.ledger.is_empty() {
-            return Err(LedgerError(
-                "only a new, empty ledger is marked as a test instance's (RFD 0023 U2)".into(),
-            ));
-        }
         let id = new_instance().map_err(|e| {
             LedgerError(format!(
                 "cannot draw an instance identifier from the operating system: {e}"
             ))
         })?;
+        self.mark_with(now, &id)?;
+        Ok(id)
+    }
+
+    /// [`Enrolment::mark`], with an identifier the caller drew with
+    /// [`new_instance`] beforehand, as `serve` does to name the second
+    /// copy's directory after it. Refused, writing nothing, for an
+    /// identifier not in its form, and on a ledger with any entry.
+    pub fn mark_with(&mut self, now: u64, id: &str) -> Result<(), LedgerError> {
+        if !is_instance_id(id) {
+            return Err(LedgerError(
+                "an instance identifier not in its form is refused".into(),
+            ));
+        }
+        if self.instance.is_some() || !self.ledger.is_empty() {
+            return Err(LedgerError(
+                "only a new, empty ledger is marked as a test instance's (RFD 0023 U2)".into(),
+            ));
+        }
+        let id = id.to_string();
         let entry = self.ledger.append(
             now,
             vec![Record::Genesis {
@@ -655,7 +670,7 @@ impl Enrolment {
             }],
         )?;
         self.apply_project(&entry)?;
-        Ok(id)
+        Ok(())
     }
 
     /// RFD 0023 U1: creates, at `now`, a project account for each of

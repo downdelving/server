@@ -43,19 +43,40 @@ fn hash(n: u32) -> String {
     pass_hash(&pass(n))
 }
 
-/// A profile-like configuration: the ledger and the terms version, and
-/// whatever `extra` adds.
+/// A profile-like configuration: the ledger, whose `second` is the root
+/// under which each instance's second copy gets a directory of its own,
+/// and the terms version, and whatever `extra` adds.
 fn config(s: &Scratch, second: &Second, terms: &str, extra: &str) -> PathBuf {
     let path = s.root.join("config.toml");
     fs::write(
         &path,
         format!(
             "[ledger]\nsecond = \"{}\"\n[porter]\nterms = \"{terms}\"\n{extra}",
-            second.0.join("ledger").display()
+            second.0.display()
         ),
     )
     .unwrap();
     path
+}
+
+/// A milestone server's configuration: its ledger's second copy is a file
+/// in `second`.
+fn plain_config(s: &Scratch, second: &Second) -> PathBuf {
+    let path = s.root.join("plain.toml");
+    fs::write(
+        &path,
+        format!(
+            "[ledger]\nsecond = \"{}\"\n",
+            second.0.join("plain-ledger").display()
+        ),
+    )
+    .unwrap();
+    path
+}
+
+/// The instance `g`'s second copy, in its own directory under the root.
+fn second_copy(second: &Second, g: &str) -> PathBuf {
+    second.0.join(g).join("ledger")
 }
 
 /// Writes the instance's own file, mode 0600, as the pass script will.
@@ -224,8 +245,16 @@ fn a_new_instance_is_marked_and_then_reopened() {
     assert_eq!(e[0]["records"][0]["test_instance"], "project-sessions");
     assert_eq!(
         fs::read(s.data().join("ledger")).unwrap(),
-        fs::read(second.0.join("ledger")).unwrap()
+        fs::read(second_copy(&second, &g)).unwrap()
     );
+    // Its second copy alone, in a private directory of its own.
+    let own = second.0.join(&g);
+    assert_eq!(
+        fs::metadata(&own).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    assert_eq!(fs::read_dir(&second.0).unwrap().count(), 1);
+    assert_eq!(fs::read_dir(&own).unwrap().count(), 1);
     // Reopened, with no accounts yet.
     let log = start_and_stop(&s, &config, true);
     assert!(log.contains(&format!("scratch test instance {g}")), "{log}");
@@ -267,7 +296,7 @@ fn an_existing_unmarked_directory_is_refused_and_unchanged() {
     );
     // A milestone-style directory: `use.log`, `live.sqlite`, an ordinary
     // ledger.
-    let mut server = Server::start_with(&s, &config);
+    let mut server = Server::start_with(&s, &plain_config(&s, &second));
     server.signal("TERM");
     assert!(server.wait_exit());
     assert!(s.data().join("use.log").exists() && s.data().join("live.sqlite").exists());
@@ -375,26 +404,105 @@ fn a_store_from_another_ledger_is_refused() {
 }
 
 #[test]
-fn a_second_copy_with_entries_is_refused_and_untouched() {
-    let second = second_device_or_skip!("ti-second");
-    let s = Scratch::without_data("ti-second");
-    let config = config(&s, &second, "1", "");
-    // A real ledger's second copy, as a mistaken `--second` would name.
-    let other = Scratch::without_data("ti-second-o");
-    let other_second = second_device_or_skip!("ti-second-o");
-    new_instance(&other, &config_on(&other, &other_second));
-    fs::copy(other_second.0.join("ledger"), second.0.join("ledger")).unwrap();
-    let log = refused(&s, &second, Some(&config), true, "already holds something");
+fn the_second_copies_root_must_be_a_directory_on_another_device() {
+    let second = second_device_or_skip!("ti-root");
+    let s = Scratch::without_data("ti-root");
+    // A file where the root should be, as a milestone's `second` would
+    // name, and a link to a directory.
+    let file = Second(second.0.join("a-file"));
+    fs::write(&file.0, b"").unwrap();
+    let config_f = config(&s, &file, "1", "");
+    refused(
+        &s,
+        &second,
+        Some(&config_f),
+        true,
+        "must name an existing directory",
+    );
+    let link = Second(second.0.join("a-link"));
+    fs::create_dir(second.0.join("real")).unwrap();
+    symlink(second.0.join("real"), &link.0).unwrap();
+    let log = refused(
+        &s,
+        &second,
+        Some(&config(&s, &link, "1", "")),
+        true,
+        "must name",
+    );
     assert!(log.contains("nothing was created"), "{log}");
-    // Not a regular file: a link to an empty one.
-    fs::remove_file(second.0.join("ledger")).unwrap();
-    fs::write(second.0.join("empty"), b"").unwrap();
-    symlink(second.0.join("empty"), second.0.join("ledger")).unwrap();
-    refused(&s, &second, Some(&config), true, "not a regular file");
+    std::mem::forget(file);
+    std::mem::forget(link);
+    // On the data directory's device.
+    let here = Second(s.root.join("same-device"));
+    fs::create_dir(&here.0).unwrap();
+    refused(&s, &second, Some(&config(&s, &here, "1", "")), true, "P32");
 }
 
-fn config_on(s: &Scratch, second: &Second) -> PathBuf {
-    config(s, second, "1", "")
+#[test]
+fn a_new_instance_refused_by_its_second_copy_leaves_nothing() {
+    // The review of #48's first step: the root is not writable. The start
+    // is refused, and no data directory is left to be taken for an
+    // instance later.
+    let second = second_device_or_skip!("ti-unwritable");
+    let s = Scratch::without_data("ti-unwritable");
+    let config_s = config(&s, &second, "1", "");
+    fs::set_permissions(&second.0, fs::Permissions::from_mode(0o500)).unwrap();
+    let log = refused(&s, &second, Some(&config_s), true, "nothing was created");
+    fs::set_permissions(&second.0, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(!s.data().exists(), "{log}");
+    // And a new path inside what looks like a data directory (its parent
+    // holds a store): refused, nothing made.
+    let inside = Scratch::without_data("ti-inside");
+    fs::write(inside.root.join("live.sqlite"), b"").unwrap();
+    let config_x = config(&inside, &second, "1", "");
+    refused(
+        &inside,
+        &second,
+        Some(&config_x),
+        true,
+        "inside what looks like a data directory",
+    );
+    assert_eq!(fs::read_dir(&second.0).unwrap().count(), 0);
+}
+
+#[test]
+fn a_directory_never_marked_never_takes_another_instance_s_genesis() {
+    // The review of #48's blocking finding: an existing directory with an
+    // empty ledger and no store, beside second copies holding another
+    // instance's genesis, is refused, and neither is changed. Its second
+    // copy is found by its own genesis, which it does not have, so another
+    // instance's cannot supply one.
+    let second = second_device_or_skip!("ti-takeover");
+    let a = Scratch::without_data("ti-takeover-a");
+    let config_a = config(&a, &second, "1", "");
+    let g = new_instance(&a, &config_a);
+    let y = Scratch::new("ti-takeover-y");
+    fs::write(y.data().join("ledger"), b"").unwrap();
+    let config_y = config(&y, &second, "1", "");
+    let log = refused(&y, &second, Some(&config_y), true, "never becomes one");
+    assert!(!log.contains(&g), "{log}");
+    // With A's own file copied in, it says so, and still takes nothing.
+    fs::copy(a.data().join("live.sqlite"), a.root.join("keep")).unwrap();
+    own_file(&y, &["a"], &[("a", 1, &g, now() + 3_600)]);
+    refused(
+        &y,
+        &second,
+        Some(&config_y),
+        true,
+        "carries no test instance's mark",
+    );
+    // A's own data directory, its ledger emptied by a partial delete: its
+    // second copy may repair it, never supply its genesis.
+    fs::write(a.data().join("ledger"), b"").unwrap();
+    refused(&a, &second, Some(&config_a), true, "never becomes one");
+    // A's directory with a milestone ledger's first line: still refused.
+    assert_eq!(
+        fs::read_to_string(second_copy(&second, &g))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
 }
 
 #[test]
@@ -407,13 +515,13 @@ fn the_interface_an_allowlist_and_a_binding_are_refused() {
         &with_interface,
         format!(
             "[ledger]\nsecond = \"{}\"\n[porter]\ninterface = true\nterms = \"1\"\n",
-            second.0.join("ledger").display()
+            second.0.display()
         ),
     )
     .unwrap();
     // On a new path: nothing is made.
     refused(&s, &second, Some(&with_interface), true, "interface is on");
-    new_instance(&s, &config);
+    let g = new_instance(&s, &config);
     refused(&s, &second, Some(&with_interface), true, "interface is on");
     // An allowlist, as a directory, a link, or a link to nothing.
     let allowlist = s.data().join("allowlist");
@@ -438,7 +546,7 @@ fn the_interface_an_allowlist_and_a_binding_are_refused() {
         records,
     };
     let line = format!("{}\n", serde_json::to_string(&entry).unwrap());
-    for copy in [s.data().join("ledger"), second.0.join("ledger")] {
+    for copy in [s.data().join("ledger"), second_copy(&second, &g)] {
         let mut text = fs::read(&copy).unwrap();
         text.extend_from_slice(line.as_bytes());
         fs::write(&copy, text).unwrap();
@@ -495,10 +603,7 @@ fn a_changed_terms_version_is_refused() {
     let none = s.root.join("none.toml");
     fs::write(
         &none,
-        format!(
-            "[ledger]\nsecond = \"{}\"\n",
-            second.0.join("ledger").display()
-        ),
+        format!("[ledger]\nsecond = \"{}\"\n", second.0.display()),
     )
     .unwrap();
     refused(&s, &second, Some(&none), true, "names no terms version");
@@ -582,13 +687,63 @@ fn a_first_start_stopped_before_its_store_is_finished_and_no_other() {
     refused(&s, &second, Some(&config), true, "the store is missing");
 }
 
+fn config_on(s: &Scratch, second: &Second) -> PathBuf {
+    config(s, second, "1", "")
+}
+
+#[test]
+fn a_store_missing_start_that_fails_leaves_the_instance_reopenable() {
+    // The review of #48: with the store missing and accounts declared, the
+    // store is made before any account, so a failure making it leaves the
+    // ledger at its genesis, and the next start finishes the instance.
+    let second = second_device_or_skip!("ti-half-3");
+    let s = Scratch::without_data("ti-half-3");
+    let config = config(&s, &second, "1", "");
+    let g = new_instance(&s, &config);
+    for f in ["live.sqlite", "use.log"] {
+        fs::remove_file(s.data().join(f)).unwrap();
+    }
+    own_file(&s, &["a"], &[]);
+    let blocker = s.data().join("live.sqlite-wal");
+    fs::create_dir(&blocker).unwrap();
+    let at = s.server_log().len();
+    let mut child = spawn(&s, Some(&config), true);
+    assert!(!wait_exit(&mut child));
+    let log = s.server_log()[at..].to_string();
+    assert!(log.contains("the ledger is as it was"), "{log}");
+    assert_eq!(entries(&s).len(), 1);
+    fs::remove_dir(&blocker).unwrap();
+    let _ = fs::remove_file(s.data().join("live.sqlite"));
+    let log = start_and_stop(&s, &config, true);
+    assert!(log.contains(&format!("scratch test instance {g}")), "{log}");
+    assert_eq!(entries(&s).len(), 2);
+}
+
+#[test]
+fn an_undeclared_account_is_named() {
+    let second = second_device_or_skip!("ti-undeclared");
+    let s = Scratch::without_data("ti-undeclared");
+    let config = config(&s, &second, "1", "");
+    new_instance(&s, &config);
+    own_file(&s, &["a"], &[]);
+    start_and_stop(&s, &config, true);
+    own_file(&s, &["c"], &[]);
+    let log = start_and_stop(&s, &config, true);
+    let e = entries(&s);
+    let a = e[1]["records"][0]["account"].as_str().unwrap();
+    assert!(
+        log.contains(&format!("not declared, so holding no pass: a {a}")),
+        "{log}"
+    );
+}
+
 #[test]
 fn a_torn_genesis_is_refused_and_never_cut() {
     let second = second_device_or_skip!("ti-torn");
     let s = Scratch::without_data("ti-torn");
     let config = config(&s, &second, "1", "");
-    new_instance(&s, &config);
-    for copy in [s.data().join("ledger"), second.0.join("ledger")] {
+    let g = new_instance(&s, &config);
+    for copy in [s.data().join("ledger"), second_copy(&second, &g)] {
         let text = fs::read(&copy).unwrap();
         fs::write(&copy, &text[..text.len() - 40]).unwrap();
     }
