@@ -45,7 +45,7 @@ pub fn operator_warning(terms: &str) -> Option<&str> {
 }
 
 const HEAD: &str = "<!DOCTYPE html>\n<html lang=\"en\"><head><meta charset=\"utf-8\"><title>";
-const STYLE: &str = "</title><style>body{font-family:sans-serif;max-width:46em;margin:2em auto;padding:0 1em;line-height:1.45}pre{white-space:pre-wrap;background:#f4f4f4;padding:1em}.warn{border:3px solid #a00;padding:1em;margin:1em 0}.pass{font-family:monospace;font-size:1.1em;background:#ffe;padding:1em;border:2px solid #880;word-break:break-all}</style></head><body>\n<h1>";
+const STYLE: &str = "</title><style>body{font-family:sans-serif;max-width:46em;margin:2em auto;padding:0 1em;line-height:1.45}pre{white-space:pre-wrap;background:#f4f4f4;padding:1em}.warn{border:3px solid #a00;padding:1em;margin:1em 0}li.warn{list-style-position:inside}.pass{font-family:monospace;font-size:1.1em;background:#ffe;padding:1em;border:2px solid #880;word-break:break-all}</style></head><body>\n<h1>";
 const TAIL: &str = "\n</body></html>\n";
 
 fn frame(title: &str, body: &str) -> String {
@@ -97,11 +97,16 @@ fn heading(line: &str) -> Option<(usize, &str)> {
 }
 
 /// Writes `text`'s inline Markdown, escaped: `` `code` ``, `**strong**`
-/// and `*emphasis*`. A marker with no partner is written as it stands.
+/// and `*emphasis*`. A marker with no partner is written as it stands, and
+/// so is a `*` inside a word (`2*3*4`): emphasis opens only on a `*` not
+/// preceded by a letter or digit, and closes only on one not followed by
+/// one.
 fn inline(out: &mut String, text: &str) {
     let mut rest = text;
     while let Some(i) = rest.find(['`', '*']) {
         escape_into(out, &rest[..i]);
+        // The character before the marker, in `text` (`rest` ends it).
+        let before = text[..text.len() - rest.len() + i].chars().next_back();
         let at = &rest[i..];
         if let Some(after) = at.strip_prefix('`') {
             if let Some(j) = after.find('`').filter(|&j| j > 0) {
@@ -127,8 +132,10 @@ fn inline(out: &mut String, text: &str) {
             let after = &at[1..];
             let closes = after.find('*').filter(|&j| {
                 j > 0
+                    && !before.is_some_and(char::is_alphanumeric)
                     && !after.starts_with(char::is_whitespace)
                     && !after[..j].ends_with(char::is_whitespace)
+                    && !after[j + 1..].starts_with(char::is_alphanumeric)
             });
             if let Some(j) = closes {
                 out.push_str("<em>");
@@ -144,7 +151,9 @@ fn inline(out: &mut String, text: &str) {
     escape_into(out, rest);
 }
 
-fn flush(out: &mut String, block: &mut Block, warning: &str) {
+/// Writes `block` out. `warning` is the first line of the item still to be
+/// boxed, taken when it is, so at most one item is.
+fn flush(out: &mut String, block: &mut Block, warning: &mut Option<&str>) {
     match std::mem::replace(block, Block::None) {
         Block::None => {}
         Block::Para(lines) => {
@@ -156,14 +165,15 @@ fn flush(out: &mut String, block: &mut Block, warning: &str) {
             out.push_str(if ordered { "<ol>\n" } else { "<ul>\n" });
             for (number, first, text) in items {
                 out.push_str("<li");
-                if let Some(n) = number {
+                if let Some(n) = &number {
                     // Digits only (`numbered`), so nothing to escape.
                     out.push_str(" value=\"");
-                    out.push_str(&n);
+                    out.push_str(n);
                     out.push('"');
                 }
-                if first == warning {
+                if number.as_deref() == Some("4") && *warning == Some(first.as_str()) {
                     out.push_str(" class=\"warn\"");
+                    *warning = None;
                 }
                 out.push('>');
                 inline(out, &text);
@@ -174,13 +184,15 @@ fn flush(out: &mut String, block: &mut Block, warning: &str) {
     }
 }
 
-/// The terms, rendered from their Markdown, in full and escaped. The list
-/// item whose first line is `warning` (point 4, [`operator_warning`]) is set
-/// apart in place, in a box, so the page shows it verbatim and once.
+/// The terms, rendered from their Markdown, in full and escaped. The first
+/// list item numbered 4 whose first line is `warning` (point 4,
+/// [`operator_warning`]) is set apart in place, in a box, so the page shows
+/// it verbatim and once; a later repeat of the line is not boxed.
 /// Headings start at `<h3>`, under the page's own.
 pub fn terms_html(terms: &str, warning: &str) -> String {
     let mut out = String::with_capacity(terms.len() * 2);
     let mut block = Block::None;
+    let warning = &mut Some(warning);
     for line in terms.lines() {
         let line = line.trim_end();
         if line.trim().is_empty() {
@@ -446,6 +458,45 @@ mod tests {
             terms_html("- a\n- `b`\n\n####### c\n", ""),
             "<ul>\n<li>a</li>\n<li><code>b</code></li>\n</ul>\n<p>####### c</p>\n"
         );
+    }
+
+    #[test]
+    fn only_the_first_point_4_is_boxed() {
+        // A repeat of the line, in a later list, is not boxed again.
+        let terms = "1. a\n4. warn\n\nText.\n\n4. warn\n";
+        let html = terms_html(terms, operator_warning(terms).unwrap());
+        assert_eq!(html.matches("class=\"warn\"").count(), 1, "{html}");
+        assert!(html.starts_with(
+            "<ol>\n<li value=\"1\">a</li>\n<li value=\"4\" class=\"warn\">warn</li>\n</ol>\n"
+        ));
+        assert!(html.ends_with("<ol>\n<li value=\"4\">warn</li>\n</ol>\n"));
+        // Nor is an item of another number, or a bullet, with the same text.
+        assert_eq!(
+            terms_html("- 4. warn\n5. x\n", "4. warn"),
+            "<ul>\n<li>4. warn</li>\n</ul>\n<ol>\n<li value=\"5\">x</li>\n</ol>\n"
+        );
+    }
+
+    #[test]
+    fn a_star_inside_a_word_is_literal() {
+        let cases = [
+            ("2*3*4", "2*3*4"),
+            ("a*b* c", "a*b* c"),
+            ("*a*b", "*a*b"),
+            ("x *a* y", "x <em>a</em> y"),
+            ("(*a*).", "(<em>a</em>)."),
+            ("*a*", "<em>a</em>"),
+            ("**a** and 2*3", "<strong>a</strong> and 2*3"),
+            ("**2*3*4**", "<strong>2*3*4</strong>"),
+            ("é*a*", "é*a*"),
+            ("*a*é", "*a*é"),
+            ("<*a*>&2*<b>*3", "&lt;<em>a</em>&gt;&amp;2*&lt;b&gt;*3"),
+        ];
+        for (text, want) in cases {
+            let mut out = String::new();
+            inline(&mut out, text);
+            assert_eq!(out, want, "{text}");
+        }
     }
 
     #[test]
