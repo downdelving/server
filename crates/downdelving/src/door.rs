@@ -12,12 +12,14 @@
 //! Every use (each connection before a session is opened for it, each tool
 //! call before it is carried out, and each request that is not one of the
 //! protocol's fixed methods before it is answered) is written to the use log
-//! ([`crate::uselog`]), and a log that cannot be written shuts the door. It
-//! is the server's only door: there is no TCP and no HTTP. The one other
-//! listener, the porter's interface (RFD 0019 M11), is an internal
-//! interface, not a door (RFD 0011 Z1); it is bound here too, by
+//! ([`crate::uselog`]), and a log that cannot be written shuts the door.
+//! There is no TCP and no HTTP. The porter's interface (RFD 0019 M11) is an
+//! internal interface, not a door (RFD 0011 Z1); it is bound here too, by
 //! [`bind_interface`], so that this module stays the only one that binds a
-//! listener (Z5), and served by `crate::interface`.
+//! listener (Z5), and served by `crate::interface`. The MCP front door (RFD
+//! 0012 W5), on the branch that carries it, is bound here by [`bind`] from
+//! its row and served by `crate::front`; a run that binds it does not bind
+//! this door (`crate::serve`).
 //!
 //! Each connection is one session, attached to the played character. A
 //! connection never touches world state; it sends commands to the world loop
@@ -340,7 +342,9 @@ async fn respond(
     };
     let answered = door.methods.iter().find(|m| m.is_request(&method));
     Some(match answered {
-        Some(Method::Initialize) => mcp::result(id, mcp::initialize_result(&params)),
+        Some(Method::Initialize) => {
+            mcp::result(id, mcp::initialize_result(&params, door.instructions))
+        }
         Some(Method::Ping) => mcp::result(id, json!({})),
         Some(Method::ToolsList) => {
             mcp::result(id, json!({ "tools": mcp::tool_definitions(door.tools) }))

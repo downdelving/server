@@ -2,10 +2,10 @@
 //! command is under, and which lines allow an act.
 //!
 //! Y1 puts the policy in `server`'s reviewed deployment files (0008 I18). None
-//! exists yet: the configuration that will name one comes with the front door
-//! that needs it, which is built on a branch (RFD 0012 W1). Until then the one
-//! policy file in the repository is a test fixture, `tests/fixture/policy`,
-//! holding 0009 Y4's two `play` lines.
+//! exists yet. The configuration names one (`[policy] file`, read by the
+//! `downdelving` binary) on the branch that carries the front door (RFD 0012
+//! W1); the one policy file in the repository is a test fixture,
+//! `tests/fixture/policy`, holding 0009 Y4's two `play` lines.
 //!
 //! # The file
 //!
@@ -26,9 +26,17 @@
 //!   is a row of [`crate::table::TABLE`], written as the table writes it, and
 //!   listed once in the whole file, under the act its row gives (Y2: "each
 //!   front-door command is listed under exactly one act"). `quit` is never a
-//!   command (W10) and is not listed.
+//!   command (W10) and is not listed. Every row is under `play`, so `release`
+//!   and `keep` have no command to list yet.
 //! - `<who> <act> <target> <condition>` is a line. `who` is `base`, the base
-//!   set; `target` is `character`; `condition` is `own` or `free`.
+//!   set. The line must be one of Y4's four, as Y4 words them:
+//!
+//!   ```text
+//!   base play character own
+//!   base play character free
+//!   base release personal-character own
+//!   base keep draft own
+//!   ```
 //!
 //! There is no wildcard and no pattern (Y1). Anything else makes the file
 //! malformed, and a malformed or missing policy allows nothing: every command
@@ -38,14 +46,18 @@
 //! - *No role.* Fact 4 holds (0008 I15): no account holds a role, so a line
 //!   for one would give nothing. A holder but `base` is refused, and the
 //!   grants file (Y10) and gate 4's RFD bring roles in.
-//! - *No act but `play`, no target but a character, no `ground`.* No command
-//!   of the table is under another act or names a ground; W11's further
-//!   commands, and the lines for them, come "by the RFD that needs them".
-//!
-//! *For the first real policy file (plan B1).* A deployment policy holding
-//! Y4's whole base set, its `release` and `keep` lines included, is refused
-//! here as malformed, and so allows nothing. The parser must be widened to
-//! those acts and targets with, or before, the first real policy file.
+//! - *The base set is Y4's, and no wider.* Y4 is a *(gate)* default: a base
+//!   line it does not state (`base build ...`, `base play draft own`) would
+//!   widen the base set, which "only by leaving the role, by a `gate` RFD"
+//!   may happen, so it is refused rather than read. No `ground` (Y5's
+//!   `quarantine` alone uses one).
+//! - *What exists is all a line grants.* The `release` and `keep` lines are
+//!   read so that a deployment policy can state Y4 whole (plan B1, the first
+//!   reader of a real policy file), but no command is under either act, and
+//!   the check asks only about characters under `play`
+//!   ([`crate::check`]), so they allow nothing today. `personal-character`
+//!   is a target no character is yet: every character reads as pooled until
+//!   bindings come on merge (0007 D18).
 //!
 //! A command the file does not list is refused when it is given. No command
 //! of the binary prints the policy yet (Y1; the plan defers it, since 0011 Z1
@@ -61,18 +73,26 @@ use crate::table::{Act, TABLE};
 pub enum Target {
     /// A character, pooled or personal (0007 D16).
     Character,
+    /// A personal character (0007 D16), for `release` (Y4).
+    PersonalCharacter,
+    /// A draft (0007 D2), for `keep` (Y4).
+    Draft,
 }
 
 impl Target {
     pub fn name(self) -> &'static str {
         match self {
             Target::Character => "character",
+            Target::PersonalCharacter => "personal-character",
+            Target::Draft => "draft",
         }
     }
 
     fn named(word: &str) -> Option<Target> {
         match word {
             "character" => Some(Target::Character),
+            "personal-character" => Some(Target::PersonalCharacter),
+            "draft" => Some(Target::Draft),
             _ => None,
         }
     }
@@ -113,6 +133,31 @@ pub struct Line {
     pub target: Target,
     pub condition: Condition,
 }
+
+/// RFD 0009 Y4's base set, the only lines `base` may hold: a *(gate)*
+/// default, so a line it does not state is refused, never read.
+pub const BASE_SET: [Line; 4] = [
+    Line {
+        act: Act::Play,
+        target: Target::Character,
+        condition: Condition::Own,
+    },
+    Line {
+        act: Act::Play,
+        target: Target::Character,
+        condition: Condition::Free,
+    },
+    Line {
+        act: Act::Release,
+        target: Target::PersonalCharacter,
+        condition: Condition::Own,
+    },
+    Line {
+        act: Act::Keep,
+        target: Target::Draft,
+        condition: Condition::Own,
+    },
+];
 
 /// A policy file, read and found well formed.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -189,6 +234,15 @@ impl Policy {
                         condition: Condition::named(condition)
                             .ok_or_else(|| at(format!("`{condition}` is not a condition")))?,
                     };
+                    if !BASE_SET.contains(&line) {
+                        return Err(at(format!(
+                            "`base {} {} {}` is not a line of the base set (RFD 0009 Y4), \
+                             which no policy file widens",
+                            line.act.name(),
+                            line.target.name(),
+                            line.condition.name()
+                        )));
+                    }
                     if policy.lines.contains(&line) {
                         return Err(at("repeats an earlier line".to_string()));
                     }
@@ -292,6 +346,33 @@ mod tests {
         }
     }
 
+    /// Y4's whole base set is read (plan B1's obligation: the first real
+    /// policy file states it), and its `release` and `keep` lines grant
+    /// nothing that exists: no command is under either act, and a
+    /// character's `play` is decided by the `play` lines alone.
+    #[test]
+    fn the_whole_base_set_is_read_and_grants_only_what_exists() {
+        let text = "commands play look go attach detach wait\n\
+                    base play character own\n\
+                    base play character free\n\
+                    base release personal-character own\n\
+                    base keep draft own\n";
+        let p = Policy::parse(text).unwrap();
+        assert_eq!(p.lines(), BASE_SET);
+        for row in TABLE {
+            assert_ne!(p.act_of(row.name), Some(Act::Release), "{}", row.name);
+            assert_ne!(p.act_of(row.name), Some(Act::Keep), "{}", row.name);
+        }
+        // Without the `play` lines, nothing about a character is allowed.
+        let rest = Policy::parse(
+            "commands play look\nbase release personal-character own\nbase keep draft own\n",
+        )
+        .unwrap();
+        assert!(!rest.allows(Act::Play, Target::Character, |_| true));
+        assert!(!rest.allows(Act::Release, Target::Character, |_| true));
+        assert!(!rest.allows(Act::Keep, Target::Character, |_| true));
+    }
+
     #[test]
     fn a_missing_policy_cannot_be_read() {
         let e = Policy::load(&fixture().with_file_name("no-such-policy")).unwrap_err();
@@ -310,7 +391,19 @@ mod tests {
             ("commands build look", "not an act"),
             ("wizard play character free", "not `base`"),
             ("base build character own", "not an act"),
-            ("base play draft own", "not a kind of target"),
+            ("base play draft own", "not a line of the base set"),
+            ("base play dragon own", "not a kind of target"),
+            ("base release character own", "not a line of the base set"),
+            (
+                "base release personal-character free",
+                "not a line of the base set",
+            ),
+            ("base keep draft free", "not a line of the base set"),
+            ("base keep character own", "not a line of the base set"),
+            ("commands release look", "the table puts it under play"),
+            ("commands keep", "no command is listed"),
+            ("base submit draft own", "not an act"),
+            ("base quarantine draft own", "not an act"),
             ("base play character ground", "not a condition"),
             ("base play character *", "not a condition"),
             (

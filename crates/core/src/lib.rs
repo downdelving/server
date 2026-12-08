@@ -182,6 +182,14 @@ impl WorldHandle {
     /// The queued events its answer carries leave the session's queue only
     /// once this has them: if it is dropped before, they are put back for
     /// the session's next request or wait ([`queue`]).
+    ///
+    /// *One at a time.* A door sends one session's requests and waits
+    /// strictly one after another (RFD 0012 W5, W16): two at once on one
+    /// session could each take the same put-back events, and so show them
+    /// twice. *Dropping one.* Only queued events are put back: if a request
+    /// is dropped after the loop has taken it up, its own events (its
+    /// outcome) are lost with it, though what it did stands. So a door
+    /// cancels no request in flight but [`wait`](Self::wait).
     pub async fn request(&self, session: SessionId, request: Request) -> Result<Answer, Failure> {
         let (answer, loan) = self
             .ask(|reply| Command::Request {
@@ -215,6 +223,9 @@ impl WorldHandle {
     /// an event is queued, with every queued event up to 20; at the timeout,
     /// with none; or when the session ends, with the reason, as a
     /// [`Failure`]. Waking renews nothing more.
+    ///
+    /// Like [`request`](Self::request), one at a time on a session; unlike
+    /// it, a wait may be dropped while it sleeps, losing nothing.
     ///
     /// `sleep` gives the future that resolves at the timeout: the door's
     /// timer, such as `tokio::time::sleep`, and a test's own future, so no

@@ -4,8 +4,9 @@
 //! Methods: `initialize`, `ping`, `tools/list` and `tools/call`; the
 //! protocol's notifications (`notifications/...`, such as
 //! `notifications/initialized`) are accepted and ignored. Batches are not
-//! supported. There are exactly two tools, [`TOOLS`]. The door logs every
-//! other method before refusing it (see `door::respond`).
+//! supported. The milestone's door has exactly two tools, [`TOOLS`], and logs
+//! every other method before refusing it (see `door::respond`). The front
+//! door (`crate::front`) speaks the same subset after its pass line.
 //!
 //! [`Method`] and [`TOOLS`] are what a row of the table of doors
 //! (`crate::doors`) is made of: the dispatcher answers only the methods its
@@ -255,8 +256,8 @@ pub fn error(id: Value, code: i64, message: &str) -> Value {
     json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } })
 }
 
-/// The result of `initialize`.
-pub fn initialize_result(params: &Value) -> Value {
+/// The result of `initialize`, for a door whose row gives `instructions`.
+pub fn initialize_result(params: &Value, instructions: &str) -> Value {
     let asked = params.get("protocolVersion").and_then(Value::as_str);
     let version = PROTOCOL_VERSIONS
         .iter()
@@ -266,7 +267,7 @@ pub fn initialize_result(params: &Value) -> Value {
         "protocolVersion": version,
         "capabilities": { "tools": { "listChanged": false } },
         "serverInfo": { "name": "downdelving", "version": env!("CARGO_PKG_VERSION") },
-        "instructions": "You are a character in Downdelving, a text world. Use `look` to see where you are and `go` with an exit's name to move.",
+        "instructions": instructions,
     })
 }
 
@@ -569,11 +570,11 @@ mod tests {
     #[test]
     fn negotiates_protocol_version() {
         assert_eq!(
-            initialize_result(&json!({"protocolVersion": "2024-11-05"}))["protocolVersion"],
+            initialize_result(&json!({"protocolVersion": "2024-11-05"}), "")["protocolVersion"],
             "2024-11-05"
         );
         assert_eq!(
-            initialize_result(&json!({"protocolVersion": "1999-01-01"}))["protocolVersion"],
+            initialize_result(&json!({"protocolVersion": "1999-01-01"}), "")["protocolVersion"],
             PROTOCOL_VERSIONS[0]
         );
     }

@@ -9,8 +9,19 @@
 //! table cannot claim one thing while the door does another.
 //!
 //! No door depends on a compile-time feature or an environment variable, and
-//! none is enabled by a setting, so every row is always printed and none
-//! carries `setting`.
+//! every row is always printed. The milestone's door is enabled by no
+//! setting and carries none. The MCP front door (RFD 0012 W5,
+//! [`MCP_FRONT_DOOR`]) is enabled by one, `[mcp] door = true`, and is printed
+//! with it (Z5: "One that a setting enables is printed with that setting").
+//!
+//! *The front door fails the `doors` job, by design.* It is printed with
+//! `kind = "front"` and `authentication = "pass"`, which format 1 does not
+//! take, and it has no entry in `registry/back-doors.toml`, being no back
+//! door. RFD 0012 W1: Z6's job "fails any build of `main` that carries a
+//! front door ... Until then a front door is built only on a branch and run
+//! only in a test instance". So this row lives on the branch
+//! `front-door/mcp` alone, until a `gate` RFD naming Z6 changes the job; it
+//! is not hidden from `doors` to make the job pass (Z5).
 //!
 //! The table also holds the internal interfaces this binary can serve (RFD
 //! 0011 Z1), [`INTERFACES`]: today the porter's (RFD 0019 M11), which
@@ -57,15 +68,69 @@ impl Transport {
     }
 }
 
+/// What kind of door a row is (RFD 0011; RFD 0012 "Terms").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    /// A back door: a registered tool with no authentication of its own
+    /// (RFD 0011), served by `crate::door`.
+    Tool,
+    /// A front door (RFD 0012): it opens a session only for an account a
+    /// pass proves (RFD 0008 I13), served by `crate::front`.
+    Front,
+}
+
+impl Kind {
+    /// The name `doors` prints.
+    pub fn name(self) -> &'static str {
+        match self {
+            Kind::Tool => "tool",
+            Kind::Front => "front",
+        }
+    }
+}
+
+/// How a door proves who is connecting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Authentication {
+    /// Nothing but the socket's modes (RFD 0011 Z8).
+    None,
+    /// A pass, on the connection's first line (RFD 0012 W5; RFD 0008 I14).
+    Pass,
+}
+
+impl Authentication {
+    /// The name `doors` prints.
+    pub fn name(self) -> &'static str {
+        match self {
+            Authentication::None => "none",
+            Authentication::Pass => "pass",
+        }
+    }
+}
+
 /// One door: everything the listener and the dispatcher are given.
 ///
-/// `doors` also prints `kind = "tool"`, `protocol = "mcp"` and
-/// `authentication = "none"` for every door: no other kind, protocol or
-/// authentication exists in this binary.
+/// `doors` also prints `protocol = "mcp"` for every door: no other protocol
+/// exists in this binary.
 #[derive(Debug)]
 pub struct Door {
-    /// The id of its entry in `registry/back-doors.toml`.
+    /// The id of its entry in `registry/back-doors.toml`, for a back door;
+    /// for a front door, the name it is printed under, which no entry has.
     pub id: &'static str,
+    pub kind: Kind,
+    pub authentication: Authentication,
+    /// The setting that turns it on, if it is off without one (Z5).
+    pub setting: Option<&'static str>,
+    /// Its log under the data directory: the use log for a back door (RFD
+    /// 0011 Z11), the door's own log for a front door (RFD 0012 W21).
+    pub log: &'static str,
+    /// What `initialize` tells the client.
+    pub instructions: &'static str,
+    /// The setting under which this door is not bound, if any: the
+    /// milestone's door is not bound in a run that turns the front door on
+    /// (`crate::serve`). Printed as a comment, which format 1 has no key for
+    /// (Z5: a door's reach as it is, not narrower or wider in print).
+    pub not_bound_when: Option<&'static str>,
     pub transport: Transport,
     /// The socket's directory, under the data directory.
     pub socket_dir: &'static str,
@@ -94,6 +159,12 @@ impl Door {
 /// authentication. See `crate::door`.
 pub static MILESTONE_SOCKET_DOOR: Door = Door {
     id: "milestone-socket-door",
+    kind: Kind::Tool,
+    authentication: Authentication::None,
+    setting: None,
+    not_bound_when: Some(MCP_SETTING),
+    log: USE_LOG,
+    instructions: "You are a character in Downdelving, a text world. Use `look` to see where you are and `go` with an exit's name to move.",
     transport: Transport::UnixSocket,
     socket_dir: "door",
     socket_name: "world.sock",
@@ -109,9 +180,42 @@ pub static MILESTONE_SOCKET_DOOR: Door = Door {
     tools: TOOLS,
 };
 
+/// The setting that turns the MCP front door on (RFD 0012 W2).
+pub const MCP_SETTING: &str = "[mcp] door = true, in the configuration read at start";
+
+/// The MCP front door (RFD 0012 W5): MCP over a Unix-domain socket,
+/// `<data>/mcp/mcp.sock`, mode 0600, in a directory of mode 0700, the pass
+/// on the connection's first line. Off unless [`MCP_SETTING`] is set; when
+/// it is, the milestone's door is not bound in that run. Its log is
+/// `<data>/door.log` (W21). It answers the protocol's fixed methods only:
+/// its tools, made from `core`'s table (W10, W15), come in the next step.
+/// See `crate::front`.
+pub static MCP_FRONT_DOOR: Door = Door {
+    id: "mcp-front-door",
+    kind: Kind::Front,
+    authentication: Authentication::Pass,
+    setting: Some(MCP_SETTING),
+    not_bound_when: None,
+    log: crate::front::DOOR_LOG,
+    instructions: "This is Downdelving's MCP front door, on a test instance. This build answers only the protocol's fixed methods; it has no tools yet.",
+    transport: Transport::UnixSocket,
+    socket_dir: "mcp",
+    socket_name: "mcp.sock",
+    socket_mode: 0o600,
+    directory_mode: 0o700,
+    methods: &[
+        Method::Initialize,
+        Method::Ping,
+        Method::ToolsList,
+        Method::Notifications,
+    ],
+    tools: &[],
+};
+
 /// Every door this binary can expose. There is no other listener but the
-/// internal interfaces below: no TCP, no HTTP.
-pub static DOORS: &[&Door] = &[&MILESTONE_SOCKET_DOOR];
+/// internal interfaces below: no TCP, no HTTP. One run binds the milestone's
+/// door or the front door, never both (`crate::serve`).
+pub static DOORS: &[&Door] = &[&MILESTONE_SOCKET_DOOR, &MCP_FRONT_DOOR];
 
 /// One internal interface (RFD 0011 Z1): everything its listener and its
 /// dispatcher are given.
@@ -182,7 +286,7 @@ pub fn table() -> String {
         let _ = writeln!(out);
         let _ = writeln!(out, "[[door]]");
         let _ = writeln!(out, "id = {}", quote(door.id));
-        let _ = writeln!(out, "kind = \"tool\"");
+        let _ = writeln!(out, "kind = {}", quote(door.kind.name()));
         let _ = writeln!(out, "protocol = \"mcp\"");
         let _ = writeln!(out, "transport = {}", quote(door.transport.name()));
         let _ = writeln!(
@@ -192,8 +296,31 @@ pub fn table() -> String {
         );
         let _ = writeln!(out, "socket_mode = \"{:04o}\"", door.socket_mode);
         let _ = writeln!(out, "directory_mode = \"{:04o}\"", door.directory_mode);
-        let _ = writeln!(out, "authentication = \"none\"");
-        let _ = writeln!(out, "use_log = {}", quote(&format!("<data>/{USE_LOG}")));
+        let _ = writeln!(
+            out,
+            "authentication = {}",
+            quote(door.authentication.name())
+        );
+        if let Some(setting) = door.setting {
+            let _ = writeln!(out, "setting = {}", quote(setting));
+        }
+        if let Some(setting) = door.not_bound_when {
+            let _ = writeln!(out, "# not bound in a run with {setting}");
+        }
+        match door.kind {
+            Kind::Tool => {
+                let _ = writeln!(out, "use_log = {}", quote(&format!("<data>/{}", door.log)));
+            }
+            // A front door's log is not the use log (W21; 0011 Z11), so it
+            // is not printed as one.
+            Kind::Front => {
+                let _ = writeln!(
+                    out,
+                    "# log = \"<data>/{}\", the door's own log, not the use log (RFD 0012 W21)",
+                    door.log
+                );
+            }
+        }
         let _ = writeln!(out, "methods = {}", list(methods.into_iter().map(quote)));
         let mut tools: Vec<&Tool> = door.tools.iter().collect();
         tools.sort_unstable_by_key(|t| t.name);
@@ -257,6 +384,7 @@ socket = "<data>/door/world.sock"
 socket_mode = "0600"
 directory_mode = "0700"
 authentication = "none"
+# not bound in a run with [mcp] door = true, in the configuration read at start
 use_log = "<data>/use.log"
 methods = ["initialize", "notifications/*", "ping", "tools/call", "tools/list"]
 
@@ -267,6 +395,19 @@ arguments = [{ name = "exit", type = "identifier" }]
 [[door.tool]]
 name = "look"
 arguments = []
+
+[[door]]
+id = "mcp-front-door"
+kind = "front"
+protocol = "mcp"
+transport = "unix-socket"
+socket = "<data>/mcp/mcp.sock"
+socket_mode = "0600"
+directory_mode = "0700"
+authentication = "pass"
+setting = "[mcp] door = true, in the configuration read at start"
+# log = "<data>/door.log", the door's own log, not the use log (RFD 0012 W21)
+methods = ["initialize", "notifications/*", "ping", "tools/list"]
 
 [[interface]]
 # socket = "<data>/porter/porter.sock", socket_mode = "0600", directory_mode = "0700"

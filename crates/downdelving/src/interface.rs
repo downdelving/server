@@ -215,6 +215,12 @@ pub const REVOKE_PASS_FLOOR: Duration = Duration::from_secs(1);
 /// then fails closed: the interface refuses every request until the server
 /// restarts (see [`Registry`]'s implementation for it), and a door must
 /// refuse every pass.
+///
+/// The lock is a `std` mutex, and the interface holds it across the
+/// ledger's writes and their fsyncs. So no holder takes it on an async
+/// runtime's thread: the interface calls in `spawn_blocking`, and so does
+/// the front door for every lookup (`crate::front`), or a slow disk would
+/// stall every connection on the runtime.
 pub type SharedEnrolment = Arc<Mutex<Enrolment>>;
 
 /// Shares `enrolment` (see [`SharedEnrolment`]).
