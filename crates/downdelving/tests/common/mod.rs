@@ -228,13 +228,28 @@ pub struct Client {
 
 impl Client {
     pub fn start(s: &Scratch) -> Client {
-        let mut child = Command::new(bin())
-            .arg("connect")
+        let mut cmd = Command::new(bin());
+        cmd.arg("connect").arg("--data").arg(s.data());
+        Client::spawn(cmd.stderr(Stdio::inherit()))
+    }
+
+    /// `connect --pass-file <pass_file>`, to the MCP front door (RFD 0012
+    /// W5), its standard error written to `stderr`.
+    pub fn start_front(s: &Scratch, pass_file: &Path, stderr: &Path) -> Client {
+        let log = fs::File::create(stderr).unwrap();
+        let mut cmd = Command::new(bin());
+        cmd.arg("connect")
             .arg("--data")
             .arg(s.data())
+            .arg("--pass-file")
+            .arg(pass_file);
+        Client::spawn(cmd.stderr(log))
+    }
+
+    fn spawn(cmd: &mut Command) -> Client {
+        let mut child = cmd
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
             .spawn()
             .unwrap();
         let stdin = child.stdin.take().unwrap();
@@ -383,12 +398,23 @@ pub const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
 /// Writes an allowlist snapshot listing `did`, fetched at `fetched`, in the
 /// form `crate::allowlist` defines, as the step 4 script will.
 pub fn snapshot(s: &Scratch, name: &str, did: &str, fetched: u64) {
+    snapshot_of(s, name, &[did], fetched);
+}
+
+/// [`snapshot`], listing every DID in `dids`.
+pub fn snapshot_of(s: &Scratch, name: &str, dids: &[&str], fetched: u64) {
     let dir = s.data().join("allowlist");
     let snap = dir.join(name);
     fs::create_dir_all(&snap).unwrap();
-    let list = format!(
-        "[[entry]]\ndid = \"{did}\"\nquote = \"This is my DID.\"\nwhere = \"owner record\"\nwhen = 2026-12-07\n"
-    );
+    let list: String = dids
+        .iter()
+        .map(|did| {
+            format!(
+                "[[entry]]\ndid = \"{did}\"\nquote = \"This is my DID.\"\nwhere = \"owner record\"\nwhen = 2026-12-07\n"
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
     let terms = "The terms, version 1.\n";
     let mut manifest = format!("format = 1\ncommit = \"{COMMIT}\"\nfetched = {fetched}\n");
     for (file, text) in [("allowlist.toml", list.as_str()), ("terms-1.md", terms)] {
