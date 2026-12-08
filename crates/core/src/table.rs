@@ -40,13 +40,23 @@ impl Tag {
 }
 
 /// An act of RFD 0009 (Y2, Y4), under which the check allows or refuses a
-/// command. Only the acts some row of the table is under are listed; the
-/// others join with the commands that need them (W11: "Further commands are
-/// named, in this table's form, by the RFD that needs them").
+/// command. Every row of the table is under `play`. The base set's other two
+/// acts (Y4), `release` and `keep`, are named so that a policy file holding
+/// Y4's whole base set can be read (`crate::policy`); no row is under either
+/// yet, so a line for one allows nothing until the commands come "by the RFD
+/// that needs them" (W11). Y5's acts (`build`, `submit`, `quarantine`) never
+/// enter the base set (Y4, "R1's test") and are not named here: they join
+/// with roles (fact 4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Act {
     /// Attaching, and the commands of play (0009 Y4).
     Play,
+    /// Releasing a personal character, and cancelling it (0009 Y4; 0007 C4,
+    /// D20). No command yet.
+    Release,
+    /// Listing, reading and discarding a draft (0009 Y4; 0007 D2). No command
+    /// yet.
+    Keep,
 }
 
 impl Act {
@@ -55,6 +65,8 @@ impl Act {
     pub fn name(self) -> &'static str {
         match self {
             Act::Play => "play",
+            Act::Release => "release",
+            Act::Keep => "keep",
         }
     }
 
@@ -63,6 +75,8 @@ impl Act {
     pub fn named(word: &str) -> Option<Act> {
         match word {
             "play" => Some(Act::Play),
+            "release" => Some(Act::Release),
+            "keep" => Some(Act::Keep),
             _ => None,
         }
     }
