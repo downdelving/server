@@ -102,14 +102,31 @@ impl ArgType {
     pub fn accepts(self, given: &str) -> bool {
         match self {
             ArgType::Identifier { max } => given.chars().count() <= max && is_identifier(given),
-            ArgType::Seconds { max, .. } => {
-                // Digits only, so no sign, space or exponent; and not so many
-                // that the number cannot be read.
-                !given.is_empty()
-                    && given.len() <= 3
-                    && given.bytes().all(|b| b.is_ascii_digit())
-                    && given.parse::<u32>().is_ok_and(|s| s <= max)
-            }
+            ArgType::Seconds { .. } => self.seconds_in_text(given).is_some(),
+        }
+    }
+
+    /// The seconds a text door's argument gives, if this is a type of
+    /// seconds and `given` is one within its limits: digits only, so no
+    /// sign, space, point or exponent, and no leading zero but in `0`
+    /// itself, as [`ArgType::requirement`] says.
+    pub fn seconds_in_text(self, given: &str) -> Option<u32> {
+        let well_formed = !given.is_empty()
+            && given.bytes().all(|b| b.is_ascii_digit())
+            && (given == "0" || !given.starts_with('0'));
+        if !well_formed {
+            return None;
+        }
+        // More digits than any u64 holds are past every limit.
+        self.seconds(given.parse::<u64>().unwrap_or(u64::MAX))
+    }
+
+    /// The seconds an integer argument gives, as MCP sends one, if this is a
+    /// type of seconds and `given` is within its limits.
+    pub fn seconds(self, given: u64) -> Option<u32> {
+        match self {
+            ArgType::Seconds { max, .. } if given <= u64::from(max) => u32::try_from(given).ok(),
+            _ => None,
         }
     }
 
@@ -121,7 +138,9 @@ impl ArgType {
                 "an identifier of at most {max} characters: lowercase letters, digits and single hyphens, such as `east` or `long-hall`, or such names joined by `/`"
             ),
             ArgType::Seconds { max, default } => {
-                format!("a whole number of seconds from 0 to {max}; {default} if not given")
+                format!(
+                    "a whole number of seconds from 0 to {max}, in digits with no leading zero; {default} if not given"
+                )
             }
         }
     }
@@ -363,8 +382,9 @@ mod tests {
         }
         assert!(!id.accepts(&"a".repeat(IDENTIFIER_MAX + 1)));
 
-        for good in ["0", "30", "120", "007"] {
+        for (good, seconds) in [("0", 0), ("7", 7), ("30", 30), ("120", 120)] {
             assert!(WAIT.accepts(good), "{good:?}");
+            assert_eq!(WAIT.seconds_in_text(good), Some(seconds));
         }
         for bad in [
             "",
@@ -372,13 +392,25 @@ mod tests {
             "-1",
             "+1",
             " 1",
+            "1 ",
             "1.5",
             "1e2",
+            "00",
+            "007",
             "0120",
             "4294967296",
+            "99999999999999999999999",
         ] {
             assert!(!WAIT.accepts(bad), "{bad:?}");
+            assert_eq!(WAIT.seconds_in_text(bad), None, "{bad:?}");
         }
+        // MCP's integer argument, typed, without being written out first.
+        assert_eq!(WAIT.seconds(0), Some(0));
+        assert_eq!(WAIT.seconds(120), Some(120));
+        assert_eq!(WAIT.seconds(121), None);
+        assert_eq!(WAIT.seconds(u64::MAX), None);
+        assert_eq!(id.seconds(1), None);
+        assert_eq!(id.seconds_in_text("1"), None);
         assert_eq!(
             find("wait").unwrap().arguments[0].ty,
             ArgType::Seconds {

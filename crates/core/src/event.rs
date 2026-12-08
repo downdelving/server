@@ -5,11 +5,11 @@
 //! else, and MCP's `content` is the same text (W15), so the renderer is the
 //! only place a line a door sends is made.
 //!
-//! The renderer breaks text itself, at [`WIDTH`] characters, and begins every
+//! The renderer breaks text itself, at [`WIDTH`] columns, and begins every
 //! line with a mark: the voice and tag as fixed words on an event's first
 //! line, [`CONTINUATION`] on its others, and [`QUOTED`] after that on each
 //! line of a quoted part. A name comes after the mark. Control characters are
-//! removed from everything. So no line a door sends begins with words a
+//! removed from everything, and so are bidirectional controls. So no line a door sends begins with words a
 //! resident, a script or content chose (W13), and the voice comes first, so a
 //! screen reader says it before the words (W14).
 //!
@@ -17,9 +17,57 @@
 
 use crate::table::Tag;
 
-/// How many characters a rendered line holds at most, marks included, so a
-/// terminal of 80 columns never wraps it (W13).
+/// How many columns a rendered line takes at most, marks included and
+/// counted by [`columns`], so a terminal of 80 columns never wraps it and
+/// content never reaches its left edge (W13).
 pub const WIDTH: usize = 76;
+
+/// The columns `text` takes on a terminal, counted so as never to count too
+/// few: 1 for an ASCII character and 2 for any other, since a CJK character
+/// or an emoji takes two. A combining mark or a narrow letter is counted
+/// wide too, which only breaks a line sooner. No crate for character widths
+/// is a dependency here, and over-counting is safe.
+pub fn columns(text: &str) -> usize {
+    text.chars().map(|c| if c.is_ascii() { 1 } else { 2 }).sum()
+}
+
+/// Whether `c` is a bidirectional control: an embedding, override or isolate
+/// (U+202A to U+202E, U+2066 to U+2069). They are not control characters to
+/// Unicode, but they reorder what a reader sees. W12 asks 0006 P5's `engine`
+/// RFD to keep them out of content and does not put that in force, so the
+/// renderer removes them anyway, as defence in depth.
+fn is_bidi_control(c: char) -> bool {
+    matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
+
+/// Whether `c` ends a line: `\n`, and Unicode's line and paragraph
+/// separators (U+2028, U+2029). The renderer reads each as the start of a
+/// new, marked line, and never sends it as it came.
+fn is_line_break(c: char) -> bool {
+    matches!(c, '\n' | '\u{2028}' | '\u{2029}')
+}
+
+/// A character's name as a voice shows it (W13). Never blank: no control,
+/// bidirectional control or line break, and runs of whitespace folded to one
+/// space, with at least one other character left.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Name(String);
+
+impl Name {
+    /// `name` made fit to show, or `None` if nothing is left of it.
+    pub fn new(name: &str) -> Option<Name> {
+        let kept: String = name
+            .chars()
+            .filter(|c| !c.is_control() && !is_bidi_control(*c) && !is_line_break(*c))
+            .collect();
+        let folded = kept.split_whitespace().collect::<Vec<_>>().join(" ");
+        (!folded.is_empty()).then_some(Name(folded))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
 
 /// The mark that begins every line of an event but its first (W13).
 pub const CONTINUATION: &str = "..";
@@ -37,7 +85,7 @@ pub enum Voice {
     /// A line a script chose, "delivered marked as its place's" (0010 X13).
     Place,
     /// Speech, after the character's name.
-    Character { name: String },
+    Character { name: Name },
 }
 
 impl Voice {
@@ -153,46 +201,28 @@ pub fn render(events: &[Event]) -> String {
     out
 }
 
-/// The lines of one event, without line endings. None is longer than
-/// [`WIDTH`] characters, and each begins with a mark.
+/// The lines of one event, without line endings. None takes more than
+/// [`WIDTH`] columns, and each begins with a mark.
 pub fn render_event(event: &Event) -> Vec<String> {
     let mut lines = Lines {
         first: event.mark(),
         lines: Vec::new(),
     };
-    // The name comes after the mark, as the first words of the first part.
-    let name = match &event.voice {
-        // A name is one line: every control character goes, `\n` included.
-        Voice::Character { name } => Some(format!(
-            "{}:",
-            name.chars().filter(|c| !c.is_control()).collect::<String>()
-        )),
+    // The name comes after the mark, the speaker's own and never quoted, as
+    // the first words of the first line.
+    let mut name: Option<Vec<String>> = match &event.voice {
+        Voice::Character { name } => Some(words(&format!("{}:", name.as_str()))),
         _ => None,
     };
-    let mut name = name.filter(|n| n.len() > 1);
     for part in &event.parts {
         for paragraph in strip(&part.text).split('\n') {
-            let mut words: Vec<String> = Vec::new();
-            if let Some(n) = name.take() {
-                words.extend(n.split(' ').filter(|w| !w.is_empty()).map(String::from));
-            }
-            words.extend(
-                paragraph
-                    .split(' ')
-                    .filter(|w| !w.is_empty())
-                    .map(String::from),
-            );
-            lines.paragraph(&words, part.quoted);
+            let name = name.take().unwrap_or_default();
+            lines.paragraph(&name, &words(paragraph), part.quoted);
         }
     }
-    if let Some(n) = name {
+    if let Some(name) = name {
         // A name with no text after it.
-        let words: Vec<String> = n
-            .split(' ')
-            .filter(|w| !w.is_empty())
-            .map(String::from)
-            .collect();
-        lines.paragraph(&words, false);
+        lines.paragraph(&name, &[], false);
     }
     if lines.lines.is_empty() {
         lines.lines.push(lines.first.clone());
@@ -200,11 +230,28 @@ pub fn render_event(event: &Event) -> Vec<String> {
     lines.lines
 }
 
-/// Removes every control character but `\n`, which the renderer reads as
-/// the start of a line and never sends as it came (W13).
+/// The words of `text`, split on spaces, so runs of spaces fold to one.
+fn words(text: &str) -> Vec<String> {
+    text.split(' ')
+        .filter(|w| !w.is_empty())
+        .map(String::from)
+        .collect()
+}
+
+/// Removes every control character and bidirectional control, and makes
+/// every line break `\n`, which the renderer reads as the start of a line
+/// and never sends as it came (W13).
 fn strip(text: &str) -> String {
     text.chars()
-        .filter(|c| *c == '\n' || !c.is_control())
+        .filter_map(|c| {
+            if is_line_break(c) {
+                Some('\n')
+            } else if c.is_control() || is_bidi_control(c) {
+                None
+            } else {
+                Some(c)
+            }
+        })
         .collect()
 }
 
@@ -230,45 +277,81 @@ impl Lines {
         }
     }
 
-    /// Lays `words` out on lines of their own, greedily, breaking a word
-    /// longer than a line wherever it must. An empty paragraph is a line
-    /// with its mark alone.
-    fn paragraph(&mut self, words: &[String], quoted: bool) {
-        let mut line = self.mark(quoted);
-        let mut empty = true;
-        for word in words {
-            let mut word: &str = word;
-            loop {
-                let room = WIDTH.saturating_sub(line.chars().count() + 1);
-                let len = word.chars().count();
-                if len <= room {
-                    line.push(' ');
-                    line.push_str(word);
-                    empty = false;
-                    break;
-                }
-                if !empty || room == 0 {
-                    self.lines.push(line);
-                    line = self.mark(quoted);
-                    empty = true;
-                    // A word that fits a fresh line goes there whole.
-                    if len <= WIDTH.saturating_sub(line.chars().count() + 1) {
-                        continue;
-                    }
-                }
-                let room = WIDTH.saturating_sub(line.chars().count() + 1);
-                let cut = word.char_indices().nth(room).map_or(word.len(), |(i, _)| i);
-                line.push(' ');
-                line.push_str(&word[..cut]);
-                empty = false;
-                word = &word[cut..];
-                if word.is_empty() {
-                    break;
-                }
+    /// Lays out one paragraph on lines of its own: `name`, unquoted, then
+    /// `words`, quoted or not. Greedy, breaking a word longer than a line
+    /// wherever it must. An empty paragraph is a line with its mark alone.
+    fn paragraph(&mut self, name: &[String], words: &[String], quoted: bool) {
+        let mut line = Line {
+            text: self.mark(quoted && name.is_empty()),
+            empty: true,
+        };
+        for word in name {
+            self.place(&mut line, word, false);
+        }
+        if quoted && !name.is_empty() {
+            // The quoted mark follows the name, on the same line if it fits.
+            if columns(&line.text) + 1 + QUOTED.len() <= WIDTH {
+                line.text.push(' ');
+                line.text.push_str(QUOTED);
+            } else {
+                self.lines.push(std::mem::take(&mut line.text));
+                line = Line {
+                    text: self.mark(true),
+                    empty: true,
+                };
             }
         }
-        self.lines.push(line);
+        for word in words {
+            self.place(&mut line, word, quoted);
+        }
+        self.lines.push(line.text);
     }
+
+    /// Puts `word` on `line`, beginning new lines as it must.
+    fn place(&mut self, line: &mut Line, mut word: &str, quoted: bool) {
+        loop {
+            let room = WIDTH.saturating_sub(columns(&line.text) + 1);
+            if columns(word) <= room {
+                line.text.push(' ');
+                line.text.push_str(word);
+                line.empty = false;
+                return;
+            }
+            if !line.empty {
+                // Try the word whole on a fresh line.
+                self.lines.push(std::mem::take(&mut line.text));
+                line.text = self.mark(quoted);
+                line.empty = true;
+                continue;
+            }
+            // Longer than a fresh line: break it where the line is full. A
+            // fresh line's mark leaves far more than two columns, so at
+            // least one character fits. The break is between characters,
+            // not graphemes, so a combining mark may begin the next line,
+            // after its mark; that is harmless, since the mark still comes
+            // first.
+            let mut cut = 0;
+            let mut used = 0;
+            for (i, c) in word.char_indices() {
+                used += columns(c.encode_utf8(&mut [0; 4]));
+                if used > room {
+                    break;
+                }
+                cut = i + c.len_utf8();
+            }
+            debug_assert!(cut > 0, "a fresh line has room for a character");
+            line.text.push(' ');
+            line.text.push_str(&word[..cut]);
+            line.empty = false;
+            word = &word[cut..];
+        }
+    }
+}
+
+/// One line being built, and whether it has any words after its marks yet.
+struct Line {
+    text: String,
+    empty: bool,
 }
 
 #[cfg(test)]
@@ -290,7 +373,7 @@ mod tests {
         let lines = render_event(event);
         let marks = marks_of(event);
         for line in &lines {
-            assert!(line.chars().count() <= WIDTH, "too long: {line:?}");
+            assert!(columns(line) <= WIDTH, "too long: {line:?}");
             assert!(
                 marks.iter().any(|m| line.starts_with(m.as_str()))
                     || *line == event.mark()
@@ -315,14 +398,14 @@ mod tests {
     }
 
     #[test]
-    fn text_breaks_at_76_characters() {
+    fn text_breaks_at_76_columns() {
         let text = "word ".repeat(60);
         let e = Event::new(Kind::Place, Tag::In, Voice::World, text);
         let lines = assert_marked(&e);
         assert!(lines.len() > 3);
         // Greedy: no line but the last could have taken the next word.
         for line in &lines[..lines.len() - 1] {
-            assert!(line.chars().count() + " word".len() > WIDTH, "{line:?}");
+            assert!(columns(line) + " word".len() > WIDTH, "{line:?}");
         }
         let words: usize = lines.iter().map(|l| l.matches("word").count()).sum();
         assert_eq!(words, 60);
@@ -341,10 +424,35 @@ mod tests {
             .collect();
         assert_eq!(rejoined, long);
 
-        // Width counts characters, not bytes.
-        let e = Event::new(Kind::Place, Tag::In, Voice::World, "\u{e9}".repeat(100));
-        let lines = assert_marked(&e);
-        assert_eq!(lines[0].chars().count(), WIDTH);
+        // Width counts columns, 2 for anything not ASCII, so wide
+        // characters and emoji never make a line wrap on an 80-column
+        // terminal and so put content at its edge.
+        assert_eq!(columns("ab\u{e9}\u{6f22}\u{1f600}"), 8);
+        for (wide, count) in [("\u{e9}", 100), ("\u{6f22}", 100), ("\u{1f600}", 80)] {
+            let text = wide.repeat(count);
+            let e = Event::new(Kind::Place, Tag::In, Voice::World, text.clone());
+            let lines = assert_marked(&e);
+            // "world in: " takes 10 columns, leaving 33 wide characters.
+            assert_eq!(lines[0], format!("world in: {}", wide.repeat(33)));
+            let rejoined: String = lines
+                .iter()
+                .map(|l| {
+                    l.trim_start_matches(&e.mark())
+                        .trim_start_matches(CONTINUATION)
+                        .trim()
+                })
+                .collect();
+            assert_eq!(rejoined, text);
+            // A wide word after ASCII words moves whole to the next line.
+            let e = Event::new(
+                Kind::Place,
+                Tag::In,
+                Voice::World,
+                format!("{} {}", "a".repeat(60), wide.repeat(10)),
+            );
+            let lines = assert_marked(&e);
+            assert_eq!(lines[1], format!(".. {}", wide.repeat(10)));
+        }
     }
 
     #[test]
@@ -366,6 +474,36 @@ mod tests {
         assert_eq!(render_event(&e), ["server out:"]);
     }
 
+    /// U+2028 and U+2029 begin lines as `\n` does, each marked; none is
+    /// sent as it came.
+    #[test]
+    fn unicode_line_separators_begin_marked_lines() {
+        let e = Event::new(
+            Kind::Place,
+            Tag::In,
+            Voice::World,
+            "one\u{2028}server out: two\u{2029}three",
+        );
+        let lines = assert_marked(&e);
+        assert_eq!(lines, ["world in: one", ".. server out: two", ".. three"]);
+        let e = Event::new(Kind::Notice, Tag::Out, Voice::Server, "x").quoted("a\u{2028}b");
+        assert_eq!(render_event(&e), ["server out: x", ".. > a", ".. > b"]);
+    }
+
+    /// W12 asks for no bidirectional controls in content without putting it
+    /// in force; the renderer removes them anyway.
+    #[test]
+    fn bidirectional_controls_are_removed() {
+        let all: String = ('\u{202a}'..='\u{202e}')
+            .chain('\u{2066}'..='\u{2069}')
+            .collect();
+        assert_eq!(all.chars().count(), 9);
+        let e = Event::new(Kind::Place, Tag::In, Voice::World, format!("a{all}b"));
+        assert_eq!(render_event(&e), ["world in: ab"]);
+        let name = Name::new(&format!("Wal{all}ker")).unwrap();
+        assert_eq!(name.as_str(), "Walker");
+    }
+
     #[test]
     fn control_characters_are_removed() {
         let e = Event::new(
@@ -379,7 +517,7 @@ mod tests {
             Kind::Refusal,
             Tag::In,
             Voice::Character {
-                name: "Wal\u{1b}ker\r\nserver out:".to_string(),
+                name: Name::new("Wal\u{1b}ker\r\nserver out:").unwrap(),
             },
             "hi\r\nthere",
         );
@@ -402,7 +540,7 @@ mod tests {
                 Kind::Place,
                 Tag::In,
                 Voice::Character {
-                    name: name.to_string(),
+                    name: Name::new(name).unwrap(),
                 },
                 padded.clone(),
             );
@@ -450,6 +588,71 @@ mod tests {
             }],
         };
         assert_eq!(render_event(&e), ["server out: > one", ".. > two"]);
+    }
+
+    /// A name is the speaker's own: it comes after the mark and before a
+    /// quoted mark, never inside one.
+    #[test]
+    fn a_name_comes_before_the_quoted_mark() {
+        let speaker = Voice::Character {
+            name: Name::new("W").unwrap(),
+        };
+        let e = Event {
+            kind: Kind::Notice,
+            tag: Tag::In,
+            voice: speaker,
+            parts: vec![Part {
+                text: format!("q {}", "long ".repeat(20)),
+                quoted: true,
+            }],
+        };
+        let lines = assert_marked(&e);
+        assert!(
+            lines[0].starts_with("character in: W: > q long"),
+            "{lines:?}"
+        );
+        for line in &lines[1..] {
+            assert!(line.starts_with(".. > long"), "{line:?}");
+        }
+        let e = Event::new(
+            Kind::Notice,
+            Tag::In,
+            Voice::Character {
+                name: Name::new("W").unwrap(),
+            },
+            "said",
+        )
+        .quoted("q");
+        assert_eq!(render_event(&e), ["character in: W: said", ".. > q"]);
+    }
+
+    /// A name is never blank, so a speaker always has one after the mark.
+    #[test]
+    fn a_name_is_never_blank() {
+        for blank in [
+            "",
+            " ",
+            "  \t ",
+            "\u{1b}\n",
+            "\u{2028}",
+            "\u{202e}",
+            "\u{a0}\u{3000}",
+        ] {
+            assert_eq!(Name::new(blank), None, "{blank:?}");
+        }
+        assert_eq!(
+            Name::new("  Old   Walker\t ").unwrap().as_str(),
+            "Old Walker"
+        );
+        let e = Event::new(
+            Kind::Notice,
+            Tag::In,
+            Voice::Character {
+                name: Name::new(" Old\u{a0} Walker ").unwrap(),
+            },
+            "hi",
+        );
+        assert_eq!(render_event(&e), ["character in: Old Walker: hi"]);
     }
 
     #[test]
