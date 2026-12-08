@@ -238,6 +238,31 @@ mod tests {
         }
     }
 
+    /// No page sets a referrer policy of its own (a `<meta
+    /// name="referrer">` or a `referrer` attribute), which would override
+    /// the header's `same-origin` (`crate::http::REFERRER_POLICY`) and could
+    /// make the browser send `Origin: null` with the porter's own forms.
+    #[test]
+    fn no_page_sets_its_own_referrer_policy() {
+        let listed = [Listed {
+            tag: "abcdefgh".into(),
+            issued: 0,
+            expires: 0,
+            terms: "1".into(),
+        }];
+        for page in [
+            index("1", "terms", "4. warn", "tok"),
+            issued("ddpass1_x", 0, Some((&listed[..], "tok"))),
+            passes(&listed, "tok"),
+            revoke("tok"),
+            message("t", "m"),
+        ] {
+            let lower = page.to_ascii_lowercase();
+            assert!(!lower.contains("referrer"), "{page}");
+            assert!(!lower.contains("rel=\"noreferrer"), "{page}");
+        }
+    }
+
     #[test]
     fn the_ceiling_is_f15_in_full() {
         assert!(CONTENT_CEILING.contains("(Author's proposal, not a ruling.)"));
