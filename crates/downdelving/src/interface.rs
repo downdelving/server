@@ -201,9 +201,30 @@ pub const INTERFACE_LOG: &str = "interface.log";
 /// working disk.
 pub const REVOKE_PASS_FLOOR: Duration = Duration::from_secs(1);
 
+/// The live-pass table, shared (RFD 0019 M14; RFD 0008 I3, I4): the one
+/// [`Enrolment`] a run holds, behind one lock, for the porter's interface
+/// and, later, the front door (RFD 0012 W7 step 3, W12). The interface
+/// admits and revokes through it; a door looks up the passes presented to
+/// it, and revokes one it finds in a line (W12; M14, "Revocation by the
+/// world process"). So a revocation through either is seen by the other at
+/// its next lookup, and RFD 0008 I4's "Expiry and revocation end sessions"
+/// has one table to read. The ledger inside it keeps its one writer (see
+/// `crate::serve`).
+///
+/// A holder that panics while holding the lock poisons it, and every holder
+/// then fails closed: the interface refuses every request until the server
+/// restarts (see [`Registry`]'s implementation for it), and a door must
+/// refuse every pass.
+pub type SharedEnrolment = Arc<Mutex<Enrolment>>;
+
+/// Shares `enrolment` (see [`SharedEnrolment`]).
+pub fn share(enrolment: Enrolment) -> SharedEnrolment {
+    Arc::new(Mutex::new(enrolment))
+}
+
 /// What the interface needs of the store: M11's four operations, and the
-/// account bound to a DID for the log. [`Enrolment`] is the only
-/// implementation outside tests.
+/// account bound to a DID for the log. [`Enrolment`], shared as
+/// [`SharedEnrolment`], is the only implementation outside tests.
 pub trait Registry: Send + 'static {
     fn admit(
         &mut self,
@@ -241,6 +262,46 @@ impl Registry for Enrolment {
     }
     fn account(&self, did: &str) -> Option<String> {
         Enrolment::account(self, did).map(str::to_string)
+    }
+}
+
+/// A registry shared with other holders: each call takes the lock for its
+/// own length only. A poisoned lock panics here, inside the interface's
+/// `spawn_blocking`, so the request is answered `failed` and the interface
+/// refuses every later one until the server restarts, as it does for any
+/// panic (see `serve_connection`): it fails closed rather than read a table
+/// another holder left half-changed.
+impl<R: Registry> Registry for Arc<Mutex<R>> {
+    fn admit(
+        &mut self,
+        now: u64,
+        did: &str,
+        accepted: Option<&str>,
+        in_force: &str,
+        hash: &str,
+    ) -> Result<Admitted, AdmitError> {
+        locked(self).admit(now, did, accepted, in_force, hash)
+    }
+    fn passes(&self, did: &str, now: u64) -> Vec<ListedPass> {
+        locked(self).passes(did, now)
+    }
+    fn revoke(&mut self, now: u64, did: &str, which: &Which) -> Result<usize, Unrecorded> {
+        locked(self).revoke(now, did, which)
+    }
+    fn revoke_pass(&mut self, now: u64, hash: &str) -> Result<(), Unrecorded> {
+        locked(self).revoke_pass(now, hash)
+    }
+    fn account(&self, did: &str) -> Option<String> {
+        locked(self).account(did)
+    }
+}
+
+/// Takes a shared registry's lock, or panics if another holder poisoned it
+/// (see the implementation above).
+fn locked<R>(shared: &Mutex<R>) -> std::sync::MutexGuard<'_, R> {
+    match shared.lock() {
+        Ok(guard) => guard,
+        Err(_) => panic!("the shared pass table's lock is poisoned; refusing"),
     }
 }
 
@@ -647,7 +708,7 @@ fn unix_now() -> u64 {
 }
 
 /// What every connection shares.
-pub struct Shared<R = Enrolment> {
+pub struct Shared<R = SharedEnrolment> {
     pub handler: Mutex<Handler<R>>,
     pub log: InterfaceLog,
     /// The server's own user, read from the socket it bound.

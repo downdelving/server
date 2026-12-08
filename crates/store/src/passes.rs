@@ -268,8 +268,11 @@ impl PassTable {
         self.lookup_hash(&pass_hash(pass), now)
     }
 
-    /// Looks up a pass by its hash at `now`.
-    pub(crate) fn lookup_hash(&self, hash: &str, now: u64) -> Lookup {
+    /// Looks up a pass by its hash at `now`, as [`PassTable::lookup`] does
+    /// once it has hashed the pass. Public so that a holder of the table
+    /// can hash a presented pass once, with [`pass_hash`], and keep only
+    /// the hash from then on (RFD 0019 M2, M14).
+    pub fn lookup_hash(&self, hash: &str, now: u64) -> Lookup {
         if self.revoked.contains(hash) || self.held.contains(hash) {
             return Lookup::Refused(Refusal::Revoked);
         }

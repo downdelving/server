@@ -436,6 +436,11 @@ impl Enrolment {
     pub fn lookup(&self, pass: &str, now: u64) -> Lookup {
         self.passes.lookup(pass, now)
     }
+
+    /// Looks up a pass by its hash at `now` (see [`PassTable::lookup_hash`]).
+    pub fn lookup_hash(&self, hash: &str, now: u64) -> Lookup {
+        self.passes.lookup_hash(hash, now)
+    }
 }
 
 #[cfg(test)]
