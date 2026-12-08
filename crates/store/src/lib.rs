@@ -384,7 +384,19 @@ impl SqliteStore {
     fn look_inner(path: &Path) -> Result<StoreLook, StoreError> {
         let shown = path.display();
         let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-        let fail = |e: rusqlite::Error| StoreError(format!("store {shown} cannot be read: {e}"));
+        let fail = |e: rusqlite::Error| match e {
+            rusqlite::Error::SqliteFailure(f, _)
+                if matches!(
+                    f.code,
+                    rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+                ) =>
+            {
+                StoreError(format!(
+                    "store {shown} is in use by another process (is a server already running on this data directory?)"
+                ))
+            }
+            e => StoreError(format!("store {shown} cannot be read: {e}")),
+        };
         let conn = Connection::open_with_flags(path, flags).map_err(fail)?;
         conn.busy_timeout(Duration::from_millis(200))
             .map_err(fail)?;
@@ -1227,7 +1239,8 @@ mod tests {
         // Held by a running server.
         std::fs::remove_file(&path).unwrap();
         let _held = SqliteStore::open(&path).unwrap();
-        assert!(SqliteStore::look(&path).is_err());
+        let err = SqliteStore::look(&path).unwrap_err();
+        assert!(err.0.contains("in use by another process"), "{err}");
     }
 
     #[test]

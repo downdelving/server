@@ -29,6 +29,18 @@
 //! Y1) is read before anything listens, and one that cannot be read keeps
 //! the server shut.
 //!
+//! *Scratch test instances* (RFD 0023 U2; `crate::test_instance`). Before
+//! anything in the data directory, either ledger copy or the store is
+//! created or changed, `serve` decides from what it finds. Plain `serve`
+//! refuses a marked ledger (configured or not), a marked store and any
+//! declared project account. `serve --test-instance` makes a new instance
+//! at a path that does not exist, writing its genesis durably before
+//! anything else, or reopens a marked one, and refuses everything else by
+//! name. On such an instance the MCP front door accepts project passes,
+//! issued here at start from the instance's own file, which RFD 0023's
+//! change to RFD 0008 I14 says does not make it a back door there (see
+//! `crate::front`). The door's row and `doors`'s output are unchanged (J4).
+//!
 //! *The ledger* is opened and replayed at start when the configuration names
 //! its second copy, before the store is opened and before anything listens. If
 //! it cannot be shown whole, or its records cannot be read with certainty,
@@ -52,7 +64,7 @@ use std::fs;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use downdelving_content::{Problem, World};
 use downdelving_core::WorldHandle;
@@ -69,6 +81,7 @@ use crate::door;
 use crate::doors::{MCP_FRONT_DOOR, MILESTONE_SOCKET_DOOR, PORTER_INTERFACE};
 use crate::front::{self, DoorLog, Front};
 use crate::interface::{self, Handler, InterfaceLog, Shared, SharedEnrolment};
+use crate::test_instance;
 use crate::uselog::{UseLog, sync_dir, utc_timestamp};
 
 /// The live state store's file name in the data directory.
@@ -76,10 +89,6 @@ pub const STORE_FILE: &str = "live.sqlite";
 
 /// The ledger's first copy's file name in the data directory (P32).
 pub const LEDGER_FILE: &str = "ledger";
-
-/// Why plain `serve` refuses a scratch test instance's ledger (RFD 0023
-/// J1, U2). Names no instance or account.
-const MARKED_PLAIN: &str = "the data directory is a scratch test instance's (RFD 0023 U2): its ledger is marked, and plain `serve` never serves a test instance (J1), so the server stays shut";
 
 /// The porter's interface, ready to bind: the replayed ledger, shared, and
 /// the terms version in force.
@@ -109,7 +118,12 @@ fn say_problems(kind: &str, problems: &[Problem]) {
     }
 }
 
-pub fn run(world_dir: PathBuf, data_dir: PathBuf, config: Config) -> Result<(), String> {
+pub fn run(
+    world_dir: PathBuf,
+    data_dir: PathBuf,
+    config: Config,
+    test_instance: bool,
+) -> Result<(), String> {
     let (world, findings) = World::load(&world_dir).map_err(|errors| {
         say_problems("error", &errors);
         format!(
@@ -131,55 +145,76 @@ pub fn run(world_dir: PathBuf, data_dir: PathBuf, config: Config) -> Result<(), 
         ),
     };
 
-    // With no `[ledger]`, a ledger left in the data directory is still
-    // checked, changing nothing, before anything else: a marked one (RFD
-    // 0023 U2), or any this server cannot read with certainty, keeps the
-    // server shut (J1; A6).
-    if config.ledger_second.is_none() {
-        let look = ledger::check_unopened(&data_dir.join(LEDGER_FILE))
-            .map_err(|e| format!("the ledger cannot be checked: {e}"))?;
-        if look.is_marked() {
-            return Err(MARKED_PLAIN.into());
-        }
-    }
+    // Decided before anything is created or changed: whether this start
+    // may go on, plain or as a scratch test instance (RFD 0023 U2; see
+    // `crate::test_instance`). With no `[ledger]`, a ledger left in the
+    // data directory is still checked, changing nothing: a marked one, or
+    // any this server cannot read with certainty, keeps the server shut
+    // (J1; A6). With `[ledger]`, both copies are looked at and held, and
+    // opened only below.
+    let start = test_instance::decide(&data_dir, &config, test_instance)?;
+    // The server's own clock (RFD 0019 M14), for a test instance's records.
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| "the clock is before 1970; the server stays shut".to_string())?
+        .as_secs();
 
     prepare_data_dir(&data_dir)?;
 
     // The ledger, if configured, before the store and before anything
     // listens (A6). It comes first so that a ledger that keeps the server
-    // shut, a marked one (RFD 0023 J1) included, leaves the data directory
-    // as it was found: `ledger::open` changes nothing until it knows the
-    // ledger opens. Its copies' locks stop a second server here, before it
-    // touches the store.
-    let enrolment = match &config.ledger_second {
-        None => None,
-        Some(second) => {
-            let opened = ledger::open(&data_dir.join(LEDGER_FILE), second).map_err(|e| {
-                format!("the ledger cannot be opened, so the server stays shut: {e}")
-            })?;
-            for note in &opened.notes {
-                say(format!("ledger: {note}"));
-            }
-            let entries = opened.entries.len();
-            let enrolment = Enrolment::start(opened.ledger, &opened.entries).map_err(|e| {
-                format!("the ledger cannot be replayed, so the server stays shut: {e}")
-            })?;
-            // RFD 0023 J1, U2: a test instance's ledger is never served.
-            // Interim, fail closed, until `--test-instance` and the named
-            // refusals of B2's start sequence replace this check. Before
-            // RFD 0023's record kinds a marked ledger failed to open as not
-            // whole; now it replays, so it is refused here.
-            if enrolment.instance().is_some() {
-                return Err(MARKED_PLAIN.into());
-            }
-            say(format!("ledger: {entries} entries replayed"));
-            Some(enrolment)
+    // shut leaves the data directory as it was found: it was looked at
+    // above, and `ledger::open` changes nothing until it knows the ledger
+    // opens. Its copies' locks stop a second server here, before it
+    // touches the store. A test instance's store is opened with it.
+    let (enrolment, store) = match start {
+        test_instance::Start::Plain { looked } => {
+            let opened = match (looked, &config.ledger_second) {
+                (Some(looked), _) => Some((*looked).open()),
+                (None, Some(second)) => Some(ledger::open(&data_dir.join(LEDGER_FILE), second)),
+                (None, None) => None,
+            };
+            let enrolment = match opened {
+                None => None,
+                Some(opened) => {
+                    let opened = opened.map_err(|e| {
+                        format!("the ledger cannot be opened, so the server stays shut: {e}")
+                    })?;
+                    for note in &opened.notes {
+                        say(format!("ledger: {note}"));
+                    }
+                    let entries = opened.entries.len();
+                    let enrolment =
+                        Enrolment::start(opened.ledger, &opened.entries).map_err(|e| {
+                            format!("the ledger cannot be replayed, so the server stays shut: {e}")
+                        })?;
+                    // Looked at above already; replay says it again.
+                    if enrolment.instance().is_some() {
+                        return Err(test_instance::MARKED_PLAIN.into());
+                    }
+                    say(format!("ledger: {entries} entries replayed"));
+                    Some(enrolment)
+                }
+            };
+            // The store's lock comes before the use log and the socket, so
+            // a second server on this data directory stops here if the
+            // ledger did not stop it.
+            let store = SqliteStore::open(&data_dir.join(STORE_FILE)).map_err(|e| e.to_string())?;
+            (enrolment, store)
+        }
+        test_instance::Start::New { second } => {
+            let (enrolment, store, instance) = test_instance::begin(&data_dir, &second, now)?;
+            say(format!(
+                "a new scratch test instance, {instance}, is marked (RFD 0023 U2); it has no project accounts until its own file declares them"
+            ));
+            (Some(enrolment), store)
+        }
+        test_instance::Start::Reopen(r) => {
+            let (enrolment, store, settled) = test_instance::reopen(*r, &data_dir, now, say)?;
+            say(test_instance::describe(&enrolment, &settled));
+            (Some(enrolment), store)
         }
     };
-
-    // The store's lock comes before the use log and the socket, so a second
-    // server on this data directory stops here if the ledger did not stop it.
-    let store = SqliteStore::open(&data_dir.join(STORE_FILE)).map_err(|e| e.to_string())?;
     let store: Box<dyn downdelving_store::Store> = Box::new(store);
     #[cfg(test)]
     let store = tests::wrap_store(store);

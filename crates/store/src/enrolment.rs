@@ -769,6 +769,82 @@ impl Enrolment {
         Ok(())
     }
 
+    /// Checks, at `now`, the declared passes as
+    /// [`Enrolment::settle_project_passes`] would, and writes nothing.
+    /// `pending` names labels whose accounts are still to be created at
+    /// this start: a declaration for one is checked as for an account with
+    /// no pass yet. `serve` calls this before it creates any account, so
+    /// that a refused declaration leaves the ledger as it was.
+    pub fn check_project_passes(
+        &self,
+        now: u64,
+        declared: &[DeclaredPass],
+        pending: &[&str],
+    ) -> Result<(), ProjectPassError> {
+        self.check_declared(now, declared, pending).map(drop)
+    }
+
+    /// The checks of [`Enrolment::settle_project_passes`]: for each project
+    /// account, by index, its declaration and whether its hash is new.
+    fn check_declared<'a>(
+        &self,
+        now: u64,
+        declared: &'a [DeclaredPass],
+        pending: &[&str],
+    ) -> Result<Vec<Option<(&'a DeclaredPass, bool)>>, ProjectPassError> {
+        let Some(instance) = self.instance.as_deref() else {
+            return Err(ProjectPassError::NotMarked);
+        };
+        let latest = now.saturating_add(PROJECT_PASS_LIFETIME);
+        let mut labels = HashSet::new();
+        let mut hashes = HashSet::new();
+        // For each account index, its declaration and whether it is new.
+        let mut wanted: Vec<Option<(&DeclaredPass, bool)>> = vec![None; self.project.len()];
+        for d in declared {
+            let label = || shown_label(&d.label);
+            let at = self.project.iter().position(|p| p.label == d.label);
+            if at.is_none() && !pending.contains(&d.label.as_str()) {
+                return Err(ProjectPassError::NotAProjectAccount { label: label() });
+            }
+            if !is_pass_hash(&d.hash) {
+                return Err(ProjectPassError::Invalid { label: label() });
+            }
+            if !labels.insert(&d.label) || !hashes.insert(&d.hash) {
+                return Err(ProjectPassError::Repeated);
+            }
+            if d.genesis != instance {
+                return Err(ProjectPassError::ForeignGenesis { label: label() });
+            }
+            if d.not_after <= now {
+                return Err(ProjectPassError::Expired { label: label() });
+            }
+            if d.not_after > latest {
+                return Err(ProjectPassError::TooLong { label: label() });
+            }
+            let account = at.map(|at| self.project[at].account.as_str());
+            let new = match self.passes.lookup_hash(&d.hash, now) {
+                Lookup::Refused(Refusal::Revoked) => {
+                    return Err(ProjectPassError::Revoked { label: label() });
+                }
+                Lookup::Refused(Refusal::Unknown) => true,
+                _ if account.is_none() || self.passes.account_of(&d.hash) != account => {
+                    return Err(ProjectPassError::Known { label: label() });
+                }
+                Lookup::Refused(Refusal::Expired) => {
+                    return Err(ProjectPassError::Expired { label: label() });
+                }
+                Lookup::Live(p) if d.not_after < p.expires => {
+                    return Err(ProjectPassError::Lowered { label: label() });
+                }
+                Lookup::Live(_) => false,
+            };
+            if let Some(at) = at {
+                wanted[at] = Some((d, new));
+            }
+        }
+        Ok(wanted)
+    }
+
     /// RFD 0023 U3 step 2 and 3, U4: settles the declared project passes
     /// at `now`, by the server's clock, at start, before anything listens.
     /// Checks every declaration first and writes nothing if any fails; then
@@ -785,54 +861,8 @@ impl Enrolment {
         now: u64,
         declared: &[DeclaredPass],
     ) -> Result<Settled, ProjectPassError> {
-        let Some(instance) = self.instance.clone() else {
-            return Err(ProjectPassError::NotMarked);
-        };
-        let latest = now.saturating_add(PROJECT_PASS_LIFETIME);
         // --- Check every declaration. ---
-        let mut labels = HashSet::new();
-        let mut hashes = HashSet::new();
-        // For each account index, its declaration and whether it is new.
-        let mut wanted: Vec<Option<(&DeclaredPass, bool)>> = vec![None; self.project.len()];
-        for d in declared {
-            let label = || shown_label(&d.label);
-            let Some(at) = self.project.iter().position(|p| p.label == d.label) else {
-                return Err(ProjectPassError::NotAProjectAccount { label: label() });
-            };
-            if !is_pass_hash(&d.hash) {
-                return Err(ProjectPassError::Invalid { label: label() });
-            }
-            if !labels.insert(&d.label) || !hashes.insert(&d.hash) {
-                return Err(ProjectPassError::Repeated);
-            }
-            if d.genesis != instance {
-                return Err(ProjectPassError::ForeignGenesis { label: label() });
-            }
-            if d.not_after <= now {
-                return Err(ProjectPassError::Expired { label: label() });
-            }
-            if d.not_after > latest {
-                return Err(ProjectPassError::TooLong { label: label() });
-            }
-            let account = &self.project[at].account;
-            let new = match self.passes.lookup_hash(&d.hash, now) {
-                Lookup::Refused(Refusal::Revoked) => {
-                    return Err(ProjectPassError::Revoked { label: label() });
-                }
-                Lookup::Refused(Refusal::Unknown) => true,
-                _ if self.passes.account_of(&d.hash) != Some(account.as_str()) => {
-                    return Err(ProjectPassError::Known { label: label() });
-                }
-                Lookup::Refused(Refusal::Expired) => {
-                    return Err(ProjectPassError::Expired { label: label() });
-                }
-                Lookup::Live(p) if d.not_after < p.expires => {
-                    return Err(ProjectPassError::Lowered { label: label() });
-                }
-                Lookup::Live(_) => false,
-            };
-            wanted[at] = Some((d, new));
-        }
+        let wanted = self.check_declared(now, declared, &[])?;
         // --- Write, one entry per account. ---
         let mut plans: Vec<Vec<Record>> = Vec::new();
         let mut issued_by: Vec<Option<String>> = Vec::new();

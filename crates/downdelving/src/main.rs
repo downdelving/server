@@ -1,8 +1,9 @@
 //! The Downdelving world server, one binary (RFD 0006, P1).
 //!
 //! ```text
-//! downdelving serve --world <dir> --data <dir> [--config <file>]
-//!                                                run the world
+//! downdelving serve --world <dir> --data <dir> [--config <file>] [--test-instance]
+//!                                                run the world; with --test-instance, a
+//!                                                scratch test instance (branch only, RFD 0023)
 //! downdelving check <world-dir>                  validate a world tree
 //! downdelving doors                              print every door this build exposes
 //! downdelving connect --data <dir>               MCP on stdin/stdout, relayed to the door
@@ -26,6 +27,7 @@ mod front;
 mod interface;
 mod mcp;
 mod serve;
+mod test_instance;
 mod uselog;
 
 use std::path::PathBuf;
@@ -34,8 +36,10 @@ use std::process::ExitCode;
 use downdelving_content::check;
 
 const USAGE: &str = "usage:
-  downdelving serve --world <dir> --data <dir> [--config <file>]
-                                                 run the world; SIGHUP reloads the world directory
+  downdelving serve --world <dir> --data <dir> [--config <file>] [--test-instance]
+                                                 run the world; SIGHUP reloads the world directory;
+                                                 with --test-instance, create or reopen a scratch
+                                                 test instance (RFD 0023 U2)
   downdelving check <world-dir>                  validate a world tree; exits 1 on any error
   downdelving doors                              print every door this build exposes
   downdelving connect --data <dir> [--pass-file <file>]
@@ -48,6 +52,9 @@ enum Cmd {
         world: PathBuf,
         data: PathBuf,
         config: Option<PathBuf>,
+        /// `--test-instance`: start a scratch test instance, or reopen one
+        /// (RFD 0023 U2). Plain `serve` refuses one.
+        test_instance: bool,
     },
     Check {
         world: PathBuf,
@@ -101,12 +108,35 @@ fn parse(args: &[String]) -> Result<Cmd, String> {
     let (cmd, rest) = args.split_first().ok_or("no command given")?;
     match cmd.as_str() {
         "serve" => {
-            let (required, optional) = flags_optional(rest, &["--world", "--data"], &["--config"])?;
+            const VALUED: [&str; 3] = ["--world", "--data", "--config"];
+            // `--test-instance` is the one flag with no value, which
+            // `flags_any` does not take: it is taken out here, once, where
+            // it stands as a flag and not as another flag's value.
+            let mut test_instance = false;
+            let mut valued = Vec::with_capacity(rest.len());
+            let mut it = rest.iter();
+            while let Some(arg) = it.next() {
+                if arg == "--test-instance" {
+                    if test_instance {
+                        return Err("--test-instance given twice".into());
+                    }
+                    test_instance = true;
+                    continue;
+                }
+                valued.push(arg.clone());
+                if VALUED.contains(&arg.as_str())
+                    && let Some(value) = it.next()
+                {
+                    valued.push(value.clone());
+                }
+            }
+            let (required, optional) = flags_optional(&valued, &VALUED[..2], &VALUED[2..])?;
             let mut v = required.into_iter();
             Ok(Cmd::Serve {
                 world: v.next().unwrap_or_default(),
                 data: v.next().unwrap_or_default(),
                 config: optional.into_iter().next().flatten(),
+                test_instance,
             })
         }
         "check" => match rest {
@@ -156,8 +186,9 @@ fn cli(args: &[String]) -> u8 {
             world,
             data,
             config,
+            test_instance,
         } => match config.as_deref().map(config::read).transpose() {
-            Ok(config) => serve::run(world, data, config.unwrap_or_default()),
+            Ok(config) => serve::run(world, data, config.unwrap_or_default(), test_instance),
             Err(e) => Err(e),
         },
         Cmd::Connect { data, pass_file } => connect::run(&data, pass_file.as_deref()),
@@ -198,10 +229,52 @@ mod tests {
     }
 
     #[test]
+    fn serve_takes_test_instance_once_and_bare() {
+        // RFD 0023 U2: `--test-instance` takes no value.
+        for given in [
+            "serve --world w --data d --test-instance",
+            "serve --test-instance --world w --data d",
+            "serve --world w --test-instance --data d --config c",
+        ] {
+            assert!(
+                matches!(
+                    parse(&args(given)),
+                    Ok(Cmd::Serve { world, data, test_instance: true, .. })
+                        if world.as_os_str() == "w" && data.as_os_str() == "d"
+                ),
+                "{given}"
+            );
+        }
+        assert!(matches!(
+            parse(&args("serve --world w --data d")),
+            Ok(Cmd::Serve {
+                test_instance: false,
+                ..
+            })
+        ));
+        // A flag's value is a value, even one spelt like the flag.
+        assert!(matches!(
+            parse(&args("serve --world w --data --test-instance")),
+            Ok(Cmd::Serve { data, test_instance: false, .. }) if data.as_os_str() == "--test-instance"
+        ));
+        for bad in [
+            "serve --world w --data d --test-instance --test-instance",
+            "serve --world w --data d --test-instance=x",
+            "serve --world w --data d --test-instance x",
+            "serve --world w --test-instance",
+            "connect --data d --test-instance",
+            "doors --test-instance",
+            "check --test-instance",
+        ] {
+            assert!(parse(&args(bad)).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
     fn parses_commands() {
         assert!(matches!(
             parse(&args("serve --data d --world w")),
-            Ok(Cmd::Serve { world, data, config: None }) if world.as_os_str() == "w" && data.as_os_str() == "d"
+            Ok(Cmd::Serve { world, data, config: None, test_instance: false }) if world.as_os_str() == "w" && data.as_os_str() == "d"
         ));
         assert!(matches!(
             parse(&args("serve --config c --data d --world w")),

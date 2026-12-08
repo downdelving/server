@@ -1667,3 +1667,36 @@ fn a_settling_entry_left_behind_is_replayed_and_not_repeated() {
     );
     assert_eq!(d.entries().len(), len);
 }
+
+#[test]
+fn passes_for_accounts_still_to_be_created_are_checked_first() {
+    // `serve` checks every declaration before it creates an account, so a
+    // refused one leaves the ledger as it was.
+    let d = dir("check-pending");
+    let mut e = d.start();
+    let g = e.mark(1_000).unwrap();
+    e.create_project_accounts(1_001, &["a"], "1").unwrap();
+    e.settle_project_passes(NOW, &[declare("a", 1, &g, NOW + 3_600)])
+        .unwrap();
+    let before = bytes(&d);
+    // For `b`, still to be created: a new hash is fine, `a`'s is not.
+    e.check_project_passes(NOW + 1, &[declare("b", 2, &g, NOW + 3_600)], &["b"])
+        .unwrap();
+    assert_eq!(
+        e.check_project_passes(NOW + 1, &[declare("b", 1, &g, NOW + 3_600)], &["b"]),
+        Err(ProjectPassError::Known { label: "b".into() })
+    );
+    // Not pending and not created.
+    assert_eq!(
+        e.check_project_passes(NOW + 1, &[declare("b", 2, &g, NOW + 3_600)], &[]),
+        Err(ProjectPassError::NotAProjectAccount { label: "b".into() })
+    );
+    // Another genesis, for either.
+    for pending in [&["b"][..], &[]] {
+        assert_eq!(
+            e.check_project_passes(NOW + 1, &[declare("a", 1, INSTANCE, NOW + 3_600)], pending),
+            Err(ProjectPassError::ForeignGenesis { label: "a".into() })
+        );
+    }
+    assert_eq!(bytes(&d), before);
+}

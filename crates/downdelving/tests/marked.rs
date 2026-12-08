@@ -42,7 +42,7 @@ const ACCOUNT_RECORD: &str = r#"{"kind":"account","account":"acct-abcdefghijklmn
 const ACCOUNT_RECORD_B: &str = r#"{"kind":"account","account":"acct-bbcdefghijklmnopqrstuvwxyz234567","label":"b","anchor":"local","for":"project-sessions","terms":"1"}"#;
 
 /// What plain `serve`'s refusal of a test instance's data says.
-const MARKED: &str = "scratch test instance's";
+const MARKED: &str = "plain `serve` never serves a test instance";
 
 /// A ledger whose entries hold `entries`, each the records' JSON as
 /// written, chained as `downdelving_store::ledger::checksum` chains them

@@ -151,6 +151,12 @@ impl Server {
     /// Spawns `serve`, with `--config <config>` if given, without waiting
     /// for it.
     pub fn spawn_with(s: &Scratch, config: Option<&Path>) -> Child {
+        Server::spawn_args(s, config, &[])
+    }
+
+    /// Spawns `serve`, with `--config <config>` if given and `extra`
+    /// arguments after it, without waiting for it.
+    pub fn spawn_args(s: &Scratch, config: Option<&Path>, extra: &[&str]) -> Child {
         let log = fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -165,6 +171,7 @@ impl Server {
         if let Some(config) = config {
             cmd.arg("--config").arg(config);
         }
+        cmd.args(extra);
         cmd.stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(log)
