@@ -493,3 +493,474 @@ fn debug_never_shows_a_did_or_hash() {
     e.admit(1_000, DID_A, Some("1"), "1", &hash(1)).unwrap();
     holds_no_did_or_hash(&format!("{e:?}"));
 }
+
+// --- RFD 0023: the marker and project accounts ---------------------------------
+
+const INSTANCE: &str = "inst-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const ACCT_A: &str = "acct-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+const ACCT_B: &str = "acct-cccccccccccccccccccccccccccccccc";
+const ACCT_C: &str = "acct-dddddddddddddddddddddddddddddddd";
+
+fn genesis() -> Record {
+    Record::Genesis {
+        instance: INSTANCE.into(),
+        test_instance: crate::ledger::TEST_INSTANCE_MARK.into(),
+    }
+}
+
+fn account(id: &str, label: &str) -> Record {
+    Record::Account {
+        account: id.into(),
+        label: label.into(),
+        anchor: crate::ledger::ANCHOR_LOCAL.into(),
+        for_: crate::ledger::FOR_PROJECT_SESSIONS.into(),
+        terms: "1".into(),
+    }
+}
+
+fn a_binding(id: &str) -> Record {
+    Record::Binding {
+        account: id.into(),
+        did: "did:plc:qqqqqqqqqqqqqqqqqqqqqqqq".into(),
+    }
+}
+
+impl Dir {
+    /// Writes `entries` as they stand, through the ledger, which checks no
+    /// values: a ledger forged by hand, with a correct chain.
+    fn forge(&self, entries: Vec<Vec<Record>>) {
+        let mut opened = self.opened();
+        for (i, records) in entries.into_iter().enumerate() {
+            opened.ledger.append(100 + i as u64, records).unwrap();
+        }
+    }
+
+    /// Opens and replays the ledger, as a start does.
+    fn replay(&self) -> Result<Enrolment, LedgerError> {
+        let opened = self.opened();
+        Enrolment::start(opened.ledger, &opened.entries)
+    }
+
+    /// Replays a forged ledger, which must keep the server shut, and checks
+    /// that the error holds no identifier from it.
+    fn shut(&self, entries: Vec<Vec<Record>>) -> String {
+        self.forge(entries);
+        let err = self.replay().expect_err("the server must stay shut").0;
+        assert!(err.contains("stays shut"), "{err}");
+        for value in [INSTANCE, ACCT_A, ACCT_B, ACCT_C, "did:plc:"] {
+            assert!(!err.contains(value), "{err}");
+        }
+        err
+    }
+}
+
+#[test]
+fn instance_identifiers_are_random() {
+    let a = new_instance().unwrap();
+    let b = new_instance().unwrap();
+    assert_ne!(a, b);
+    for id in [&a, &b] {
+        assert!(is_instance_id(id), "{id}");
+        let rest = id.strip_prefix("inst-").expect("prefix");
+        assert_eq!(rest.len(), 32, "{id}");
+    }
+    for bad in [
+        "",
+        "inst-",
+        "inst-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "inst-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "inst-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "acct-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "inst-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa1",
+    ] {
+        assert!(!is_instance_id(bad), "{bad}");
+    }
+}
+
+#[test]
+fn labels_are_short_lowercase_names() {
+    for good in ["a", "b", "z9", "walker"] {
+        assert!(is_label(good), "{good}");
+    }
+    for bad in ["", "A", "9a", "a b", "a-b", "a_b", "abcdefghijklmnopq", "а"] {
+        assert!(!is_label(bad), "{bad}");
+    }
+}
+
+#[test]
+fn a_new_ledger_is_marked_and_its_accounts_created() {
+    let d = dir("mark");
+    let (instance, created) = {
+        let mut e = d.start();
+        assert_eq!(e.instance(), None);
+        let instance = e.mark(1_000).unwrap();
+        assert!(is_instance_id(&instance), "{instance}");
+        assert_eq!(e.instance(), Some(instance.as_str()));
+        let created = e.create_project_accounts(1_001, &["a", "b"], "1").unwrap();
+        assert_eq!(created.len(), 2);
+        (instance, created)
+    };
+    // Entry 0 is the genesis alone; entry 1 creates both accounts.
+    let entries = d.entries();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(
+        entries[0].records,
+        vec![Record::Genesis {
+            instance: instance.clone(),
+            test_instance: "project-sessions".into(),
+        }]
+    );
+    assert_eq!(
+        entries[1].records,
+        vec![
+            Record::Account {
+                account: created[0].clone(),
+                label: "a".into(),
+                anchor: "local".into(),
+                for_: "project-sessions".into(),
+                terms: "1".into(),
+            },
+            Record::Account {
+                account: created[1].clone(),
+                label: "b".into(),
+                anchor: "local".into(),
+                for_: "project-sessions".into(),
+                terms: "1".into(),
+            },
+        ]
+    );
+    // A restart replays both, in ledger order.
+    let e = d.start();
+    assert_eq!(e.instance(), Some(instance.as_str()));
+    let accounts: Vec<(&str, &str, &str)> = e
+        .project_accounts()
+        .iter()
+        .map(|a| (a.account.as_str(), a.label.as_str(), a.terms.as_str()))
+        .collect();
+    assert_eq!(
+        accounts,
+        [
+            (created[0].as_str(), "a", "1"),
+            (created[1].as_str(), "b", "1")
+        ]
+    );
+}
+
+#[test]
+fn accounts_already_created_are_not_created_again() {
+    let d = dir("create-again");
+    let mut e = d.start();
+    e.mark(1_000).unwrap();
+    let a = e.create_project_accounts(1_001, &["a"], "1").unwrap();
+    assert_eq!(a.len(), 1);
+    // "a" exists: only "b" is created.
+    let b = e.create_project_accounts(1_002, &["a", "b"], "1").unwrap();
+    assert_eq!(b.len(), 1);
+    assert_ne!(a, b);
+    // Both exist: nothing is written.
+    assert!(
+        e.create_project_accounts(1_003, &["b", "a"], "1")
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(d.entries().len(), 3);
+}
+
+#[test]
+fn mark_is_refused_on_a_ledger_with_entries() {
+    // On an unmarked ledger with entries.
+    let d = dir("mark-full");
+    d.forge(vec![vec![Record::Revocation {
+        hash_fn: "sha-256".into(),
+        hash: hash(1),
+    }]]);
+    let mut e = d.start();
+    assert!(e.mark(1_000).is_err());
+    assert_eq!(e.instance(), None);
+    assert_eq!(d.entries().len(), 1);
+    // And on one already marked.
+    let d = dir("mark-twice");
+    let mut e = d.start();
+    let first = e.mark(1_000).unwrap();
+    assert!(e.mark(1_001).is_err());
+    assert_eq!(e.instance(), Some(first.as_str()));
+    assert_eq!(d.entries().len(), 1);
+}
+
+#[test]
+fn creating_more_than_two_accounts_is_refused_and_writes_nothing() {
+    assert_eq!(MAX_PROJECT_ACCOUNTS, 2);
+    let d = dir("three");
+    let mut e = d.start();
+    e.mark(1_000).unwrap();
+    let err = e
+        .create_project_accounts(1_001, &["a", "b", "c"], "1")
+        .unwrap_err();
+    assert!(err.0.contains("two"), "{err}");
+    assert!(e.project_accounts().is_empty());
+    assert_eq!(d.entries().len(), 1);
+    // Nor two now and a third later.
+    e.create_project_accounts(1_002, &["a", "b"], "1").unwrap();
+    assert!(
+        e.create_project_accounts(1_003, &["a", "b", "c"], "1")
+            .is_err()
+    );
+    assert_eq!(e.project_accounts().len(), 2);
+    assert_eq!(d.entries().len(), 2);
+}
+
+#[test]
+fn creating_accounts_is_refused_unmarked_or_malformed() {
+    // No accounts in an unmarked ledger.
+    let d = dir("create-unmarked");
+    let mut e = d.start();
+    assert!(e.create_project_accounts(1_000, &["a"], "1").is_err());
+    assert!(d.entries().is_empty());
+    // Bad labels, a label twice, and no terms.
+    let d = dir("create-bad");
+    let mut e = d.start();
+    e.mark(1_000).unwrap();
+    for (labels, terms) in [
+        (&["A"][..], "1"),
+        (&[""][..], "1"),
+        (&["a", "a"][..], "1"),
+        (&["a"][..], ""),
+    ] {
+        assert!(
+            e.create_project_accounts(1_001, labels, terms).is_err(),
+            "{labels:?} {terms:?}"
+        );
+    }
+    // Another terms version than the accounts' takes a new instance
+    // (RFD 0023, its I9 reading).
+    e.create_project_accounts(1_002, &["a"], "1").unwrap();
+    assert!(e.create_project_accounts(1_003, &["a", "b"], "2").is_err());
+    assert_eq!(d.entries().len(), 2);
+}
+
+#[test]
+fn admit_on_a_marked_ledger_is_refused_and_writes_nothing() {
+    // J2, J5: no DID is ever bound in a test instance's ledger.
+    let d = dir("admit-marked");
+    let mut e = d.start();
+    e.mark(1_000).unwrap();
+    let err = e.admit(1_001, DID_A, Some("1"), "1", &hash(1)).unwrap_err();
+    assert!(
+        matches!(err, AdmitError::Invalid("a test instance")),
+        "{err}"
+    );
+    holds_no_did_or_hash(&format!("{err:?} {err}"));
+    assert_eq!(d.entries().len(), 1);
+    assert!(e.passes(DID_A, 1_002).is_empty());
+}
+
+// Replay: where each record may stand. Every case keeps the server shut.
+
+#[test]
+fn a_genesis_anywhere_but_alone_in_entry_0_keeps_the_server_shut() {
+    let revocation = || Record::Revocation {
+        hash_fn: "sha-256".into(),
+        hash: hash(1),
+    };
+    for (tag, entries) in [
+        // At entry 1.
+        ("g-at-1", vec![vec![revocation()], vec![genesis()]]),
+        // At record 1 of entry 0.
+        ("g-at-0-1", vec![vec![revocation(), genesis()]]),
+        // Not alone in entry 0.
+        ("g-not-alone", vec![vec![genesis(), account(ACCT_A, "a")]]),
+        // Twice: in one entry, and in two.
+        ("g-twice-0", vec![vec![genesis(), genesis()]]),
+        ("g-twice-1", vec![vec![genesis()], vec![genesis()]]),
+    ] {
+        dir(tag).shut(entries);
+    }
+}
+
+#[test]
+fn a_genesis_without_the_mark_or_its_form_keeps_the_server_shut() {
+    for (tag, instance, mark) in [
+        ("g-mark", INSTANCE, "project-session"),
+        ("g-mark-empty", INSTANCE, ""),
+        ("g-id", "inst-1", "project-sessions"),
+        ("g-id-empty", "", "project-sessions"),
+    ] {
+        dir(tag).shut(vec![vec![Record::Genesis {
+            instance: instance.into(),
+            test_instance: mark.into(),
+        }]]);
+    }
+}
+
+#[test]
+fn an_account_in_an_unmarked_ledger_keeps_the_server_shut() {
+    let d = dir("acct-unmarked");
+    d.shut(vec![vec![account(ACCT_A, "a")]]);
+}
+
+#[test]
+fn a_third_account_keeps_the_server_shut() {
+    dir("acct-third").shut(vec![
+        vec![genesis()],
+        vec![account(ACCT_A, "a"), account(ACCT_B, "b")],
+        vec![account(ACCT_C, "c")],
+    ]);
+    dir("acct-third-one").shut(vec![
+        vec![genesis()],
+        vec![
+            account(ACCT_A, "a"),
+            account(ACCT_B, "b"),
+            account(ACCT_C, "c"),
+        ],
+    ]);
+}
+
+#[test]
+fn an_account_with_another_anchor_or_purpose_keeps_the_server_shut() {
+    let with = |anchor: &str, for_: &str| Record::Account {
+        account: ACCT_A.into(),
+        label: "a".into(),
+        anchor: anchor.into(),
+        for_: for_.into(),
+        terms: "1".into(),
+    };
+    for (tag, record) in [
+        ("acct-anchor", with("atproto", "project-sessions")),
+        ("acct-anchor-empty", with("", "project-sessions")),
+        ("acct-for", with("local", "owner")),
+        ("acct-for-case", with("local", "Project-Sessions")),
+    ] {
+        dir(tag).shut(vec![vec![genesis()], vec![record]]);
+    }
+}
+
+#[test]
+fn an_account_repeated_or_malformed_keeps_the_server_shut() {
+    for (tag, records) in [
+        // One account created twice, in one entry or two.
+        (
+            "acct-twice",
+            vec![vec![account(ACCT_A, "a"), account(ACCT_A, "b")]],
+        ),
+        (
+            "acct-twice-2",
+            vec![vec![account(ACCT_A, "a")], vec![account(ACCT_A, "b")]],
+        ),
+        // One label for two accounts.
+        (
+            "acct-label-twice",
+            vec![vec![account(ACCT_A, "a"), account(ACCT_B, "a")]],
+        ),
+        // An identifier or a label not in its form.
+        ("acct-id", vec![vec![account("acct-1", "a")]]),
+        ("acct-label", vec![vec![account(ACCT_A, "A")]]),
+        // No terms.
+        (
+            "acct-terms",
+            vec![vec![Record::Account {
+                account: ACCT_A.into(),
+                label: "a".into(),
+                anchor: "local".into(),
+                for_: "project-sessions".into(),
+                terms: String::new(),
+            }]],
+        ),
+    ] {
+        let mut entries = vec![vec![genesis()]];
+        entries.extend(records);
+        dir(tag).shut(entries);
+    }
+}
+
+#[test]
+fn a_binding_in_a_marked_ledger_keeps_the_server_shut() {
+    // J2, J5, J6: before the accounts, after them, in their entry, and for
+    // one of their identifiers.
+    for (tag, entries) in [
+        (
+            "bind-before",
+            vec![
+                vec![genesis()],
+                vec![a_binding(ACCT_C)],
+                vec![account(ACCT_A, "a")],
+            ],
+        ),
+        (
+            "bind-after",
+            vec![
+                vec![genesis()],
+                vec![account(ACCT_A, "a")],
+                vec![a_binding(ACCT_C)],
+            ],
+        ),
+        (
+            "bind-same-entry",
+            vec![
+                vec![genesis()],
+                vec![account(ACCT_A, "a"), a_binding(ACCT_C)],
+            ],
+        ),
+        (
+            "bind-project-account",
+            vec![
+                vec![genesis()],
+                vec![account(ACCT_A, "a")],
+                vec![a_binding(ACCT_A)],
+            ],
+        ),
+    ] {
+        dir(tag).shut(entries);
+    }
+}
+
+#[test]
+fn a_pass_for_anyone_but_a_project_account_keeps_a_marked_ledger_shut() {
+    let pass_for = |account: &str| Record::Pass {
+        account: account.into(),
+        hash_fn: "sha-256".into(),
+        hash: hash(1),
+        terms: "1".into(),
+        expires: 5_000,
+    };
+    dir("pass-stranger").shut(vec![
+        vec![genesis()],
+        vec![account(ACCT_A, "a")],
+        vec![pass_for(ACCT_B)],
+    ]);
+    // Nor before its account is created.
+    dir("pass-early").shut(vec![
+        vec![genesis()],
+        vec![pass_for(ACCT_A)],
+        vec![account(ACCT_A, "a")],
+    ]);
+    // A project account's own pass replays.
+    let d = dir("pass-own");
+    d.forge(vec![
+        vec![genesis()],
+        vec![account(ACCT_A, "a")],
+        vec![pass_for(ACCT_A)],
+    ]);
+    let e = d.replay().unwrap();
+    assert!(matches!(
+        e.lookup(&pass(1), 200),
+        crate::passes::Lookup::Live(_)
+    ));
+}
+
+#[test]
+fn a_project_account_s_debug_shows_its_identifier_and_label_only() {
+    let a = ProjectAccount {
+        account: ACCT_A.into(),
+        label: "a".into(),
+        terms: "1".into(),
+    };
+    let shown = format!("{a:?}");
+    assert!(shown.contains(ACCT_A), "{shown}");
+    let d = dir("debug-marked");
+    let mut e = d.start();
+    let instance = e.mark(1_000).unwrap();
+    e.create_project_accounts(1_001, &["a", "b"], "1").unwrap();
+    let shown = format!("{e:?}");
+    assert!(!shown.contains(&instance), "{shown}");
+    assert!(!shown.contains("acct-"), "{shown}");
+}

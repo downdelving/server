@@ -60,6 +60,34 @@
 //! could not tell which binding holds. An acceptance or pass naming an
 //! account with no binding is dead data, and accepted: no DID reaches it.
 //!
+//! *Test instances* (RFD 0023 U1, U2; J2, J5, J6). A scratch test
+//! instance's ledger is *marked*: [`Enrolment::mark`] writes, on an empty
+//! ledger only, entry 0 holding one [`Record::Genesis`] with a random
+//! instance identifier, `inst-` and 32 base32 characters. Its *project
+//! accounts* are created by [`Enrolment::create_project_accounts`], at most
+//! [`MAX_PROJECT_ACCOUNTS`], each a [`Record::Account`] with the anchor
+//! `local`, the purpose `project-sessions`, the terms version in force and a
+//! short label by which the instance's configuration names it. Replay holds
+//! a marked ledger to what this code writes, and keeps the server shut
+//! otherwise (A6):
+//!
+//! - a genesis stands only alone in entry 0, carries the mark
+//!   `project-sessions` and an identifier in its form, and appears once;
+//! - an account appears only in a marked ledger, with exactly that anchor
+//!   and purpose, an identifier, label and terms in their forms, an
+//!   identifier and a label not used before, and at most two in all;
+//! - a marked ledger holds no binding, so no DID, before the accounts,
+//!   after them or beside them (J2, J5, J6);
+//! - a pass record in a marked ledger names a project account created
+//!   before it.
+//!
+//! `admit` on a marked ledger is refused before anything is written, as
+//! defence in depth: on a test instance the porter's interface is refused
+//! anyway (U2). No genesis can be added to a ledger with entries, so a
+//! served world's ledger can be marked only by rewriting its chain (0011
+//! Z2). Whether to start on a marked or unmarked ledger is `serve`'s to
+//! decide, from [`Enrolment::instance`].
+//!
 //! No error or `Debug` here holds a DID or a hash. Account identifiers
 //! appear in answers and in the interface's log (M7, M11).
 
@@ -70,7 +98,10 @@ use std::io::Read;
 
 use sha2::{Digest, Sha256};
 
-use crate::ledger::{Entry, Ledger, LedgerError, PASS_HASH_FN, Record};
+use crate::ledger::{
+    ANCHOR_LOCAL, Entry, FOR_PROJECT_SESSIONS, Ledger, LedgerError, PASS_HASH_FN, Record,
+    TEST_INSTANCE_MARK,
+};
 use crate::passes::{Lookup, PassTable, Revoked};
 
 /// How long a pass lives: 30 days, RFD 0008 I4's guess, which M14 keeps.
@@ -110,6 +141,48 @@ pub fn new_account() -> std::io::Result<String> {
     let mut bytes = [0u8; 20];
     File::open("/dev/urandom")?.read_exact(&mut bytes)?;
     Ok(format!("acct-{}", base32(&bytes)))
+}
+
+/// How many project accounts a test instance may hold: two, as the project
+/// owner answered RFD 0023's O2, so that an attack can check that one cannot
+/// see or act for the other (U1). A third takes his recorded word.
+pub const MAX_PROJECT_ACCOUNTS: usize = 2;
+
+/// A new test instance identifier: `inst-` and 160 random bits from the
+/// operating system, in base32 (RFD 0023 U2).
+pub fn new_instance() -> std::io::Result<String> {
+    let mut bytes = [0u8; 20];
+    File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+    Ok(format!("inst-{}", base32(&bytes)))
+}
+
+/// `prefix` and 32 lowercase base32 characters.
+fn is_random_id(s: &str, prefix: &str) -> bool {
+    s.strip_prefix(prefix).is_some_and(|id| {
+        id.len() == 32 && id.bytes().all(|c| matches!(c, b'a'..=b'z' | b'2'..=b'7'))
+    })
+}
+
+/// Whether `id` is a test instance identifier in its form, as
+/// [`new_instance`] makes it.
+pub fn is_instance_id(id: &str) -> bool {
+    is_random_id(id, "inst-")
+}
+
+/// Whether `id` is an account identifier in its form, as [`new_account`]
+/// makes it.
+pub fn is_account_id(id: &str) -> bool {
+    is_random_id(id, "acct-")
+}
+
+/// Whether `label` is a project account's label: one to sixteen lowercase
+/// ASCII letters and digits, starting with a letter, such as `a` or `b`.
+pub fn is_label(label: &str) -> bool {
+    (1..=16).contains(&label.len())
+        && label.bytes().next().is_some_and(|c| c.is_ascii_lowercase())
+        && label
+            .bytes()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
 }
 
 /// Whether `did` is a `did:plc` in its one form (RFD 0008 I2).
@@ -195,6 +268,26 @@ impl fmt::Display for Unrecorded {
     }
 }
 
+/// A project account (RFD 0023 U1), as its creation record holds it. Its
+/// `Debug` shows the identifier and label, which reports may name (U7).
+#[derive(Clone, PartialEq, Eq)]
+pub struct ProjectAccount {
+    pub account: String,
+    /// The label the instance's configuration names it by.
+    pub label: String,
+    /// The terms version in force at its creation, which its passes carry.
+    pub terms: String,
+}
+
+impl fmt::Debug for ProjectAccount {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProjectAccount")
+            .field("account", &self.account)
+            .field("label", &self.label)
+            .finish_non_exhaustive()
+    }
+}
+
 /// The ledger, the live-pass table, and the bindings and acceptances,
 /// replayed. Its `Debug` shows counts only.
 pub struct Enrolment {
@@ -206,12 +299,19 @@ pub struct Enrolment {
     bound: HashSet<String>,
     /// Account to the terms version it last accepted.
     accepted: HashMap<String, String>,
+    /// The genesis record's instance identifier, if the ledger is marked
+    /// (RFD 0023 U2).
+    instance: Option<String>,
+    /// The project accounts, in ledger order (RFD 0023 U1).
+    project: Vec<ProjectAccount>,
 }
 
 impl fmt::Debug for Enrolment {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Enrolment")
             .field("accounts", &self.accounts.len())
+            .field("marked", &self.instance.is_some())
+            .field("project_accounts", &self.project.len())
             .field("passes", &self.passes)
             .finish()
     }
@@ -228,11 +328,209 @@ impl Enrolment {
             accounts: HashMap::new(),
             bound: HashSet::new(),
             accepted: HashMap::new(),
+            instance: None,
+            project: Vec::new(),
         };
         for entry in entries {
+            e.apply_project(entry)?;
             e.apply_accounts(entry)?;
         }
         Ok(e)
+    }
+
+    /// Takes in an entry's genesis and project accounts, holding a marked
+    /// ledger to what this code writes (see the module's documentation).
+    /// Checks first, then changes. Errors name no identifier.
+    fn apply_project(&mut self, entry: &Entry) -> Result<(), LedgerError> {
+        let shut = |why: &str| {
+            Err(LedgerError(format!(
+                "ledger entry {}: {why}; the server stays shut",
+                entry.seq
+            )))
+        };
+        let mut instance = self.instance.clone();
+        let mut project = self.project.clone();
+        for (i, record) in entry.records.iter().enumerate() {
+            match record {
+                Record::Genesis {
+                    instance: id,
+                    test_instance,
+                } => {
+                    if entry.seq != 0 || i != 0 || entry.records.len() != 1 {
+                        return shut(
+                            "a genesis record stands anywhere but alone in the first entry",
+                        );
+                    }
+                    if test_instance != TEST_INSTANCE_MARK {
+                        return shut("a genesis record does not carry the test instance's mark");
+                    }
+                    if !is_instance_id(id) {
+                        return shut("a genesis record's instance identifier is not in its form");
+                    }
+                    instance = Some(id.clone());
+                }
+                Record::Account {
+                    account,
+                    label,
+                    anchor,
+                    for_,
+                    terms,
+                } => {
+                    if instance.is_none() {
+                        return shut("a project account in a ledger that is not a test instance's");
+                    }
+                    if anchor != ANCHOR_LOCAL || for_ != FOR_PROJECT_SESSIONS {
+                        return shut("a project account's anchor or purpose is not RFD 0023's");
+                    }
+                    if !is_account_id(account) || !is_label(label) || terms.is_empty() {
+                        return shut(
+                            "a project account's identifier, label or terms is not in its form",
+                        );
+                    }
+                    if project
+                        .iter()
+                        .any(|p| &p.account == account || &p.label == label)
+                        || self.bound.contains(account)
+                    {
+                        return shut("a project account or its label is created a second time");
+                    }
+                    if project.len() >= MAX_PROJECT_ACCOUNTS {
+                        return shut("a test instance holds more than two project accounts");
+                    }
+                    project.push(ProjectAccount {
+                        account: account.clone(),
+                        label: label.clone(),
+                        terms: terms.clone(),
+                    });
+                }
+                Record::Binding { .. } if instance.is_some() => {
+                    return shut("a test instance's ledger holds a DID binding");
+                }
+                Record::Pass { account, .. }
+                    if instance.is_some() && !project.iter().any(|p| &p.account == account) =>
+                {
+                    return shut(
+                        "a test instance's ledger holds a pass record for an account that is not one of its project accounts",
+                    );
+                }
+                _ => {}
+            }
+        }
+        self.instance = instance;
+        self.project = project;
+        Ok(())
+    }
+
+    /// The instance identifier of the ledger's genesis record, if the
+    /// ledger is a test instance's (RFD 0023 U2).
+    pub fn instance(&self) -> Option<&str> {
+        self.instance.as_deref()
+    }
+
+    /// The project accounts, in ledger order (RFD 0023 U1).
+    pub fn project_accounts(&self) -> &[ProjectAccount] {
+        &self.project
+    }
+
+    /// RFD 0023 U2: marks a new ledger as a scratch test instance's, at
+    /// `now`, by writing entry 0 holding one genesis record with a new
+    /// instance identifier, which it returns. Refused on a ledger with any
+    /// entry, so no ledger already in use can gain the mark this way.
+    pub fn mark(&mut self, now: u64) -> Result<String, LedgerError> {
+        if self.instance.is_some() || !self.ledger.is_empty() {
+            return Err(LedgerError(
+                "only a new, empty ledger is marked as a test instance's (RFD 0023 U2)".into(),
+            ));
+        }
+        let id = new_instance().map_err(|e| {
+            LedgerError(format!(
+                "cannot draw an instance identifier from the operating system: {e}"
+            ))
+        })?;
+        let entry = self.ledger.append(
+            now,
+            vec![Record::Genesis {
+                instance: id.clone(),
+                test_instance: TEST_INSTANCE_MARK.to_string(),
+            }],
+        )?;
+        self.apply_project(&entry)?;
+        Ok(id)
+    }
+
+    /// RFD 0023 U1: creates, at `now`, a project account for each of
+    /// `labels` the ledger does not already hold, with the terms version
+    /// `terms`, in one entry, and returns the new identifiers in the order
+    /// of `labels`. Writes nothing when every label has its account.
+    ///
+    /// Refused, with nothing written, on an unmarked ledger, for a label not
+    /// in its form or given twice, for empty terms, for terms other than the
+    /// existing accounts' (a new terms version takes a new instance, RFD
+    /// 0023's I9 reading), and when more than [`MAX_PROJECT_ACCOUNTS`] would
+    /// result. Accounts are permanent: a label left out is not removed.
+    pub fn create_project_accounts(
+        &mut self,
+        now: u64,
+        labels: &[&str],
+        terms: &str,
+    ) -> Result<Vec<String>, LedgerError> {
+        let refuse = |why: &str| Err(LedgerError(format!("project accounts refused: {why}")));
+        if self.instance.is_none() {
+            return refuse("this ledger is not a test instance's (RFD 0023 U2)");
+        }
+        if terms.is_empty() {
+            return refuse("no terms version is given");
+        }
+        if self.project.iter().any(|p| p.terms != terms) {
+            return refuse(
+                "the terms version differs from the one the accounts were created with; a new terms version takes a new instance",
+            );
+        }
+        let mut seen = HashSet::new();
+        for label in labels {
+            if !is_label(label) {
+                return refuse("a label is not one to sixteen lowercase letters and digits");
+            }
+            if !seen.insert(*label) {
+                return refuse("a label is given twice");
+            }
+        }
+        let new: Vec<&str> = labels
+            .iter()
+            .copied()
+            .filter(|l| !self.project.iter().any(|p| p.label == *l))
+            .collect();
+        if self.project.len() + new.len() > MAX_PROJECT_ACCOUNTS {
+            return refuse("a test instance holds at most two project accounts (RFD 0023 U1)");
+        }
+        if new.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut ids: Vec<String> = Vec::with_capacity(new.len());
+        while ids.len() < new.len() {
+            let id = new_account().map_err(|e| {
+                LedgerError(format!(
+                    "cannot draw an account identifier from the operating system: {e}"
+                ))
+            })?;
+            if !ids.contains(&id) && !self.project.iter().any(|p| p.account == id) {
+                ids.push(id);
+            }
+        }
+        let records = new
+            .iter()
+            .zip(&ids)
+            .map(|(label, account)| Record::Account {
+                account: account.clone(),
+                label: (*label).to_string(),
+                anchor: ANCHOR_LOCAL.to_string(),
+                for_: FOR_PROJECT_SESSIONS.to_string(),
+                terms: terms.to_string(),
+            })
+            .collect();
+        let entry = self.ledger.append(now, records)?;
+        self.apply_project(&entry)?;
+        Ok(ids)
     }
 
     /// Takes in an entry's bindings and acceptances. Checks first, then
@@ -284,6 +582,10 @@ impl Enrolment {
         in_force: &str,
         hash: &str,
     ) -> Result<Admitted, AdmitError> {
+        // RFD 0023 J2, J5: no DID is bound in a test instance's ledger.
+        if self.instance.is_some() {
+            return Err(AdmitError::Invalid("a test instance"));
+        }
         if !is_did_plc(did) {
             return Err(AdmitError::Invalid("not a did:plc"));
         }
