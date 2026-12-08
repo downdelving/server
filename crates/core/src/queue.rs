@@ -24,6 +24,18 @@
 //! *How a wait sleeps.* Pushing wakes the queue's [`Notify`], which a door's
 //! `wait` sleeps on, outside the loop (W16: it "sleeps in the door on the
 //! session's own queue"); see [`WorldHandle::wait`](crate::WorldHandle::wait).
+//!
+//! *Nothing is lost to a caller that gives up.* Events taken for an answer
+//! are lent, not yet gone: the loop sends them, and they are gone only once
+//! the caller, holding them, acknowledges the loan
+//! ([`WorldHandle::request`](crate::WorldHandle::request) does, before it
+//! returns). A door that drops a request or a `wait` part way, before it has
+//! them, never acknowledges, and the next command of the session that takes
+//! from the queue first puts the loan back at the front, overflow notice
+//! included. So every event reaches the session at least once; it reaches it
+//! twice only if two of one session's requests run at once and the later
+//! takes back the earlier's loan before the earlier acknowledges, which a
+//! door that "takes one request at a time" (W16) never does.
 
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -59,12 +71,37 @@ struct Queued {
     event: Event,
 }
 
+/// Events dropped by overflow, by the scope they came by, so the notice can
+/// say which went (W16).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Dropped {
+    place: u64,
+    session: u64,
+}
+
+impl Dropped {
+    fn any(self) -> bool {
+        self.place + self.session > 0
+    }
+
+    fn add(&mut self, other: Dropped) {
+        self.place += other.place;
+        self.session += other.session;
+    }
+}
+
 /// One session's queue (W16): passing state, lost with the session (W9).
 #[derive(Debug)]
 pub(crate) struct Queue {
     events: VecDeque<Queued>,
     /// Events dropped since the queue was last taken.
-    dropped: u64,
+    dropped: Dropped,
+    /// What the current loan took, oldest first, and the drops its notice
+    /// told: put back unless acknowledged (see the module's documentation).
+    lent: Vec<Queued>,
+    lent_dropped: Dropped,
+    /// The current loan's number, for [`Queue::acknowledge`].
+    loan: u64,
     /// Woken on every push, and when the session closes.
     waker: Arc<Notify>,
 }
@@ -73,7 +110,10 @@ impl Queue {
     pub(crate) fn new() -> Queue {
         Queue {
             events: VecDeque::new(),
-            dropped: 0,
+            dropped: Dropped::default(),
+            lent: Vec::new(),
+            lent_dropped: Dropped::default(),
+            loan: 0,
             waker: Arc::new(Notify::new()),
         }
     }
@@ -81,33 +121,74 @@ impl Queue {
     /// Queues `event`, dropping the oldest event of the place if the queue is
     /// full, or else the oldest addressed to the session, and wakes a wait.
     pub(crate) fn push(&mut self, scope: Scope, event: Event) {
-        if self.events.len() >= DEPTH {
-            let oldest = self
-                .events
-                .iter()
-                .position(|q| q.scope == Scope::Place)
-                .unwrap_or(0);
-            self.events.remove(oldest);
-            self.dropped += 1;
-        }
         self.events.push_back(Queued { scope, event });
+        self.overflow();
         self.waker.notify_one();
     }
 
-    /// Takes up to `most` events, oldest first. If any were dropped, the one
-    /// `server` event saying how many comes first, and counts as one of
-    /// them.
+    /// Drops the oldest event of the place, or else the oldest addressed to
+    /// the session, until the queue holds no more than [`DEPTH`].
+    fn overflow(&mut self) {
+        while self.events.len() > DEPTH {
+            let oldest = self.events.iter().position(|q| q.scope == Scope::Place);
+            let gone = self.events.remove(oldest.unwrap_or(0));
+            match gone.map(|q| q.scope) {
+                Some(Scope::Place) => self.dropped.place += 1,
+                Some(Scope::Session) => self.dropped.session += 1,
+                None => {}
+            }
+        }
+    }
+
+    /// Begins a loan for one command of the loop: an earlier loan never
+    /// acknowledged is put back at the front first, since its caller gave up
+    /// before it had the events. Returns the new loan's number.
+    pub(crate) fn lend(&mut self) -> u64 {
+        if self.lending() {
+            for q in self.lent.drain(..).rev() {
+                self.events.push_front(q);
+            }
+            self.dropped.add(std::mem::take(&mut self.lent_dropped));
+            self.overflow();
+        }
+        self.loan += 1;
+        self.loan
+    }
+
+    /// The current loan's number.
+    pub(crate) fn current_loan(&self) -> u64 {
+        self.loan
+    }
+
+    /// Whether the current loan holds anything to acknowledge.
+    pub(crate) fn lending(&self) -> bool {
+        !self.lent.is_empty() || self.lent_dropped.any()
+    }
+
+    /// The caller of loan `loan` has its events: they are gone. A loan
+    /// already put back, or superseded, is left alone.
+    pub(crate) fn acknowledge(&mut self, loan: u64) {
+        if loan == self.loan {
+            self.lent.clear();
+            self.lent_dropped = Dropped::default();
+        }
+    }
+
+    /// Takes up to `most` events, oldest first, into the current loan. If
+    /// any were dropped, the one `server` event saying how many comes first,
+    /// and counts as one of them.
     pub(crate) fn take(&mut self, most: usize) -> Vec<Event> {
         let mut out = Vec::new();
-        if self.dropped > 0 && most > 0 {
+        if self.dropped.any() && most > 0 {
             out.push(dropped(self.dropped));
-            self.dropped = 0;
+            self.lent_dropped.add(std::mem::take(&mut self.dropped));
         }
         while out.len() < most {
             let Some(q) = self.events.pop_front() else {
                 break;
             };
-            out.push(q.event);
+            out.push(q.event.clone());
+            self.lent.push(q);
         }
         out
     }
@@ -123,21 +204,30 @@ impl Queue {
     }
 }
 
-/// The one `server` event that says how many events were dropped (W16).
-fn dropped(count: u64) -> Event {
-    let (n, were) = if count == 1 {
+/// The one `server` event that says how many events were dropped (W16),
+/// and which: the oldest of the place go first, those addressed to the
+/// session only when none of the place is queued.
+fn dropped(count: Dropped) -> Event {
+    let total = count.place + count.session;
+    let (n, were) = if total == 1 {
         ("1 event".to_string(), "was")
     } else {
-        (format!("{count} events"), "were")
+        (format!("{total} events"), "were")
+    };
+    let which = match (count.place > 0, count.session > 0) {
+        (true, false) => "the oldest from its character's place went first",
+        (false, _) => {
+            "with nothing from its character's place queued, the oldest addressed to it went"
+        }
+        (true, true) => {
+            "the oldest from its character's place went first, then the oldest addressed to it"
+        }
     };
     Event::new(
         Kind::Notice,
         Tag::Out,
         Voice::Server,
-        format!(
-            "{n} {were} not kept: this session's queue holds {DEPTH}, and the oldest from \
-             its character's place went first."
-        ),
+        format!("{n} {were} not kept: this session's queue holds {DEPTH}, and {which}."),
     )
 }
 
@@ -201,9 +291,99 @@ mod tests {
             q.push(Scope::Session, own(n));
         }
         let first = q.take(BATCH);
-        assert!(render(&first[..1]).starts_with("server out: 1 event was not kept"));
+        assert_eq!(
+            texts(&first[..1]),
+            [
+                "1 event was not kept: this session's queue holds 200, and with nothing from \
+              its character's place queued, the oldest addressed to it went."
+            ]
+        );
         assert_eq!(texts(&first[1..3]), ["s1", "s2"]);
         assert_eq!(first.len(), BATCH);
+    }
+
+    /// The notice says which went (server #38's review): the place's only,
+    /// the session's only, or the place's and then the session's.
+    #[test]
+    fn the_overflow_notice_says_which_went() {
+        let notice = |q: &mut Queue| texts(&q.take(1)).remove(0);
+        let mut q = Queue::new();
+        for n in 0..DEPTH + 2 {
+            q.push(Scope::Place, place(n));
+        }
+        assert_eq!(
+            notice(&mut q),
+            "2 events were not kept: this session's queue holds 200, and the oldest from \
+             its character's place went first."
+        );
+
+        // An unattached session is told only what is addressed to it.
+        let mut q = Queue::new();
+        for n in 0..DEPTH + 3 {
+            q.push(Scope::Session, own(n));
+        }
+        assert_eq!(
+            notice(&mut q),
+            "3 events were not kept: this session's queue holds 200, and with nothing from \
+             its character's place queued, the oldest addressed to it went."
+        );
+
+        // One of the place, then, with none of it left, the session's.
+        let mut q = Queue::new();
+        q.push(Scope::Place, place(0));
+        for n in 0..DEPTH + 1 {
+            q.push(Scope::Session, own(n));
+        }
+        assert_eq!(
+            notice(&mut q),
+            "2 events were not kept: this session's queue holds 200, and the oldest from \
+             its character's place went first, then the oldest addressed to it."
+        );
+        assert_eq!(texts(&q.take(1)), ["s1"]);
+    }
+
+    /// Events taken and never acknowledged are put back at the front, notice
+    /// included, by the next loan; acknowledged ones are gone, and an
+    /// acknowledgement of a loan already put back changes nothing.
+    #[test]
+    fn a_loan_not_acknowledged_is_put_back() {
+        let mut q = Queue::new();
+        for n in 0..DEPTH + 1 {
+            q.push(Scope::Place, place(n));
+        }
+        let first = q.lend();
+        let lent = q.take(4);
+        assert_eq!(texts(&lent[1..]), ["p1", "p2", "p3"]);
+        assert!(q.lending());
+
+        // Its caller gave up: the next loan has the same events first.
+        let second = q.lend();
+        assert_ne!(first, second);
+        assert!(!q.lending());
+        assert_eq!(q.take(4), lent);
+        q.acknowledge(first);
+        assert!(q.lending());
+        q.acknowledge(second);
+        assert!(!q.lending());
+
+        // Gone for good: the next loan starts after them.
+        q.lend();
+        assert_eq!(texts(&q.take(1)), ["p4"]);
+
+        // Putting back never holds more than DEPTH: the place goes first.
+        let mut q = Queue::new();
+        for n in 0..DEPTH {
+            q.push(Scope::Place, place(n));
+        }
+        q.lend();
+        assert_eq!(texts(&q.take(1)), ["p0"]);
+        q.push(Scope::Session, own(0));
+        q.lend();
+        let all = q.take(usize::MAX);
+        assert_eq!(all.len(), DEPTH + 1);
+        assert!(texts(&all[..1])[0].starts_with("1 event was not kept"));
+        assert_eq!(texts(&all[1..3]), ["p1", "p2"]);
+        assert_eq!(texts(&all[DEPTH..]), ["s0"]);
     }
 
     /// Each push wakes a wait; a wake with nothing queued finds nothing.
