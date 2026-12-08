@@ -216,7 +216,10 @@ impl PassTable {
                 Record::Pass { hash_fn, hash, .. } | Record::Revocation { hash_fn, hash } => {
                     (hash_fn, hash)
                 }
-                Record::Binding { .. } | Record::Acceptance { .. } => continue,
+                Record::Binding { .. }
+                | Record::Acceptance { .. }
+                | Record::Genesis { .. }
+                | Record::Account { .. } => continue,
             };
             if hash_fn != PASS_HASH_FN {
                 return refuse(
@@ -257,7 +260,10 @@ impl PassTable {
                     self.held.remove(hash);
                     self.revoked.insert(hash.clone());
                 }
-                Record::Binding { .. } | Record::Acceptance { .. } => {}
+                Record::Binding { .. }
+                | Record::Acceptance { .. }
+                | Record::Genesis { .. }
+                | Record::Account { .. } => {}
             }
         }
         Ok(())
@@ -359,6 +365,21 @@ impl PassTable {
             .filter(|(_, p)| p.account == account)
             .map(|(h, _)| h.as_str())
             .collect()
+    }
+
+    /// Whether the ledger holds a revocation of `hash`: once true, a new
+    /// revocation of it would write nothing ([`PassTable::revoke`]).
+    pub(crate) fn revoked_in_ledger(&self, hash: &str) -> bool {
+        self.revoked.contains(hash)
+    }
+
+    /// Refuses `hash` in memory until the server restarts, as
+    /// [`PassTable::revoke`] does when the ledger refuses its revocation:
+    /// for a caller that wrote the revocation in a larger entry.
+    pub(crate) fn hold(&mut self, hash: &str) {
+        if !self.revoked.contains(hash) {
+            self.held.insert(hash.to_string());
+        }
     }
 
     /// How many revocations are held only in memory, because the ledger

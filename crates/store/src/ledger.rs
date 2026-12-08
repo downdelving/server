@@ -13,7 +13,12 @@
 //! step 5, I9), which the porter's interface writes ([`crate::enrolment`]).
 //! P32's other permanent records (deaths, crossings, submissions,
 //! quarantines, redactions) are added as [`Record`] kinds by the work that
-//! first writes them. Only the hash
+//! first writes them. RFD 0023 adds two, for a scratch test instance only
+//! (U1, U2): the *genesis* record, which marks a ledger as a test instance's
+//! from its first entry, and the *account* record, which creates a project
+//! account. The ledger checks neither's values; replay does
+//! ([`crate::enrolment`]), and a build without that code refuses both kinds
+//! as unknown, so it never serves a marked ledger. Only the hash
 //! of a pass is ever recorded, never the pass (RFD 0019 M2, M14). DIDs are
 //! recorded, and the ledger is permanent (RFD 0008 I1), so both copies are
 //! owner-only, and neither is ever written to a repository or a log; no
@@ -130,6 +135,15 @@ pub const GENESIS: &str = "00000000000000000000000000000000000000000000000000000
 /// in lowercase hex.
 pub const PASS_HASH_FN: &str = "sha-256";
 
+/// The genesis record's `test_instance` value (RFD 0023 U2).
+pub const TEST_INSTANCE_MARK: &str = "project-sessions";
+
+/// A project account's `anchor` (RFD 0023 U1, U7; RFD 0008 I2).
+pub const ANCHOR_LOCAL: &str = "local";
+
+/// A project account's `for` (RFD 0023 U1, U7).
+pub const FOR_PROJECT_SESSIONS: &str = "project-sessions";
+
 /// Both copies' mode.
 const MODE: u32 = 0o600;
 
@@ -182,6 +196,27 @@ pub enum Record {
     },
     /// A pass revoked, by its hash (RFD 0008 I4; RFD 0019 M14).
     Revocation { hash_fn: String, hash: String },
+    /// RFD 0023 U2: the first record of a scratch test instance's ledger,
+    /// alone in entry 0. `instance` is a random identifier, `inst-` and 32
+    /// base32 characters; `test_instance` is [`TEST_INSTANCE_MARK`].
+    Genesis {
+        instance: String,
+        test_instance: String,
+    },
+    /// RFD 0023 U1: a project account, created at a test instance's first
+    /// start. `anchor` is [`ANCHOR_LOCAL`], `for` is
+    /// [`FOR_PROJECT_SESSIONS`], and `terms` is the version in force, which
+    /// project sessions accept by `AGENTS.md`'s practice (RFD 0008 I9).
+    /// `label` is the short name (`a`, `b`) by which the instance's
+    /// configuration declares the account and its pass.
+    Account {
+        account: String,
+        label: String,
+        anchor: String,
+        #[serde(rename = "for")]
+        for_: String,
+        terms: String,
+    },
 }
 
 impl fmt::Debug for Record {
@@ -191,6 +226,8 @@ impl fmt::Debug for Record {
             Record::Acceptance { .. } => "Acceptance { .. }",
             Record::Pass { .. } => "Pass { .. }",
             Record::Revocation { .. } => "Revocation { .. }",
+            Record::Genesis { .. } => "Genesis { .. }",
+            Record::Account { .. } => "Account { .. }",
         })
     }
 }
