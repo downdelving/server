@@ -1114,3 +1114,101 @@ fn an_unopened_torn_ledger_says_how_to_mend_it() {
     assert!(err.0.contains("torn line"), "{err}");
     assert!(err.0.contains("ledger.second"), "{err}");
 }
+
+// --- Looking before opening (RFD 0023 B2: decide before change) -------------
+
+#[test]
+fn a_look_changes_nothing_and_shows_what_open_would_replay() {
+    let d = dir("look");
+    written(&d, 2);
+    // The second copy one entry behind, its mode wide, and a torn line in
+    // the first: everything `open` would mend.
+    let full = lines(&d.second());
+    write_lines(&d.second(), &full[..1]);
+    fs::set_permissions(d.second(), fs::Permissions::from_mode(0o644)).unwrap();
+    let mut first = fs::read(d.primary()).unwrap();
+    first.extend_from_slice(br#"{"seq":2,"ti"#);
+    fs::write(d.primary(), &first).unwrap();
+    let before = (
+        fs::read(d.primary()).unwrap(),
+        fs::read(d.second()).unwrap(),
+    );
+
+    let looked = look_copies(&d.primary(), &d.second()).unwrap();
+    assert_eq!(looked.look.entries.len(), 2);
+    assert!(!looked.look.is_marked());
+    assert_eq!(looked.look.instance(), None);
+    assert_eq!(
+        (
+            fs::read(d.primary()).unwrap(),
+            fs::read(d.second()).unwrap()
+        ),
+        before
+    );
+    // While looked at, the copies are held: a second server stops here.
+    assert!(look_copies(&d.primary(), &d.second()).is_err());
+    // Opening what was looked at mends it, as `open` would.
+    let opened = looked.open().unwrap();
+    assert_eq!(opened.entries.len(), 2);
+    assert_eq!(opened.notes.len(), 2, "{:?}", opened.notes);
+}
+
+#[test]
+fn a_look_finds_nothing_where_there_is_nothing_and_creates_nothing() {
+    let d = dir("look-none");
+    let looked = look_copies(&d.primary(), &d.second()).unwrap();
+    assert_eq!(looked.look, Look::default());
+    assert!(!d.primary().exists() && !d.second().exists());
+    drop(looked.open().unwrap());
+    assert!(d.primary().exists() && d.second().exists());
+}
+
+#[test]
+fn a_look_shows_a_marked_ledger_and_its_instance() {
+    let ledger = chained_by_hand(
+        GENESIS,
+        0,
+        &[&[GENESIS_RECORD], &[ACCOUNT_RECORD, ACCOUNT_RECORD_B]],
+    );
+    let d = dir("look-marked");
+    write_lines(&d.primary(), &ledger);
+    write_lines(&d.second(), &ledger[..1]);
+    let looked = look_copies(&d.primary(), &d.second()).unwrap();
+    assert!(looked.look.is_marked());
+    assert_eq!(
+        looked.look.instance(),
+        Some("inst-abcdefghijklmnopqrstuvwxyz234567")
+    );
+    assert_eq!(looked.look.entries.len(), 2, "the longer copy's");
+}
+
+#[test]
+fn a_look_shows_a_torn_genesis_which_open_never_cuts() {
+    let marked = chained_by_hand(GENESIS, 0, &[&[GENESIS_RECORD]]);
+    let d = dir("look-torn");
+    // In the first copy only: the second never got it.
+    fs::write(d.primary(), &marked[0].as_bytes()[..60]).unwrap();
+    fs::write(d.second(), b"").unwrap();
+    let looked = look_copies(&d.primary(), &d.second()).unwrap();
+    assert!(looked.look.torn_genesis && looked.look.is_marked());
+    assert_eq!(looked.look.instance(), None);
+    let err = looked.open().err().expect("a torn genesis is never cut");
+    assert!(err.0.contains("test instance"), "{err}");
+    assert_eq!(fs::read(d.primary()).unwrap(), &marked[0].as_bytes()[..60]);
+    assert_eq!(fs::read(d.second()).unwrap(), b"");
+}
+
+#[test]
+fn a_genesis_anywhere_marks_a_look() {
+    // Replay holds a genesis to entry 0; the look that refuses plain
+    // `serve` fails closed and counts one anywhere.
+    let d = dir("look-later");
+    let first = written(&d, 1).remove(0);
+    let mut ls = lines(&d.primary());
+    ls.extend(chained_by_hand(&first.sum, 1, &[&[GENESIS_RECORD]]));
+    write_lines(&d.primary(), &ls);
+    write_lines(&d.second(), &ls);
+    let looked = look_copies(&d.primary(), &d.second()).unwrap();
+    assert!(looked.look.is_marked());
+    assert_eq!(looked.look.instance(), None, "not alone in entry 0");
+}

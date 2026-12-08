@@ -79,7 +79,12 @@
 //! - a marked ledger holds no binding, so no DID, before the accounts,
 //!   after them or beside them (J2, J5, J6);
 //! - a pass record in a marked ledger names a project account created
-//!   before it.
+//!   before it, carries that account's creation terms, and expires no more
+//!   than [`PROJECT_PASS_LIFETIME`] after its entry's time, as
+//!   [`Enrolment::settle_project_passes`] writes it, so the day's cap rests
+//!   on no forgery short of rewriting the chain;
+//! - a marked ledger holds no acceptance: `admit` is refused there, and a
+//!   project account's terms are in its creation record.
 //!
 //! `admit` on a marked ledger is refused before anything is written, as
 //! defence in depth: on a test instance the porter's interface is refused
@@ -99,7 +104,9 @@
 //! than [`PROJECT_PASS_LIFETIME`] after it; whose genesis is not this
 //! ledger's; whose label names no project account; which shares an
 //! account or hash with another; whose hash is another account's pass; or
-//! whose pass is already issued and has expired. Then, for each project
+//! whose pass is already issued and has expired, or whose `not_after` has
+//! been lowered below the expiry it was issued with (that expiry stands, so
+//! rotation or removal is how a pass is ended sooner). Then, for each project
 //! account in ledger order, one entry: a hash seen for the first time is
 //! issued, expiring at the earlier of `not_after` and a day on, a second,
 //! independent cap; and every other pass of the account not yet revoked is
@@ -211,6 +218,17 @@ pub fn is_label(label: &str) -> bool {
 /// after its own now, whatever the configuration says.
 pub const PROJECT_PASS_LIFETIME: u64 = 24 * 60 * 60;
 
+/// A project pass's expiry when it is issued at `now` for a declaration
+/// whose `not_after` is `not_after`: the earlier of the two and
+/// [`PROJECT_PASS_LIFETIME`] after `now`, by the server's clock (RFD 0023
+/// U3 step 2). This cap is independent of the refusal of a `not_after` more
+/// than a day ahead, which comes first in [`Enrolment::settle_project_passes`]
+/// and so leaves this nothing to cut today; it stands on its own should that
+/// refusal ever change (controller's ruling 5).
+pub fn project_pass_expiry(now: u64, not_after: u64) -> u64 {
+    not_after.min(now.saturating_add(PROJECT_PASS_LIFETIME))
+}
+
 /// A project pass as a test instance's configuration declares it (RFD 0023
 /// U3 step 1). Its `Debug` shows the label and `not_after`, never the hash
 /// or the genesis identifier.
@@ -270,6 +288,10 @@ pub enum ProjectPassError {
     Revoked { label: String },
     /// The hash is already another account's pass.
     Known { label: String },
+    /// Its pass is issued already, and its `not_after` is now earlier than
+    /// the expiry issued: an issued expiry stands, so only rotation or
+    /// removal ends the pass sooner.
+    Lowered { label: String },
     /// The ledger refused an entry; the error says how many were written.
     Ledger(LedgerError),
 }
@@ -283,7 +305,8 @@ impl ProjectPassError {
             | ProjectPassError::Expired { label }
             | ProjectPassError::TooLong { label }
             | ProjectPassError::Revoked { label }
-            | ProjectPassError::Known { label } => Some(label),
+            | ProjectPassError::Known { label }
+            | ProjectPassError::Lowered { label } => Some(label),
             ProjectPassError::NotMarked
             | ProjectPassError::Repeated
             | ProjectPassError::Ledger(_) => None,
@@ -322,6 +345,9 @@ impl fmt::Display for ProjectPassError {
                 f.write_str("is revoked; make a new one, or remove the declaration")
             }
             ProjectPassError::Known { .. } => f.write_str("is already another account's pass"),
+            ProjectPassError::Lowered { .. } => f.write_str(
+                "is already issued, and its not_after is now earlier than the expiry it was issued with, which stands; to end the pass sooner, rotate it or remove the declaration",
+            ),
             ProjectPassError::Ledger(e) => e.fmt(f),
         }
     }
@@ -560,11 +586,31 @@ impl Enrolment {
                 Record::Binding { .. } if instance.is_some() => {
                     return shut("a test instance's ledger holds a DID binding");
                 }
-                Record::Pass { account, .. }
-                    if instance.is_some() && !project.iter().any(|p| &p.account == account) =>
-                {
+                Record::Pass {
+                    account,
+                    terms,
+                    expires,
+                    ..
+                } if instance.is_some() => {
+                    let Some(p) = project.iter().find(|p| &p.account == account) else {
+                        return shut(
+                            "a test instance's ledger holds a pass record for an account that is not one of its project accounts",
+                        );
+                    };
+                    if *terms != p.terms {
+                        return shut(
+                            "a test instance's pass record carries terms other than its account's creation terms",
+                        );
+                    }
+                    if *expires > entry.time.saturating_add(PROJECT_PASS_LIFETIME) {
+                        return shut(
+                            "a test instance's pass record expires more than a day after it was issued (RFD 0023 U3)",
+                        );
+                    }
+                }
+                Record::Acceptance { .. } if instance.is_some() => {
                     return shut(
-                        "a test instance's ledger holds a pass record for an account that is not one of its project accounts",
+                        "a test instance's ledger holds an acceptance, which this code never writes there",
                     );
                 }
                 _ => {}
@@ -780,6 +826,9 @@ impl Enrolment {
                 Lookup::Refused(Refusal::Expired) => {
                     return Err(ProjectPassError::Expired { label: label() });
                 }
+                Lookup::Live(p) if d.not_after < p.expires => {
+                    return Err(ProjectPassError::Lowered { label: label() });
+                }
                 Lookup::Live(_) => false,
             };
             wanted[at] = Some((d, new));
@@ -796,7 +845,7 @@ impl Enrolment {
                         hash_fn: PASS_HASH_FN.to_string(),
                         hash: d.hash.clone(),
                         terms: p.terms.clone(),
-                        expires: d.not_after.min(latest),
+                        expires: project_pass_expiry(now, d.not_after),
                     });
                     Some(d.hash.as_str())
                 }

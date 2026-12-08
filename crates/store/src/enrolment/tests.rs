@@ -1484,3 +1484,186 @@ fn declared_passes_and_their_errors_show_no_hash() {
     };
     holds_no_did_or_hash(&format!("{settled:?}"));
 }
+
+// --- RFD 0023, after B1's review: replay, the cap, a lowered not_after ---------
+
+fn a_pass(account: &str, n: u32, terms: &str, expires: u64) -> Record {
+    Record::Pass {
+        account: account.into(),
+        hash_fn: "sha-256".into(),
+        hash: hash(n),
+        terms: terms.into(),
+        expires,
+    }
+}
+
+#[test]
+fn a_forged_pass_beyond_the_day_keeps_a_marked_ledger_shut() {
+    // B1 review point 3: the 24 h cap is fixed in reviewed code, so replay
+    // holds a marked ledger's pass records to it. `forge` writes entry k at
+    // time 100 + k, so the pass entry below is written at 102.
+    let d = dir("replay-cap");
+    let err = d.shut(vec![
+        vec![genesis()],
+        vec![account(ACCT_A, "a")],
+        vec![a_pass(ACCT_A, 1, "1", 102 + LIFE + 1)],
+    ]);
+    assert!(err.contains("a day"), "{err}");
+    // At the cap it replays.
+    let d = dir("replay-cap-ok");
+    d.forge(vec![
+        vec![genesis()],
+        vec![account(ACCT_A, "a")],
+        vec![a_pass(ACCT_A, 1, "1", 102 + LIFE)],
+    ]);
+    assert!(d.replay().is_ok());
+    // An ordinary ledger's passes are not held to it: 30 days stand there.
+    let d = dir("replay-cap-unmarked");
+    d.forge(vec![
+        vec![a_binding(ACCT_A)],
+        vec![a_pass(ACCT_A, 1, "1", 101 + PASS_LIFETIME)],
+    ]);
+    assert!(d.replay().is_ok());
+}
+
+#[test]
+fn a_forged_pass_with_other_terms_keeps_a_marked_ledger_shut() {
+    let d = dir("replay-terms");
+    let err = d.shut(vec![
+        vec![genesis()],
+        vec![account(ACCT_A, "a")],
+        vec![a_pass(ACCT_A, 1, "2", 102 + 60)],
+    ]);
+    assert!(err.contains("terms"), "{err}");
+}
+
+#[test]
+fn an_acceptance_keeps_a_marked_ledger_shut() {
+    // This code never writes one there: `admit` is refused on a marked
+    // ledger, and a project account's terms are in its creation record.
+    let d = dir("replay-acceptance");
+    let err = d.shut(vec![
+        vec![genesis()],
+        vec![account(ACCT_A, "a")],
+        vec![Record::Acceptance {
+            account: ACCT_A.into(),
+            terms: "1".into(),
+        }],
+    ]);
+    assert!(err.contains("acceptance"), "{err}");
+}
+
+#[test]
+fn the_expiry_is_the_earlier_of_not_after_and_a_day_on() {
+    // B1 review point 4: the second, independent cap, tested on its own,
+    // where the refusal of a `not_after` more than a day ahead cannot hide
+    // it.
+    assert_eq!(project_pass_expiry(NOW, NOW + 60), NOW + 60);
+    assert_eq!(project_pass_expiry(NOW, NOW + LIFE), NOW + LIFE);
+    assert_eq!(project_pass_expiry(NOW, NOW + LIFE + 1), NOW + LIFE);
+    assert_eq!(project_pass_expiry(NOW, u64::MAX), NOW + LIFE);
+    assert_eq!(project_pass_expiry(u64::MAX - 1, u64::MAX), u64::MAX);
+}
+
+#[test]
+fn a_lowered_not_after_is_refused_by_name() {
+    // B1 review point 5: an issued pass's expiry is set at first sight and
+    // stands. A declaration lowered below it is refused, naming the way to
+    // end the pass sooner, rather than ignored. Raising it changes nothing.
+    let d = dir("settle-lowered");
+    let (g, _, _) = marked(&d);
+    let mut e = d.start();
+    e.settle_project_passes(NOW, &[declare("a", 1, &g, NOW + LIFE)])
+        .unwrap();
+    drop(e);
+    let before = bytes(&d);
+    let mut e = d.start();
+    let err = e
+        .settle_project_passes(NOW + 60, &[declare("a", 1, &g, NOW + 120)])
+        .unwrap_err();
+    assert_eq!(err, ProjectPassError::Lowered { label: "a".into() });
+    let shown = err.to_string();
+    assert!(
+        shown.contains("rotate") && shown.contains("remove"),
+        "{shown}"
+    );
+    assert!(!shown.contains(&hash(1)), "{shown}");
+    assert_eq!(bytes(&d), before);
+    // Equal, or raised within the day: nothing is written.
+    for not_after in [NOW + LIFE, NOW + 60 + LIFE] {
+        assert_eq!(
+            e.settle_project_passes(NOW + 60, &[declare("a", 1, &g, not_after)])
+                .unwrap(),
+            Settled::default()
+        );
+    }
+    assert_eq!(bytes(&d), before);
+}
+
+#[test]
+fn a_clock_stepped_back_after_issue_keeps_the_start_shut() {
+    // B1 review point 6: issued at NOW for a day; the clock is then an hour
+    // behind, so the same declaration is more than a day ahead of it. The
+    // start fails closed, says why, and writes nothing.
+    let d = dir("settle-back");
+    let (g, _, _) = marked(&d);
+    let mut e = d.start();
+    e.settle_project_passes(NOW, &[declare("a", 1, &g, NOW + LIFE)])
+        .unwrap();
+    drop(e);
+    let before = bytes(&d);
+    let mut e = d.start();
+    let err = e
+        .settle_project_passes(NOW - 3_600, &[declare("a", 1, &g, NOW + LIFE)])
+        .unwrap_err();
+    assert_eq!(err, ProjectPassError::TooLong { label: "a".into() });
+    assert!(err.to_string().contains("this server's clock"), "{err}");
+    assert_eq!(bytes(&d), before);
+}
+
+#[test]
+fn a_settling_entry_left_behind_is_replayed_and_not_repeated() {
+    // B1 review point 7: the ledger's residual for `settle`. The data
+    // directory's copy takes the entry, the second copy refuses it, and the
+    // cut back of the first fails, so the entry stays in one copy. The next
+    // start catches the other copy up, replays the entry, and settling
+    // again writes nothing.
+    struct KeepsIt(fs::File);
+    impl Sink for KeepsIt {
+        fn append(&mut self, line: &[u8]) -> io::Result<()> {
+            Sink::append(&mut self.0, line)
+        }
+        fn truncate(&mut self, _len: u64) -> io::Result<()> {
+            Err(io::Error::other("device gone"))
+        }
+    }
+    let d = dir("settle-left");
+    let (g, a, _) = marked(&d);
+    let mut e = d.start();
+    let first = fs::OpenOptions::new()
+        .append(true)
+        .open(d.0.join("data/ledger"))
+        .unwrap();
+    e.ledger.set_sink(0, Box::new(KeepsIt(first)));
+    e.ledger.set_sink(1, Box::new(Failing));
+    let err = e
+        .settle_project_passes(NOW, &[declare("a", 1, &g, NOW + 3_600)])
+        .unwrap_err();
+    assert!(err.to_string().contains("may be replayed"), "{err}");
+    drop(e);
+    let opened = d.opened();
+    assert!(
+        opened.notes.iter().any(|n| n.contains("caught up")),
+        "{:?}",
+        opened.notes
+    );
+    let mut e = Enrolment::start(opened.ledger, &opened.entries).unwrap();
+    assert_eq!(live_account(&e, 1, NOW + 1), Some(a));
+    let len = d.entries().len();
+    assert_eq!(
+        e.settle_project_passes(NOW + 60, &[declare("a", 1, &g, NOW + 3_600)])
+            .unwrap(),
+        Settled::default()
+    );
+    assert_eq!(d.entries().len(), len);
+}

@@ -485,7 +485,33 @@ impl Ledger {
 /// deployment fact, for whoever reviews the deployment files (RFD 0008
 /// I18).
 pub fn open(primary: &Path, second: &Path) -> Result<Opened, LedgerError> {
-    open_inner(primary, second, true)
+    look(primary, second)?.open()
+}
+
+/// The first half of [`open`]: finds both copies, holds them locked, reads
+/// and checks them, and changes nothing. The caller decides from
+/// [`Looked::look`] whether to go on, and only then calls [`Looked::open`],
+/// which mends and opens; dropping the [`Looked`] instead leaves both
+/// copies as they were found. `serve` does this so that a ledger it refuses
+/// (a scratch test instance's under plain `serve`, or an unmarked one under
+/// `--test-instance`, RFD 0023 U2) is never changed. The device check and
+/// every refusal of [`open`] happen here, but for a torn line showing a
+/// genesis record, which is shown as [`Look::torn_genesis`] and refused by
+/// [`Looked::open`].
+pub fn look(primary: &Path, second: &Path) -> Result<Looked, LedgerError> {
+    look_inner(primary, second, true)
+}
+
+/// Both copies, looked at and held, not yet changed (see [`look`]).
+pub struct Looked {
+    /// What [`Looked::open`] would replay: the longer copy's whole entries.
+    pub look: Look,
+    paths: [PathBuf; 2],
+    found: [Option<Found>; 2],
+    keep: [usize; 2],
+    entries: [Vec<Entry>; 2],
+    short: usize,
+    long: usize,
 }
 
 /// Checks a data directory's copy that `serve` will not open, because no
@@ -579,12 +605,29 @@ impl Look {
     pub fn is_marked(&self) -> bool {
         self.torn_genesis || is_marked(&self.entries)
     }
+
+    /// The instance identifier of a genesis record standing alone in entry
+    /// 0, where [`crate::enrolment`]'s replay requires it, unchecked; `None`
+    /// otherwise. For comparing with a store's mark before anything is
+    /// changed; replay checks the record afterwards.
+    pub fn instance(&self) -> Option<&str> {
+        match self.entries.first().map(|e| &e.records[..]) {
+            Some([Record::Genesis { instance, .. }]) => Some(instance),
+            _ => None,
+        }
+    }
 }
 
 /// [`open`] without the device check, for tests on one device.
 #[cfg(test)]
 pub(crate) fn open_copies(primary: &Path, second: &Path) -> Result<Opened, LedgerError> {
-    open_inner(primary, second, false)
+    look_inner(primary, second, false)?.open()
+}
+
+/// [`look`] without the device check, for tests on one device.
+#[cfg(test)]
+pub(crate) fn look_copies(primary: &Path, second: &Path) -> Result<Looked, LedgerError> {
+    look_inner(primary, second, false)
 }
 
 fn same_device(primary: &Path, second: &Path, what: &str) -> LedgerError {
@@ -810,9 +853,9 @@ fn torn_kinds_known(tail: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-/// [`open`], with or without the device check. First it looks and decides,
-/// changing nothing; only once it knows the ledger opens does it mend.
-fn open_inner(primary: &Path, second: &Path, devices: bool) -> Result<Opened, LedgerError> {
+/// [`look`], with or without the device check: it looks and decides,
+/// changing nothing. [`Looked::open`] mends once the caller goes on.
+fn look_inner(primary: &Path, second: &Path, devices: bool) -> Result<Looked, LedgerError> {
     let paths: [PathBuf; 2] = [primary.to_path_buf(), second.to_path_buf()];
 
     // --- Look. ---
@@ -851,10 +894,17 @@ fn open_inner(primary: &Path, second: &Path, devices: bool) -> Result<Opened, Le
     };
     let keep = [keep(0), keep(1)];
     // A torn line is cut only if it shows no kind this server does not
-    // know: a marked ledger's genesis record (RFD 0023 U2), complete but
-    // for its newline or torn part way, is refused, not cut away (J1).
+    // know, and no genesis: a marked ledger's genesis record (RFD 0023 U2),
+    // complete but for its newline or torn part way, is shown to the
+    // caller, and refused by `Looked::open`, never cut away (J1).
+    let mut torn_genesis = false;
     for i in 0..2 {
-        torn_kinds_known(&text(i)[keep[i]..]).map_err(|why| {
+        let tail = &text(i)[keep[i]..];
+        if torn_shows_genesis(tail) {
+            torn_genesis = true;
+            continue;
+        }
+        torn_kinds_known(tail).map_err(|why| {
             LedgerError(format!(
                 "{} of the ledger, {}, ends in a torn line that {why}, so it is not cut; the server stays shut",
                 NAMES[i],
@@ -891,80 +941,122 @@ fn open_inner(primary: &Path, second: &Path, devices: bool) -> Result<Opened, Le
             NAMES[short], NAMES[long]
         ));
     }
-
-    // --- Mend. The ledger opens. ---
-    // Modes first, on every existing copy, before anything is created or cut
-    // (server issue #12).
-    for (i, f) in found.iter().enumerate() {
-        if let Some(f) = f {
-            owner_only(&f.file, &paths[i])?;
-        }
-    }
-    let mut notes = Vec::new();
-    let [a, b] = found;
-    let mut files = Vec::with_capacity(2);
-    for (i, f) in [a, b].into_iter().enumerate() {
-        let file = match f {
-            Some(f) => {
-                if keep[i] < f.text.len() {
-                    f.file
-                        .set_len(keep[i] as u64)
-                        .and_then(|()| f.file.sync_all())
-                        .map_err(|e| {
-                            LedgerError(format!("cannot cut the torn line of {}: {e}", NAMES[i]))
-                        })?;
-                    notes.push(format!(
-                        "{} ended in a torn line ({} bytes), left by a write that never finished; it was cut off",
-                        NAMES[i],
-                        f.text.len() - keep[i]
-                    ));
-                }
-                f.file
-            }
-            None => create(&paths[i])?,
-        };
-        files.push(file);
-    }
-    if behind == 1 {
-        // A crash between the two copies' writes, or a refused write whose
-        // cut back failed (see the module's documentation).
-        let missing = entries[long][common].clone();
-        let mut text = line(&missing);
-        text.push('\n');
-        files[short]
-            .append(text.as_bytes())
-            .map_err(|e| LedgerError(format!("cannot catch up {}: {e}", NAMES[short])))?;
-        let cause = if short == 1 {
-            "left by a crash between the two writes, or by a refused write that could not be cut back from the data directory's copy"
-        } else {
-            // The data directory's copy is written first, so a crash between
-            // the writes never leaves it behind.
-            "which a crash between the two writes never leaves: either it lost its last entry, or a refused write could not be cut back from the second copy, and that refused entry now takes effect"
-        };
-        notes.push(format!(
-            "{} was one entry behind {} (entry {}), {cause}; it was caught up",
-            NAMES[short], NAMES[long], missing.seq
-        ));
-        entries[short].push(missing);
-    }
-
-    let [entries, _] = entries;
-    let bytes = entries.iter().map(|e| line(e).len() as u64 + 1).sum();
-    let second_file = files.pop().expect("two copies");
-    let first_file = files.pop().expect("two copies");
-    let ledger = Ledger {
-        copies: [Box::new(first_file), Box::new(second_file)],
-        next_seq: entries.len() as u64,
-        last_sum: entries.last().map_or(GENESIS, |e| &e.sum).to_string(),
-        bytes,
-        broken: None,
-        left: false,
+    let look = Look {
+        entries: entries[long].clone(),
+        torn_genesis,
     };
-    Ok(Opened {
-        ledger,
+    Ok(Looked {
+        look,
+        paths,
+        found,
+        keep,
         entries,
-        notes,
+        short,
+        long,
     })
+}
+
+impl Looked {
+    /// The second half of [`open`]: mends what [`look`] found, as the
+    /// module's documentation says, and opens the ledger. Refuses, changing
+    /// nothing, a ledger ending in a torn line that shows a genesis record.
+    pub fn open(self) -> Result<Opened, LedgerError> {
+        let Looked {
+            look,
+            paths,
+            found,
+            keep,
+            mut entries,
+            short,
+            long,
+        } = self;
+        if look.torn_genesis {
+            return err(format!(
+                "a copy of the ledger, {} or {}, ends in a torn line that {TORN_GENESIS}, so it is not cut; the server stays shut",
+                paths[0].display(),
+                paths[1].display()
+            ));
+        }
+        let common = entries[short].len();
+        let behind = entries[long].len() - common;
+
+        // --- Mend. The ledger opens. ---
+        // Modes first, on every existing copy, before anything is created
+        // or cut (server issue #12).
+        for (i, f) in found.iter().enumerate() {
+            if let Some(f) = f {
+                owner_only(&f.file, &paths[i])?;
+            }
+        }
+        let mut notes = Vec::new();
+        let [a, b] = found;
+        let mut files = Vec::with_capacity(2);
+        for (i, f) in [a, b].into_iter().enumerate() {
+            let file = match f {
+                Some(f) => {
+                    if keep[i] < f.text.len() {
+                        f.file
+                            .set_len(keep[i] as u64)
+                            .and_then(|()| f.file.sync_all())
+                            .map_err(|e| {
+                                LedgerError(format!(
+                                    "cannot cut the torn line of {}: {e}",
+                                    NAMES[i]
+                                ))
+                            })?;
+                        notes.push(format!(
+                            "{} ended in a torn line ({} bytes), left by a write that never finished; it was cut off",
+                            NAMES[i],
+                            f.text.len() - keep[i]
+                        ));
+                    }
+                    f.file
+                }
+                None => create(&paths[i])?,
+            };
+            files.push(file);
+        }
+        if behind == 1 {
+            // A crash between the two copies' writes, or a refused write whose
+            // cut back failed (see the module's documentation).
+            let missing = entries[long][common].clone();
+            let mut text = line(&missing);
+            text.push('\n');
+            files[short]
+                .append(text.as_bytes())
+                .map_err(|e| LedgerError(format!("cannot catch up {}: {e}", NAMES[short])))?;
+            let cause = if short == 1 {
+                "left by a crash between the two writes, or by a refused write that could not be cut back from the data directory's copy"
+            } else {
+                // The data directory's copy is written first, so a crash between
+                // the writes never leaves it behind.
+                "which a crash between the two writes never leaves: either it lost its last entry, or a refused write could not be cut back from the second copy, and that refused entry now takes effect"
+            };
+            notes.push(format!(
+                "{} was one entry behind {} (entry {}), {cause}; it was caught up",
+                NAMES[short], NAMES[long], missing.seq
+            ));
+            entries[short].push(missing);
+        }
+
+        let [entries, _] = entries;
+        let bytes = entries.iter().map(|e| line(e).len() as u64 + 1).sum();
+        let second_file = files.pop().expect("two copies");
+        let first_file = files.pop().expect("two copies");
+        let ledger = Ledger {
+            copies: [Box::new(first_file), Box::new(second_file)],
+            next_seq: entries.len() as u64,
+            last_sum: entries.last().map_or(GENESIS, |e| &e.sum).to_string(),
+            bytes,
+            broken: None,
+            left: false,
+        };
+        Ok(Opened {
+            ledger,
+            entries,
+            notes,
+        })
+    }
 }
 
 #[cfg(test)]
