@@ -292,6 +292,14 @@ impl PassTable {
         }
     }
 
+    /// The account of the pass record whose hash is `hash`, live, expired
+    /// or revoked, if one has it: whom to tell when that pass is found in
+    /// the clear (RFD 0008 G4, "tells its account either way"; RFD 0012
+    /// W12; RFD 0019 M14).
+    pub fn account_of(&self, hash: &str) -> Option<&str> {
+        self.passes.get(hash).map(|p| p.account.as_str())
+    }
+
     /// Revokes the pass whose hash is `hash`, if a pass record has it and it
     /// is not already revoked, expired or not, by writing a revocation to
     /// `ledger` at `time` and applying it.

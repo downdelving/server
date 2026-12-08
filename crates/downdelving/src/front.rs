@@ -1,5 +1,6 @@
 //! The MCP front door: the listener, the switch and the pass (RFD 0012 W2,
-//! W5, W7 steps 1 to 3, W21, W22).
+//! W5, W7 steps 1 to 3, W21, W22); the tools, their results and `wait` (W7
+//! step 4, W10, W12, W15, W16).
 //!
 //! *This module lives on the branch `front-door/mcp` only.* RFD 0011 Z6's
 //! `doors` job fails any build that prints a door with no registry entry,
@@ -71,18 +72,103 @@
 //! # Opening (W7 step 3) and the session
 //!
 //! A proved account asks the world loop to open a session for it
-//! (`WorldHandle::open_for`). Past capacity, or past the account's own four
-//! (W22, 0013's handoff; `downdelving_core::session`), the loop refuses and
-//! changes nothing, and the door sends its refusal and closes (F5). The
-//! session opens unattached. What W7 step 4 shows it, and the tools made
-//! from `core`'s table (W10, W15), come in the next step; this door answers
-//! the protocol's fixed methods only (`initialize`, `ping`, `tools/list`,
-//! which lists nothing yet, and MCP's notifications).
+//! (`WorldHandle::open_for_with`), giving the terms version its pass
+//! carries and the version in force. Past capacity, or past the account's
+//! own four (W22, 0013's handoff; `downdelving_core::session`), the loop
+//! refuses and changes nothing, and the door sends its refusal and closes
+//! (F5). The session opens unattached.
+//!
+//! *W7 step 4.* What an opening session is told, in the server's voice, the
+//! loop queues for it: an older terms version (RFD 0008 I10), a pass of its
+//! account found in the clear (W12, below), its state (W17) and the table's
+//! command names (W10). Before `initialize` there is no channel for it, so
+//! it comes with the session's first call, and `initialize`'s instructions
+//! say to call `wait` with a timeout of 0 first (plan conflict 7). Nothing
+//! is sent but events (W14).
+//!
+//! # The tools (W10, W15, W16)
+//!
+//! `tools/list` gives one tool for each command of `core`'s table and
+//! `wait`, with their typed arguments and limits, the same for every session
+//! (`crate::mcp::table_tool_definitions`). Closing the connection is `quit`.
+//! A `tools/call` is taken apart against the table (`crate::mcp::
+//! parse_table_call`): a name no tool has, or arguments outside the table's
+//! types and limits, are refused by the door with a refusal in the server's
+//! voice that says what may be given, and nothing reaches the world.
+//! Otherwise the command goes to the loop by W10's one path.
+//!
+//! *A result.* `content` is the text a text door would send: the events
+//! queued for the session before the command, then the command's own, in
+//! the loop's order, rendered by `core`'s one renderer. `structuredContent`
+//! holds the same events as fields (kind, tag, voice, a character's name,
+//! and the text's parts, each marked `quoted` or not, stripped of control
+//! characters as the renderer strips them) and an `outcome`: `done`,
+//! `refused` or `failed`. It holds no identifier, count or time (F1): no
+//! number at all. `isError` is true only for `failed`, which is a failure
+//! outside play (the store, or the loop stopped), told in fixed words that
+//! carry nothing of the failure's own text.
+//!
+//! *`wait`* goes to `WorldHandle::wait`, which sends the loop one request
+//! and then sleeps here, in the door, on the session's own queue, with
+//! `tokio::time::sleep` as its timer, never in the loop (W16). While it
+//! sleeps the door also watches the pass, as it does between requests, and
+//! the server's stop: a pass no longer live ends the wait and the session
+//! with [`ENDED`] (I4), a stop ends them with [`STOPPED`], and a client
+//! that closes the connection ends them at once (W7: "A connection lost
+//! after step 3 closes the session"), so it holds no session, and no
+//! place under the capacity or its account's four, for the rest of the
+//! timeout. A future
+//! suspension (RFD 0009 Y14) that sets `play` aside must end a wait in
+//! flight too, "with the reason" (W16): when that record exists, the door
+//! watches it here as it watches the pass.
 //!
 //! Requests are taken *one at a time* (W5, W16): a request is read only once
 //! the previous one is answered, which `WorldHandle::request` and `wait`
 //! rely on (a concurrent wait and request on one session could duplicate
-//! events; obligation from the review of server #38).
+//! events; obligation from the review of server #38). And the door cancels
+//! nothing in flight but a `wait`: a command once handed to the loop is
+//! awaited to its answer, even past a stop or a pass that lapses, since a
+//! dropped command loses its own events (obligation from the same review).
+//!
+//! # A pass where none was asked for (W12; RFD 0008 G4; RFD 0019 M14)
+//!
+//! Every message after the pass line, whatever it is (a request, a
+//! notification, one past the rate or the size limit), and whatever a
+//! closing refusal drains after it, is read for the pass prefix `ddpass1_`
+//! before anything else is done with it, without regard to case: in its
+//! bytes as sent; in those bytes with JSON's escapes read, so that a line
+//! that is not JSON cannot hide it with one; and in every string of each
+//! of its lines once read as JSON. A cheap test on the runtime's thread
+//! rules most messages out; any other is read off it, in time linear in
+//! its length (`Front::scan`). One that holds the prefix is refused with
+//! [`HELD_A_PASS`], which repeats nothing of it (not even its id, if the id
+//! holds the prefix), is shown to nobody else, and is logged nowhere: no
+//! line of `door.log` says it came, not even a limit it reached. What
+//! follows the prefix, as written and lowercased, is hashed, and each hash
+//! is revoked through the run's one live-pass table (`Enrolment::
+//! revoke_pass`, a ledger record, M14), at once. If the project issued it,
+//! live, expired or already revoked (G4: "tells its account either way"),
+//! its account is told at its next opening (W7 step 4), by a notice the
+//! world loop keeps in the store under the account identifier alone: never
+//! a DID, the pass, its hash or the message (`WorldHandle::pass_found`). If
+//! the session's own pass was the one found, the session ends at once (I4).
+//!
+//! The answer waits the one fixed delay from the message ([`FAILURE_DELAY`]),
+//! so that its time does not tell a live pass, whose revocation writes the
+//! ledger, from one that writes nothing (a revocation slower than the delay
+//! shows, as a slow lookup does at the pass line). The message counts
+//! toward the session's rate (W22) once it has been revoked: the
+//! revocation is never held back by the rate, and the delay bounds such
+//! messages to one a delay on a connection.
+//!
+//! The message's buffer, and every copy the reading makes of it, is zeroed;
+//! best effort, as for the pass line: the strings `serde_json` builds while
+//! reading it, and a reply id taken from it, are freed unzeroed.
+//!
+//! One thing is said on standard error, in fixed words: that a pass was
+//! found and the ledger refused its revocation, so that it is refused only
+//! until the server restarts (`downdelving_store::passes`). The operator
+//! must know that, and it says nothing of which pass or account.
 //!
 //! *Every request re-checks the pass* (RFD 0008 I4: "Expiry and revocation
 //! end sessions and take nothing else"), and so does a watch every
@@ -139,10 +225,12 @@
 //! line. Logged: each connection, with the door and the time; each failed
 //! attempt, with its class; each session's opening and close, with the
 //! account identifier; each request's method, if it is one this door
-//! answers, or `unmatched`, and its outcome; each limit reached. Never
-//! logged: a pass, or any line read where a pass was asked for; a request's
-//! line, words or arguments; a DID or a handle; an address (none exists on
-//! a Unix socket). A line that cannot be written is said on standard error
+//! answers, or `unmatched`, and its outcome, and for a `tools/call` the
+//! command's name from the table, or `unmatched`; each limit reached. Never
+//! logged: a pass, or any line read where a pass was asked for; a message
+//! W12 refuses, nor that one came; a request's line, words or arguments;
+//! the text of any event; a DID or a handle; an address (none exists on a
+//! Unix socket). A line that cannot be written is said on standard error
 //! and the connection goes on, as with the porter's interface. A line is
 //! written on the runtime's thread, unsynced, as the interface's log is; the
 //! prune, at most about once a day, rewrites and syncs the file there too,
@@ -150,20 +238,22 @@
 //! log of 30 days of a test instance's connections. RFD 0011's
 //! use log and its K3 bind back doors, and this is not one.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
+use std::future::Future;
 use std::io::{BufRead, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::pin::pin;
+use std::pin::{Pin, pin};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use downdelving_content::nofollow;
-use downdelving_core::WorldHandle;
-use downdelving_core::event::render;
-use downdelving_core::session::Opening;
+use downdelving_core::event::{Event, Kind, Voice, render, strip};
+use downdelving_core::session::{AtOpening, Opening, Status, Terms};
+use downdelving_core::table::{self, Row, Tag};
+use downdelving_core::{SessionId, WorldHandle};
 use downdelving_store::enrolment::Enrolment;
 use downdelving_store::passes::{Lookup, Refusal, pass_hash};
 use serde_json::{Value, json};
@@ -175,7 +265,7 @@ use tokio::time::Instant;
 
 use crate::door::stopping;
 use crate::doors::{Door, MCP_FRONT_DOOR};
-use crate::mcp::{self, Incoming, Method};
+use crate::mcp::{self, Incoming, Method, TableCall, TableCallError};
 use crate::uselog::{sync_dir, utc_timestamp};
 
 /// The door's log's name in the data directory (W21).
@@ -255,7 +345,23 @@ pub const TOO_LONG: &str =
 /// What a request for a method this door does not answer is told. It does
 /// not repeat the method (W12, W21: a line's words go nowhere).
 pub const UNMATCHED: &str =
-    "This door answers initialize, ping and tools/list only, and nothing was done.";
+    "This door answers initialize, ping, tools/list and tools/call only, and nothing was done.";
+
+/// The pass prefix (RFD 0008 I4; RFD 0019 M14), which W12 refuses anywhere
+/// but where a door asked for a pass.
+pub const PASS_PREFIX: &str = "ddpass1_";
+
+/// What a message holding [`PASS_PREFIX`] is told (W12). It says the same
+/// whether a pass was live, and repeats nothing of the message.
+pub const HELD_A_PASS: &str = "That message held the beginning of a pass, and nothing was done with it. A pass is sent only alone, on a connection's first line; anywhere else it is refused, and a live one is revoked at once. A new pass comes only from a new sign-in.";
+
+/// What a session is told when the server stops while it waits (W16: a
+/// wait ends "when the session ends, with the reason").
+pub const STOPPED: &str = "The server is stopping, so this session has ended. Nothing else changed: its character, if any, is away and still held.";
+
+/// The words of a `failed` result (W15): fixed, so that nothing of a
+/// failure's own text, which may name a session, reaches a result.
+pub const FAILED: &str = "The world could not carry that out, for a reason outside play, and nothing changed. Try again later.";
 
 /// What a line that is not one JSON-RPC message is told.
 pub const NOT_A_MESSAGE: &str =
@@ -288,19 +394,40 @@ impl Default for Limits {
     }
 }
 
-/// A live pass, as the door holds it for a session: the account it proves.
+/// A live pass, as the door holds it for a session: the account it proves,
+/// and the terms version it carries (RFD 0008 I10, for W7 step 4).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Proved {
     pub account: String,
+    pub terms: String,
+}
+
+/// What revoking a pass found in the clear came to (W12).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Found {
+    /// The account of the pass record, if the project issued it, live,
+    /// expired or revoked: the one to tell (RFD 0008 G4: "tells its account
+    /// either way"; RFD 0019 M14).
+    pub account: Option<String>,
+    /// Whether the ledger took the revocation, or had nothing to write; if
+    /// not, the pass is refused only until the server restarts.
+    pub recorded: bool,
 }
 
 /// What the door needs of the live-pass table: one lookup by hash, answered
-/// with the account, or the refusal's class for the log. The run's
+/// with the account, or the refusal's class for the log; and the revocation
+/// of a pass found in the clear (W12). The run's
 /// [`crate::interface::SharedEnrolment`] is the only implementation outside
 /// tests. Called only from `spawn_blocking` (see the module's
 /// documentation).
 pub trait Passes: Send + Sync + 'static {
     fn live(&self, hash: &str, now: u64) -> Result<Proved, &'static str>;
+
+    /// Revokes the pass whose hash is `hash` at `now`, if a pass record has
+    /// it, expired or not (RFD 0008 G4: "revokes it at once if the project
+    /// issued it"; `downdelving_store::passes`), and says whose it was,
+    /// whatever its state. A hash no record has changes nothing.
+    fn found(&self, hash: &str, now: u64) -> Found;
 }
 
 impl Passes for Mutex<Enrolment> {
@@ -313,12 +440,32 @@ impl Passes for Mutex<Enrolment> {
         };
         classify(table.lookup_hash(hash, now))
     }
+
+    /// Through `Enrolment::revoke_pass`, the interface's `revoke-pass` (RFD
+    /// 0019 M11, M14): one ledger record, and nothing of the account kept
+    /// here. A poisoned lock revokes nothing, and every pass is refused
+    /// while it lasts.
+    fn found(&self, hash: &str, now: u64) -> Found {
+        let Ok(mut table) = self.lock() else {
+            return Found {
+                account: None,
+                recorded: false,
+            };
+        };
+        // Whatever the pass's state: G4 "tells its account either way".
+        let account = table.account_of_hash(hash).map(str::to_string);
+        let recorded = table.revoke_pass(now, hash).is_ok();
+        Found { account, recorded }
+    }
 }
 
 /// A lookup, as the door answers it.
 pub fn classify(lookup: Lookup) -> Result<Proved, &'static str> {
     match lookup {
-        Lookup::Live(p) => Ok(Proved { account: p.account }),
+        Lookup::Live(p) => Ok(Proved {
+            account: p.account,
+            terms: p.terms,
+        }),
         Lookup::Refused(Refusal::Unknown) => Err("unknown"),
         Lookup::Refused(Refusal::Expired) => Err("expired"),
         Lookup::Refused(Refusal::Revoked) => Err("revoked"),
@@ -557,8 +704,7 @@ pub struct Front {
     pub limits: Limits,
     /// The server's own user, read from the socket it bound.
     pub own_uid: u32,
-    /// The terms version in force (RFD 0019 M13), for W7 step 4, which the
-    /// next step builds.
+    /// The terms version in force (RFD 0019 M13), for W7 step 4.
     pub terms: String,
     unproved: AtomicUsize,
     strikes: Mutex<Strikes>,
@@ -612,6 +758,66 @@ impl Front {
             .await
             .unwrap_or(Err("unavailable"))
     }
+
+    /// W12's reading of `message`, sent or drained: `None` if it holds no
+    /// pass prefix; otherwise every candidate in it is revoked, and each
+    /// account whose pass it was is told at its next opening, before this
+    /// returns `Some` with the reply id the message gets, if it gets one
+    /// ([`held_reply_id`]). The message is zeroed if it held the prefix,
+    /// and given back untouched otherwise. Reading it is linear in its
+    /// length, and off the runtime's thread whenever the cheap test on it
+    /// ([`might_hold_a_pass`]) cannot rule a pass out.
+    async fn scan(&self, world: &WorldHandle, message: &mut Vec<u8>) -> Option<Option<Value>> {
+        if !might_hold_a_pass(message) {
+            return None;
+        }
+        let taken = std::mem::take(message);
+        let (mut taken, found) = tokio::task::spawn_blocking(move || {
+            let found = pass_candidates(&taken).map(|h| (h, held_reply_id(&taken)));
+            (taken, found)
+        })
+        .await
+        .unwrap_or_else(|_| (Vec::new(), None));
+        let Some((hashes, reply)) = found else {
+            *message = taken;
+            return None;
+        };
+        wipe(&mut taken);
+        self.revoke_found(world, hashes).await;
+        Some(reply)
+    }
+
+    /// Revokes each of `hashes` (W12), off the runtime's thread, and tells
+    /// the world loop to keep a notice for each account whose pass it was,
+    /// in whatever state. Logs nothing; see the module's documentation for
+    /// the one thing said on standard error.
+    async fn revoke_found(&self, world: &WorldHandle, hashes: Vec<String>) {
+        let passes = self.passes.clone();
+        let found = tokio::task::spawn_blocking(move || {
+            let now = unix_now();
+            hashes
+                .iter()
+                .map(|h| passes.found(h, now))
+                .collect::<Vec<_>>()
+        })
+        .await
+        .unwrap_or_default();
+        for f in found {
+            let Some(account) = f.account else {
+                continue;
+            };
+            if !f.recorded {
+                eprintln!(
+                    "downdelving: the front door found a pass in the clear and the ledger refused its revocation; it is refused until the server restarts, and must be revoked again after it"
+                );
+            }
+            if world.pass_found(&account).await.is_err() {
+                eprintln!(
+                    "downdelving: the front door found a pass in the clear and revoked it, but the store refused the notice to its account"
+                );
+            }
+        }
+    }
 }
 
 /// Counts a connection as unproved while it lives, or until it is proved.
@@ -632,21 +838,28 @@ fn refusal_line(id: Value, message: &str) -> String {
 
 /// Sends `bytes`, the last line of a connection, and closes it so that the
 /// client gets them (see "Closing with an answer" in the module's
-/// documentation): shuts the writing side, then reads and discards what the
-/// client had sent, capped and timed, and returns, which drops the socket.
+/// documentation): shuts the writing side, then reads what the client had
+/// sent, capped and timed, and returns, which drops the socket. What is
+/// read is answered and logged nowhere. Once the pass line is behind it
+/// (`scan`, the door and the world), it is first read for a pass, as any
+/// message is (W12): a pass the client sent just before the close is
+/// revoked all the same. Before then it is where a pass was asked for, and
+/// is only discarded.
 async fn refuse_and_close<R: AsyncRead + Unpin>(
     read: &mut R,
     write: &mut OwnedWriteHalf,
     bytes: &[u8],
+    scan: Option<(&Front, &WorldHandle)>,
 ) {
     let _ = write.write_all(bytes).await;
     let _ = write.shutdown().await;
     let mut capped = read.take(MAX_MESSAGE as u64);
-    let _ = tokio::time::timeout(
-        CLOSE_DRAIN,
-        tokio::io::copy(&mut capped, &mut tokio::io::sink()),
-    )
-    .await;
+    let mut drained = Vec::new();
+    let _ = tokio::time::timeout(CLOSE_DRAIN, capped.read_to_end(&mut drained)).await;
+    if let Some((front, world)) = scan {
+        let _ = front.scan(world, &mut drained).await;
+    }
+    wipe(&mut drained);
 }
 
 /// Zeroes a buffer that held a pass line (best effort, see the module's
@@ -737,6 +950,7 @@ pub async fn serve_connection(
             &mut read,
             &mut write,
             refusal_line(Value::Null, BUSY).as_bytes(),
+            None,
         )
         .await;
         return;
@@ -750,8 +964,18 @@ pub async fn serve_connection(
     drop(unproved);
     let mut reader = BufReader::new(read);
 
-    // W7 step 3.
-    let session = match world.open_for(&proved.proved.account).await {
+    // W7 step 3, and what step 4 needs of the door: the pass's terms
+    // version against the one in force (RFD 0008 I10).
+    let at_opening = AtOpening {
+        terms: Some(Terms {
+            pass: proved.proved.terms.clone(),
+            in_force: front.terms.clone(),
+        }),
+    };
+    let session = match world
+        .open_for_with(&proved.proved.account, at_opening)
+        .await
+    {
         Ok(Opening::Opened(s)) => s,
         Ok(Opening::Refused(event)) => {
             front.record(
@@ -760,7 +984,13 @@ pub async fn serve_connection(
                 json!({ "account": proved.proved.account }),
             );
             let line = refusal_line(Value::Null, &render(&[event]));
-            refuse_and_close(&mut reader, &mut write, line.as_bytes()).await;
+            refuse_and_close(
+                &mut reader,
+                &mut write,
+                line.as_bytes(),
+                Some((&*front, &world)),
+            )
+            .await;
             return;
         }
         Err(_) => {
@@ -770,12 +1000,28 @@ pub async fn serve_connection(
                 json!({ "account": proved.proved.account }),
             );
             let line = refusal_line(Value::Null, NOT_OPENED);
-            refuse_and_close(&mut reader, &mut write, line.as_bytes()).await;
+            refuse_and_close(
+                &mut reader,
+                &mut write,
+                line.as_bytes(),
+                Some((&*front, &world)),
+            )
+            .await;
             return;
         }
     };
     front.record(n, "opened", json!({ "account": proved.proved.account }));
-    let why = serve_session(n, &front, &mut reader, &mut write, &proved, &mut stop).await;
+    let why = serve_session(
+        n,
+        &front,
+        &world,
+        session,
+        &mut reader,
+        &mut write,
+        &proved,
+        &mut stop,
+    )
+    .await;
     world.close(session).await;
     front.record(
         n,
@@ -815,7 +1061,7 @@ async fn prove(
             Some(Err(_)) => {
                 wipe(&mut buf);
                 front.record(n, "limit", json!({ "limit": "present-time" }));
-                refuse_and_close(read, write, REFUSED.as_bytes()).await;
+                refuse_and_close(read, write, REFUSED.as_bytes(), None).await;
                 return None;
             }
             Some(Ok(PassLine::Closed)) => true,
@@ -859,8 +1105,10 @@ async fn prove(
             }
             Err(class) => {
                 // Only the connection's first line counts toward the
-                // address's tally (see "Limits" above).
-                if wrong == 0 {
+                // address's tally (see "Limits" above), and not a lookup
+                // that could not be made in time: that was the server's
+                // stall, not a wrong pass (B1's review).
+                if wrong == 0 && class != "unavailable" {
                     front.strike(received);
                 }
                 wrong += 1;
@@ -873,11 +1121,11 @@ async fn prove(
                 }
                 if wrong >= WRONG_PER_CONNECTION {
                     front.record(n, "limit", json!({ "limit": "wrong-on-connection" }));
-                    refuse_and_close(read, write, REFUSED.as_bytes()).await;
+                    refuse_and_close(read, write, REFUSED.as_bytes(), None).await;
                     return None;
                 }
                 if too_long {
-                    refuse_and_close(read, write, REFUSED.as_bytes()).await;
+                    refuse_and_close(read, write, REFUSED.as_bytes(), None).await;
                     return None;
                 }
                 if write.write_all(REFUSED.as_bytes()).await.is_err() {
@@ -909,9 +1157,12 @@ async fn still_live(front: &Front, hash: &str, account: &str) -> bool {
 
 /// Serves an open session's requests, one at a time. Returns why it ended,
 /// for the log.
+#[allow(clippy::too_many_arguments)]
 async fn serve_session(
     n: u64,
     front: &Front,
+    world: &WorldHandle,
+    id: SessionId,
     reader: &mut BufReader<OwnedReadHalf>,
     write: &mut OwnedWriteHalf,
     session: &Session,
@@ -927,6 +1178,7 @@ async fn serve_session(
     ));
     let mut buf = Vec::new();
     loop {
+        wipe(&mut buf);
         buf.clear();
         let mut limited = (&mut *reader).take(MAX_MESSAGE as u64 + 1);
         let read = tokio::select! {
@@ -935,7 +1187,7 @@ async fn serve_session(
             () = &mut lapsed => {
                 front.record(n, "ended", json!({ "account": account }));
                 let line = refusal_line(Value::Null, ENDED);
-                refuse_and_close(reader, write, line.as_bytes()).await;
+                refuse_and_close(reader, write, line.as_bytes(), Some((front, world))).await;
                 return "pass-not-live";
             }
             read = limited.read_until(b'\n', &mut buf) => read,
@@ -944,11 +1196,51 @@ async fn serve_session(
             Ok(0) | Err(_) => return "client",
             Ok(_) => {}
         }
+        let received = Instant::now();
+        let too_long = buf.strip_suffix(b"\n").unwrap_or(&buf).len() > MAX_MESSAGE;
+        // W12, before anything else is done with the message, whatever it
+        // is: refused, revoked, its account told, logged nowhere.
+        if let Some(id) = front.scan(world, &mut buf).await {
+            // Counted toward the rate (W22), after the revocation, which is
+            // never held back by it; the fixed delay below bounds them too.
+            let _ = rate.admit(received);
+            // Every answer waits the one fixed delay from the message, so
+            // its time does not tell a live pass from an expired, revoked
+            // or unknown one (whose revocation writes nothing). A revocation
+            // slower than the delay, behind a ledger write, shows.
+            if !pause(received + front.limits.failure_delay, stop).await {
+                return "stopping";
+            }
+            if too_long {
+                // The rest of the line is drained, and read for a pass too.
+                // Not logged as a limit reached: that would say it came.
+                let line = refusal_line(Value::Null, TOO_LONG);
+                refuse_and_close(reader, write, line.as_bytes(), Some((front, world))).await;
+                return "message-size";
+            }
+            // The session's own pass may have been the one found.
+            if !still_live(front, &session.hash, account).await {
+                front.record(n, "ended", json!({ "account": account }));
+                let line = refusal_line(id.unwrap_or(Value::Null), ENDED);
+                refuse_and_close(reader, write, line.as_bytes(), Some((front, world))).await;
+                return "pass-not-live";
+            }
+            // A notification or a response gets no reply, as ever.
+            if let Some(id) = id
+                && write
+                    .write_all(refusal_line(id, HELD_A_PASS).as_bytes())
+                    .await
+                    .is_err()
+            {
+                return "client";
+            }
+            continue;
+        }
         // The limit is the message's, without its `\n`.
-        if buf.strip_suffix(b"\n").unwrap_or(&buf).len() > MAX_MESSAGE {
+        if too_long {
             front.record(n, "limit", json!({ "limit": "message-size" }));
             let line = refusal_line(Value::Null, TOO_LONG);
-            refuse_and_close(reader, write, line.as_bytes()).await;
+            refuse_and_close(reader, write, line.as_bytes(), Some((front, world))).await;
             return "message-size";
         }
         let incoming = match std::str::from_utf8(&buf) {
@@ -965,11 +1257,11 @@ async fn serve_session(
             // on either.
             continue;
         }
-        let id = incoming.reply_id();
+        let reply_id = incoming.reply_id();
         if !rate.admit(Instant::now()) {
             front.record(n, "limit", json!({ "limit": "requests" }));
             if write
-                .write_all(refusal_line(id, TOO_MANY).as_bytes())
+                .write_all(refusal_line(reply_id, TOO_MANY).as_bytes())
                 .await
                 .is_err()
             {
@@ -980,16 +1272,75 @@ async fn serve_session(
         // RFD 0008 I4: expiry and revocation end sessions.
         if !still_live(front, &session.hash, account).await {
             front.record(n, "ended", json!({ "account": account }));
-            let line = refusal_line(id, ENDED);
-            refuse_and_close(reader, write, line.as_bytes()).await;
+            let line = refusal_line(reply_id, ENDED);
+            refuse_and_close(reader, write, line.as_bytes(), Some((front, world))).await;
             return "pass-not-live";
         }
-        let (method, outcome, reply) = respond(front.door, incoming);
-        front.record(
-            n,
-            "request",
-            json!({ "method": method, "outcome": outcome }),
-        );
+        let reply = match tools_call(front.door, incoming) {
+            Ok((call_id, params)) => match call(world, id, &params, lapsed.as_mut(), stop, reader)
+                .await
+            {
+                Called::Answered {
+                    command,
+                    outcome,
+                    result,
+                } => {
+                    front.record(
+                        n,
+                        "request",
+                        json!({ "method": "tools/call", "command": command, "outcome": outcome }),
+                    );
+                    mcp::result(call_id, result)
+                }
+                Called::BadParams(message) => {
+                    front.record(
+                            n,
+                            "request",
+                            json!({ "method": "tools/call", "command": "unmatched", "outcome": "refused" }),
+                        );
+                    mcp::error(call_id, mcp::INVALID_PARAMS, message)
+                }
+                Called::Ended => {
+                    front.record(
+                        n,
+                        "request",
+                        json!({ "method": "tools/call", "command": "wait", "outcome": "failed" }),
+                    );
+                    front.record(n, "ended", json!({ "account": account }));
+                    let line = refusal_line(call_id, ENDED);
+                    refuse_and_close(reader, write, line.as_bytes(), Some((front, world))).await;
+                    return "pass-not-live";
+                }
+                Called::Gone => {
+                    front.record(
+                        n,
+                        "request",
+                        json!({ "method": "tools/call", "command": "wait", "outcome": "failed" }),
+                    );
+                    return "client";
+                }
+                Called::Stopped => {
+                    front.record(
+                        n,
+                        "request",
+                        json!({ "method": "tools/call", "command": "wait", "outcome": "failed" }),
+                    );
+                    let _ = write
+                        .write_all(refusal_line(call_id, STOPPED).as_bytes())
+                        .await;
+                    return "stopping";
+                }
+            },
+            Err(incoming) => {
+                let (method, outcome, reply) = respond(front.door, incoming);
+                front.record(
+                    n,
+                    "request",
+                    json!({ "method": method, "outcome": outcome }),
+                );
+                reply
+            }
+        };
         let mut line = reply.to_string();
         line.push('\n');
         if write.write_all(line.as_bytes()).await.is_err() {
@@ -998,8 +1349,329 @@ async fn serve_session(
     }
 }
 
-/// The reply to one request to `door`: the method's name for the log, or
-/// `unmatched`, the outcome, and the reply. No reply repeats the request.
+/// Whether `message` might hold [`PASS_PREFIX`]: it holds it, without
+/// regard to case, or it holds a `\u` escape, which could spell any of it
+/// (W12). A pass over the bytes, cheap enough for the runtime's thread;
+/// only a message for which this is true is read by [`pass_candidates`],
+/// off it.
+fn might_hold_a_pass(message: &[u8]) -> bool {
+    let prefix = PASS_PREFIX.as_bytes();
+    message
+        .windows(prefix.len())
+        .any(|w| w.eq_ignore_ascii_case(prefix))
+        || message
+            .windows(2)
+            .any(|w| w[0] == b'\\' && (w[1] == b'u' || w[1] == b'U'))
+}
+
+/// W12: if `message` holds [`PASS_PREFIX`], without regard to case, in its
+/// bytes as sent, in those bytes with JSON's escapes read (so that a line
+/// that is not JSON cannot hide it with one), or in any string of any of
+/// its lines once read as JSON, the hashes of what might be a pass there:
+/// the prefix and the run of letters and digits after it, as written and
+/// lowercased, and, where that run is longer than a pass's, its first 52
+/// characters too (M14: 256 bits in base32). `None` if it holds no prefix.
+/// Nothing is kept but the hashes; every copy made is zeroed, best effort.
+/// Linear in the message: run off the runtime's thread all the same.
+fn pass_candidates(message: &[u8]) -> Option<Vec<String>> {
+    let mut texts: Vec<Vec<u8>> = vec![message.to_vec(), unescaped(message)];
+    for line in message.split(|b| *b == b'\n') {
+        if let Ok(value) = serde_json::from_slice::<Value>(line) {
+            strings_of(&value, &mut texts);
+        }
+    }
+    let prefix = PASS_PREFIX.as_bytes();
+    let mut held = false;
+    let mut hashes = HashSet::new();
+    for text in &mut texts {
+        let mut at = 0;
+        while let Some(i) = text[at..]
+            .windows(prefix.len())
+            .position(|w| w.eq_ignore_ascii_case(prefix))
+            .map(|i| at + i)
+        {
+            held = true;
+            let body = text[i + prefix.len()..]
+                .iter()
+                .take_while(|b| b.is_ascii_alphanumeric())
+                .count();
+            let end = i + prefix.len() + body;
+            let mut cut = vec![&text[i + prefix.len()..end]];
+            if body > 52 {
+                cut.push(&text[i + prefix.len()..i + prefix.len() + 52]);
+            }
+            for c in cut {
+                let mut as_written = prefix.to_vec();
+                as_written.extend_from_slice(c);
+                let lowered = as_written.to_ascii_lowercase();
+                for mut candidate in [as_written, lowered] {
+                    if let Ok(p) = std::str::from_utf8(&candidate) {
+                        hashes.insert(pass_hash(p));
+                    }
+                    wipe(&mut candidate);
+                }
+            }
+            at = end.max(i + 1);
+        }
+        wipe(text);
+    }
+    held.then(|| hashes.into_iter().collect())
+}
+
+/// `message` with JSON's escapes read wherever they appear, whether or not
+/// it is JSON: `\uXXXX` as its character (one that names no character is
+/// dropped), and a backslash before anything else as that thing. Used only
+/// to look for the pass prefix (W12).
+fn unescaped(message: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(message.len());
+    let mut i = 0;
+    while i < message.len() {
+        let b = message[i];
+        if b != b'\\' || i + 1 >= message.len() {
+            out.push(b);
+            i += 1;
+            continue;
+        }
+        let next = message[i + 1];
+        if (next == b'u' || next == b'U') && i + 6 <= message.len() {
+            let hex = std::str::from_utf8(&message[i + 2..i + 6])
+                .ok()
+                .and_then(|h| u32::from_str_radix(h, 16).ok());
+            if let Some(code) = hex {
+                if let Some(c) = char::from_u32(code) {
+                    let mut utf8 = [0u8; 4];
+                    out.extend_from_slice(c.encode_utf8(&mut utf8).as_bytes());
+                }
+                i += 6;
+                continue;
+            }
+        }
+        out.push(next);
+        i += 2;
+    }
+    out
+}
+
+/// Every string in `value`, keys included, as bytes.
+fn strings_of(value: &Value, out: &mut Vec<Vec<u8>>) {
+    match value {
+        Value::String(s) => out.push(s.as_bytes().to_vec()),
+        Value::Array(items) => items.iter().for_each(|v| strings_of(v, out)),
+        Value::Object(map) => {
+            for (k, v) in map {
+                out.push(k.as_bytes().to_vec());
+                strings_of(v, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The id to answer a message W12 refuses with, if it is one that gets a
+/// reply (`mcp::Incoming::expects_reply`): its own, unless that holds the
+/// pass prefix, and then null. `None` for a notification, a response or a
+/// blank line, which get none.
+fn held_reply_id(message: &[u8]) -> Option<Value> {
+    let incoming = match std::str::from_utf8(message) {
+        Ok(line) => mcp::classify(line.trim_end_matches('\n')),
+        Err(_) => return Some(Value::Null),
+    };
+    if !incoming.expects_reply() {
+        return None;
+    }
+    let id = incoming.reply_id();
+    let holds = id
+        .as_str()
+        .is_some_and(|s| s.to_ascii_lowercase().contains(PASS_PREFIX));
+    Some(if holds { Value::Null } else { id })
+}
+/// A request that is a `tools/call` this door answers: its id and its
+/// params; anything else is given back.
+fn tools_call(door: &Door, incoming: Incoming) -> Result<(Value, Value), Incoming> {
+    match incoming {
+        Incoming::Request { id, method, params }
+            if door.methods.contains(&Method::ToolsCall)
+                && Method::ToolsCall.is_request(&method) =>
+        {
+            Ok((id, params))
+        }
+        other => Err(other),
+    }
+}
+
+/// How a `tools/call` ended.
+enum Called {
+    /// Answered with a result (W15): the command's name from the table, or
+    /// `unmatched`, and its outcome, for the log.
+    Answered {
+        command: &'static str,
+        outcome: &'static str,
+        result: Value,
+    },
+    /// Its params were not a call: a JSON-RPC error, in fixed words.
+    BadParams(&'static str),
+    /// The pass stopped being live while it waited (I4).
+    Ended,
+    /// The server stopped while it waited.
+    Stopped,
+    /// The client closed the connection while it waited (W7).
+    Gone,
+}
+
+/// Takes up one `tools/call` (W10, W15, W16): taken apart against the
+/// table, then handed to the loop. A command is awaited to its answer
+/// whatever happens meanwhile; only `wait` is given up, when the pass stops
+/// being live or the server stops (see the module's documentation).
+async fn call<F: Future<Output = ()>>(
+    world: &WorldHandle,
+    session: SessionId,
+    params: &Value,
+    mut lapsed: Pin<&mut F>,
+    stop: &mut watch::Receiver<bool>,
+    reader: &mut BufReader<OwnedReadHalf>,
+) -> Called {
+    let (row, call) = match mcp::parse_table_call(params) {
+        Ok(parsed) => parsed,
+        Err(TableCallError::BadParams(message)) => return Called::BadParams(message),
+        Err(TableCallError::UnknownTool) => {
+            let names: Vec<&str> = table::TABLE
+                .iter()
+                .filter(|r| r.is_tool())
+                .map(|r| r.name)
+                .collect();
+            let (last, rest) = names.split_last().expect("the table has tools");
+            let line = Event::new(
+                Kind::Refusal,
+                Tag::Out,
+                Voice::Server,
+                format!(
+                    "There is no tool of that name, and nothing was done. The tools are {} and \
+                     {last}; closing the connection is quit.",
+                    rest.join(", ")
+                ),
+            );
+            return answered("unmatched", Status::Refused, &[line]);
+        }
+        Err(TableCallError::BadArguments(row, why)) => {
+            let line = Event::new(
+                Kind::Refusal,
+                tag_of(row),
+                Voice::Server,
+                format!("{why} Nothing was done."),
+            );
+            return answered(row.name, Status::Refused, &[line]);
+        }
+    };
+    let answer = match call {
+        TableCall::Request(request) => world.request(session, request).await,
+        TableCall::Wait(timeout) => {
+            let mut waiting = pin!(world.wait(session, timeout, tokio::time::sleep));
+            // A wait is the one request given up part way: it loses nothing
+            // while it sleeps (`WorldHandle::wait`). It ends with the
+            // server's stop, the pass's lapse, and the connection's close
+            // (W7: "A connection lost after step 3 closes the session";
+            // W16: a wait ends "when the session ends"), so a client gone
+            // mid-wait holds no session for the rest of its timeout. The
+            // close is seen by peeking at the connection, which loses
+            // nothing: a request the client sends meanwhile stays buffered,
+            // is read after the wait is answered (one at a time, W5), and
+            // stops the peeking. When suspensions exist (RFD 0009 Y14), one
+            // that sets `play` aside ends a wait here too, with the reason,
+            // as the pass's lapse does (W16).
+            let mut peeked = false;
+            loop {
+                tokio::select! {
+                    biased;
+                    () = stopping(stop) => return Called::Stopped,
+                    () = lapsed.as_mut() => return Called::Ended,
+                    answer = waiting.as_mut() => break answer,
+                    gone = async { reader.fill_buf().await.map_or(true, |b| b.is_empty()) },
+                        if !peeked =>
+                    {
+                        if gone {
+                            return Called::Gone;
+                        }
+                        peeked = true;
+                    }
+                }
+            }
+        }
+    };
+    match answer {
+        Ok(a) => answered(row.name, a.status, &a.events),
+        Err(_) => {
+            let line = Event::new(Kind::Failure, tag_of(row), Voice::Server, FAILED);
+            Called::Answered {
+                command: row.name,
+                outcome: "failed",
+                result: tool_result("failed", &[line]),
+            }
+        }
+    }
+}
+
+/// The tag a door's own refusal of a row carries (F2): the row's, as it is
+/// while attached, which is the one tag every row but `quit` has.
+fn tag_of(row: &Row) -> Tag {
+    row.command(true).map_or(Tag::Out, |(tag, _)| tag)
+}
+
+fn answered(command: &'static str, status: Status, events: &[Event]) -> Called {
+    let outcome = match status {
+        Status::Done => "done",
+        Status::Refused => "refused",
+    };
+    Called::Answered {
+        command,
+        outcome,
+        result: tool_result(outcome, events),
+    }
+}
+
+/// A `tools/call` result (W15): `content`, the text a text door would send
+/// for `events`, by `core`'s one renderer; `structuredContent`, the same
+/// events as fields, and the outcome; `isError` only for `failed`.
+pub fn tool_result(outcome: &str, events: &[Event]) -> Value {
+    let content = if events.is_empty() {
+        Vec::new()
+    } else {
+        vec![json!({ "type": "text", "text": render(events) })]
+    };
+    json!({
+        "content": content,
+        "structuredContent": {
+            "outcome": outcome,
+            "events": events.iter().map(event_fields).collect::<Vec<_>>(),
+        },
+        "isError": outcome == "failed",
+    })
+}
+
+/// One event as fields (W13: "In a result, voice, tag and `quoted` are
+/// fields, which no text can set"; W15): kind, tag, voice, a character's
+/// name, and the text's parts, each stripped as the renderer strips it.
+/// Nothing the rendered text does not say: no identifier, count or time.
+fn event_fields(event: &Event) -> Value {
+    let parts: Vec<Value> = event
+        .parts
+        .iter()
+        .map(|p| json!({ "text": strip(&p.text), "quoted": p.quoted }))
+        .collect();
+    let mut fields = json!({
+        "kind": event.kind.name(),
+        "tag": event.tag.name(),
+        "voice": event.voice.name(),
+        "parts": parts,
+    });
+    if let Voice::Character { name } = &event.voice {
+        fields["name"] = json!(name.as_str());
+    }
+    fields
+}
+
+/// The reply to one request to `door` that is not a `tools/call`: the
+/// method's name for the log, or `unmatched`, the outcome, and the reply. No
+/// reply repeats the request.
 fn respond(door: &Door, incoming: Incoming) -> (&'static str, &'static str, Value) {
     let (id, method, params) = match incoming {
         Incoming::Request { id, method, params } => (id, method, params),
@@ -1018,11 +1690,18 @@ fn respond(door: &Door, incoming: Incoming) -> (&'static str, &'static str, Valu
             mcp::result(id, mcp::initialize_result(&params, door.instructions)),
         ),
         Some(Method::Ping) => ("ping", "done", mcp::result(id, json!({}))),
-        Some(Method::ToolsList) => (
-            "tools/list",
-            "done",
-            mcp::result(id, json!({ "tools": mcp::tool_definitions(door.tools) })),
-        ),
+        Some(Method::ToolsList) => {
+            let tools = if door.table_tools {
+                mcp::table_tool_definitions()
+            } else {
+                mcp::tool_definitions(door.tools)
+            };
+            (
+                "tools/list",
+                "done",
+                mcp::result(id, json!({ "tools": tools })),
+            )
+        }
         _ => (
             "unmatched",
             "refused",

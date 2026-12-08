@@ -3,10 +3,10 @@
 //!
 //! The milestone's door opens sessions with no account, each attached to the
 //! played character ([`WorldHandle::open`](crate::WorldHandle::open)). The
-//! front doors of RFD 0012, which nothing serves yet, open a session *for an
-//! account* ([`WorldHandle::open_for`](crate::WorldHandle::open_for)), and it
-//! opens unattached (W7, step 4). Nothing outside tests calls this yet; the
-//! door that will is built on a branch (W1).
+//! front doors of RFD 0012 open a session *for an account*
+//! ([`WorldHandle::open_for`](crate::WorldHandle::open_for)), and it opens
+//! unattached (W7, step 4). The one door that does, MCP's, is built on the
+//! branch `front-door/mcp` only and run only in a test instance (W1).
 //!
 //! *One character, one session* (W8). A session is attached to at most one
 //! character and a character has at most one session. A session of the
@@ -73,8 +73,22 @@
 //! named in no later event, so its hold's end, which moves it to a start
 //! place, tells nobody.
 //!
-//! *Not here yet.* Opening's notices (W7 step 4) and zones (P33's return
-//! point) come with the code that makes them. The milestone's sessions have
+//! *Opening* (W7 step 4; plan conflict 7). A session opens unattached, and
+//! what it is told as it opens is queued for it, in the server's voice, so
+//! it comes with its first request, a `wait` of 0 included: first that its
+//! pass carries an older terms version than the one in force (RFD 0008
+//! I10), if it does; then that a pass of its account was found in the clear
+//! and revoked (RFD 0008 G4; W12; RFD 0019 M14), if one was since a session
+//! of the account last had that notice; then its state (W17) and the table's
+//! command names (W10), the same for every session. The found-pass notice is
+//! read from the store at every opening and cleared only once a session has
+//! had it (its loan acknowledged, [`crate::queue`]), so a connection lost
+//! before its first request loses nothing of it. W7 step 4's other notices,
+//! a pending administrative release (RFD 0008 I22) and a suspension (RFD
+//! 0009 Y14), join here with their records, which do not exist yet.
+//!
+//! *Not here yet.* Zones (P33's return point) come with the code that makes
+//! them. The milestone's sessions have
 //! no queue, and its played character's moves are told to nobody: the two
 //! doors are not served in one run.
 //!
@@ -200,6 +214,36 @@ pub struct Answer {
     pub events: Vec<Event>,
 }
 
+/// What a door read for W7 step 4 that the loop cannot, given at opening.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AtOpening {
+    /// The terms version the proving pass carries, and the version in
+    /// force (RFD 0008 I9, I10; RFD 0019 M13), if the door read both.
+    pub terms: Option<Terms>,
+}
+
+/// A pass's terms version against the version in force (RFD 0008 I10).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Terms {
+    pub pass: String,
+    pub in_force: String,
+}
+
+impl Terms {
+    /// Whether the pass's version is older than the one in force (I10:
+    /// "issued under an older version"). Versions are compared as whole
+    /// numbers where both are, as every version so far is (`Terms: 1`); no
+    /// RFD fixes their form (RFD 0019 M13 sets it in the configuration), so
+    /// two that are not both numbers are compared only for being different,
+    /// failing towards telling.
+    pub fn is_older(&self) -> bool {
+        match (self.pass.parse::<u64>(), self.in_force.parse::<u64>()) {
+            (Ok(pass), Ok(in_force)) => pass < in_force,
+            _ => self.pass != self.in_force,
+        }
+    }
+}
+
 /// What opening a session for an account came to (W7, step 3).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Opening {
@@ -224,6 +268,18 @@ pub(crate) struct AccountSession {
     lapsed: bool,
     /// What it has been told and not yet shown (W16).
     queue: Queue,
+    /// The found-pass notice queued at its opening, until a loan that
+    /// carried it is acknowledged (see the module's documentation).
+    found: Option<FoundShown>,
+}
+
+/// A found-pass notice queued for a session: the generation it showed
+/// ([`downdelving_store::LiveState::found`]), and the loan it was last taken
+/// on, if any.
+#[derive(Debug, Clone, Copy)]
+struct FoundShown {
+    generation: u64,
+    loan: Option<u64>,
 }
 
 /// Whose leases and holds [`WorldLoop::settle`] reads.
@@ -239,6 +295,46 @@ fn notice(text: &str) -> Event {
     Event::new(Kind::Notice, Tag::Out, Voice::Server, text)
 }
 
+/// The notice that a pass of the account was found in the clear and
+/// revoked (RFD 0008 G4; RFD 0012 W12; RFD 0019 M14). It says nothing of
+/// which pass or when, and holds nothing that was sent.
+pub const FOUND: &str = "A pass of this account was found in the clear, in a message sent to this \
+     server's door after its first line, and was revoked at once (RFD 0008 G4). Any session opened \
+     with it has ended. Keep a pass only in the file the client reads, which sends it as a \
+     connection's first line; a new pass comes only from a new sign-in.";
+
+/// What a session is told as it opens (W7 step 4; see the module's
+/// documentation), in order: an older terms version, a found pass, its
+/// state (W17), and the table's command names (W10).
+fn opening(at_opening: &AtOpening, found: bool) -> Vec<Event> {
+    let mut events = Vec::new();
+    if let Some(t) = &at_opening.terms
+        && t.is_older()
+    {
+        events.push(notice(&format!(
+            "This session's pass carries terms version {}, and version {} is now in force \
+             (RFD 0008 I10). This session may play as before. To accept version {}, sign in \
+             again at the porter. This server holds no list of the changes yet.",
+            t.pass, t.in_force, t.in_force
+        )));
+    }
+    if found {
+        events.push(notice(FOUND));
+    }
+    events.push(notice(&format!(
+        "This session is {}, so it may give out-of-character commands only. Give attach to \
+         play a character.",
+        State::Unattached.name()
+    )));
+    let names = table::names();
+    let (last, rest) = names.split_last().expect("the table has rows");
+    events.push(notice(&format!(
+        "The commands are {} and {last}.",
+        rest.join(", ")
+    )));
+    events
+}
+
 /// A refusal, in the server's voice, carrying the tag of the command it
 /// refuses (F2).
 fn refusal(tag: Tag, text: &str) -> Event {
@@ -248,7 +344,7 @@ fn refusal(tag: Tag, text: &str) -> Event {
 impl WorldLoop {
     /// The session count and the account's own are checked before anything
     /// is made, so a refusal changes nothing (F5).
-    pub(crate) fn open_for(&mut self, account: String) -> Opening {
+    pub(crate) fn open_for(&mut self, account: String, at_opening: &AtOpening) -> Opening {
         if self.sessions.len() + self.accounts.len() >= self.limits.capacity {
             return Opening::Refused(refusal(
                 Tag::Out,
@@ -271,15 +367,52 @@ impl WorldLoop {
         }
         let id = self.next_session;
         self.next_session += 1;
+        let mut queue = Queue::new();
+        let found = self.live.found.get(&account).map(|&generation| FoundShown {
+            generation,
+            loan: None,
+        });
+        for event in opening(at_opening, found.is_some()) {
+            queue.push(queue::Scope::Session, event);
+        }
         let session = AccountSession {
             account,
             attached: None,
             renewed: self.clock.tick(),
             lapsed: false,
-            queue: Queue::new(),
+            queue,
+            found,
         };
         self.accounts.insert(id, session);
         Opening::Opened(id)
+    }
+
+    /// Keeps the notice that a pass of `account` was found in the clear and
+    /// revoked, for its next opening (W12; RFD 0019 M14), as a new
+    /// generation, so that a session that had an earlier one does not clear
+    /// this one.
+    pub(crate) fn found(&mut self, account: String) -> Result<(), Failure> {
+        let generation = self
+            .live
+            .found
+            .get(&account)
+            .map_or(1, |g| g.saturating_add(1));
+        self.commit_change(downdelving_store::Change {
+            found: vec![(account, Some(generation))],
+            ..downdelving_store::Change::default()
+        })
+    }
+
+    /// Notes that `session`'s found-pass notice, if one is queued, went out
+    /// on loan `loan`: the notice was queued first, at opening, so the first
+    /// loan that lends anything carries it, and a loan put back lends it
+    /// again under a new number.
+    pub(crate) fn found_lent(&mut self, session: SessionId, loan: Option<u64>) {
+        if let (Some(s), Some(loan)) = (self.accounts.get_mut(&session), loan)
+            && let Some(f) = s.found.as_mut()
+        {
+            f.loan = Some(loan);
+        }
     }
 
     /// Closes an account's session. Its character goes away now, or at its
@@ -702,10 +835,33 @@ impl WorldLoop {
         s.queue.lending().then(|| s.queue.current_loan())
     }
 
-    /// `session`'s caller has the events of loan `loan`: they are gone.
+    /// `session`'s caller has the events of loan `loan`: they are gone. If
+    /// that loan carried the session's found-pass notice, the notice is
+    /// cleared from the store, unless a later finding has replaced it; if
+    /// the store refuses, it stays, and is shown again at the next opening.
     pub(crate) fn acknowledge(&mut self, session: SessionId, loan: u64) {
-        if let Some(s) = self.accounts.get_mut(&session) {
-            s.queue.acknowledge(loan);
+        let Some(s) = self.accounts.get_mut(&session) else {
+            return;
+        };
+        s.queue.acknowledge(loan);
+        let Some(f) = s.found else {
+            return;
+        };
+        if f.loan != Some(loan) {
+            return;
+        }
+        s.found = None;
+        let account = s.account.clone();
+        if self.live.found.get(&account) == Some(&f.generation) {
+            let cleared = self.commit_change(downdelving_store::Change {
+                found: vec![(account, None)],
+                ..downdelving_store::Change::default()
+            });
+            if let Err(e) = cleared {
+                eprintln!(
+                    "downdelving: a found-pass notice that was shown could not be cleared: {e}"
+                );
+            }
         }
     }
 

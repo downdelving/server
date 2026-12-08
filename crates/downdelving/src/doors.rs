@@ -143,8 +143,14 @@ pub struct Door {
     /// The JSON-RPC methods the door answers; every other is logged and
     /// refused.
     pub methods: &'static [Method],
-    /// The tools `tools/list` gives and `tools/call` reaches.
+    /// The tools `tools/list` gives and `tools/call` reaches, for a door
+    /// whose tools are not the table's.
     pub tools: &'static [Tool],
+    /// Whether its tools are `core`'s one table's instead (RFD 0012 W10,
+    /// W15): every row that is a tool, with its typed arguments
+    /// (`crate::mcp::table_tool_definitions`). A front door's are; the
+    /// milestone's door keeps its own two.
+    pub table_tools: bool,
 }
 
 impl Door {
@@ -178,6 +184,7 @@ pub static MILESTONE_SOCKET_DOOR: Door = Door {
         Method::Notifications,
     ],
     tools: TOOLS,
+    table_tools: false,
 };
 
 /// The setting that turns the MCP front door on (RFD 0012 W2).
@@ -187,9 +194,8 @@ pub const MCP_SETTING: &str = "[mcp] door = true, in the configuration read at s
 /// `<data>/mcp/mcp.sock`, mode 0600, in a directory of mode 0700, the pass
 /// on the connection's first line. Off unless [`MCP_SETTING`] is set; when
 /// it is, the milestone's door is not bound in that run. Its log is
-/// `<data>/door.log` (W21). It answers the protocol's fixed methods only:
-/// its tools, made from `core`'s table (W10, W15), come in the next step.
-/// See `crate::front`.
+/// `<data>/door.log` (W21). Its tools are made from `core`'s table (W10,
+/// W15). See `crate::front`.
 pub static MCP_FRONT_DOOR: Door = Door {
     id: "mcp-front-door",
     kind: Kind::Front,
@@ -197,7 +203,7 @@ pub static MCP_FRONT_DOOR: Door = Door {
     setting: Some(MCP_SETTING),
     not_bound_when: None,
     log: crate::front::DOOR_LOG,
-    instructions: "This is Downdelving's MCP front door, on a test instance. This build answers only the protocol's fixed methods; it has no tools yet.",
+    instructions: "This is Downdelving's MCP front door, on a test instance. Call `wait` with a timeout of 0 first: it shows what this session is told as it opens.",
     transport: Transport::UnixSocket,
     socket_dir: "mcp",
     socket_name: "mcp.sock",
@@ -207,9 +213,11 @@ pub static MCP_FRONT_DOOR: Door = Door {
         Method::Initialize,
         Method::Ping,
         Method::ToolsList,
+        Method::ToolsCall,
         Method::Notifications,
     ],
     tools: &[],
+    table_tools: true,
 };
 
 /// Every door this binary can expose. There is no other listener but the
@@ -272,6 +280,32 @@ fn list(items: impl IntoIterator<Item = String>) -> String {
     format!("[{}]", items.into_iter().collect::<Vec<_>>().join(", "))
 }
 
+/// The tools of `core`'s table, sorted by name, as `[[door.tool]]` tables:
+/// each argument with its type's name, and `required = false` for one that
+/// is not, which format 1 has no key for (a front door's row fails format 1
+/// anyway, by design; see the module's documentation).
+fn table_tools(out: &mut String) {
+    let mut rows: Vec<_> = downdelving_core::table::TABLE
+        .iter()
+        .filter(|r| r.is_tool())
+        .collect();
+    rows.sort_unstable_by_key(|r| r.name);
+    for row in rows {
+        let arguments = row.arguments.iter().map(|a| {
+            let optional = if a.required { "" } else { ", required = false" };
+            format!(
+                "{{ name = {}, type = {}{optional} }}",
+                quote(a.name),
+                quote(a.ty.name())
+            )
+        });
+        let _ = writeln!(out);
+        let _ = writeln!(out, "[[door.tool]]");
+        let _ = writeln!(out, "name = {}", quote(row.name));
+        let _ = writeln!(out, "arguments = {}", list(arguments));
+    }
+}
+
 /// Every door, as TOML at format 1.
 pub fn table() -> String {
     let mut out = String::new();
@@ -322,6 +356,9 @@ pub fn table() -> String {
             }
         }
         let _ = writeln!(out, "methods = {}", list(methods.into_iter().map(quote)));
+        if door.table_tools {
+            table_tools(&mut out);
+        }
         let mut tools: Vec<&Tool> = door.tools.iter().collect();
         tools.sort_unstable_by_key(|t| t.name);
         for tool in tools {
@@ -407,7 +444,27 @@ directory_mode = "0700"
 authentication = "pass"
 setting = "[mcp] door = true, in the configuration read at start"
 # log = "<data>/door.log", the door's own log, not the use log (RFD 0012 W21)
-methods = ["initialize", "notifications/*", "ping", "tools/list"]
+methods = ["initialize", "notifications/*", "ping", "tools/call", "tools/list"]
+
+[[door.tool]]
+name = "attach"
+arguments = [{ name = "character", type = "identifier", required = false }]
+
+[[door.tool]]
+name = "detach"
+arguments = []
+
+[[door.tool]]
+name = "go"
+arguments = [{ name = "exit", type = "identifier" }]
+
+[[door.tool]]
+name = "look"
+arguments = []
+
+[[door.tool]]
+name = "wait"
+arguments = [{ name = "timeout", type = "seconds", required = false }]
 
 [[interface]]
 # socket = "<data>/porter/porter.sock", socket_mode = "0600", directory_mode = "0700"

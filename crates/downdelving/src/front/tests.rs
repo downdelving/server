@@ -6,7 +6,7 @@
 //! timing assertions read the shortened delay.
 
 use super::*;
-use downdelving_content::World;
+use downdelving_content::{Character, World};
 use downdelving_core::policy::Policy;
 use downdelving_store::SqliteStore;
 use std::collections::HashMap;
@@ -15,6 +15,9 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 use tokio::net::unix::OwnedReadHalf as ClientRead;
 
 const ACCOUNT: &str = "acct-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const OTHER: &str = "acct-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+const WALKER: &str = "characters/walker";
+const WREN: &str = "characters/wren";
 
 fn pass(n: u32) -> String {
     format!("ddpass1_{n:052}")
@@ -26,16 +29,36 @@ struct Fake {
     answers: Mutex<HashMap<String, Result<Proved, &'static str>>>,
     /// How long each lookup blocks, as one behind a ledger write would.
     stall: Mutex<Duration>,
+    /// Every hash a W12 revocation was asked for, in order.
+    found: Mutex<Vec<String>>,
+    /// The account of every pass ever set live, whatever became of it, as
+    /// the table's pass records keep it.
+    issued: Mutex<HashMap<String, String>>,
 }
 
 impl Fake {
     fn set(&self, pass: &str, answer: Result<&str, &'static str>) {
+        self.set_terms(pass, answer, "1");
+    }
+
+    fn set_terms(&self, pass: &str, answer: Result<&str, &'static str>, terms: &str) {
+        if let Ok(account) = answer {
+            self.issued
+                .lock()
+                .unwrap()
+                .insert(pass_hash(pass), account.to_string());
+        }
         self.answers.lock().unwrap().insert(
             pass_hash(pass),
             answer.map(|a| Proved {
                 account: a.to_string(),
+                terms: terms.to_string(),
             }),
         );
+    }
+
+    fn found(&self) -> Vec<String> {
+        self.found.lock().unwrap().clone()
     }
 }
 
@@ -49,6 +72,20 @@ impl Passes for Fake {
             .get(hash)
             .cloned()
             .unwrap_or(Err("unknown"))
+    }
+
+    /// Revokes as the real table does: a live pass is refused from now on.
+    fn found(&self, hash: &str, _now: u64) -> Found {
+        self.found.lock().unwrap().push(hash.to_string());
+        let mut answers = self.answers.lock().unwrap();
+        let account = self.issued.lock().unwrap().get(hash).cloned();
+        if answers.contains_key(hash) {
+            answers.insert(hash.to_string(), Err("revoked"));
+        }
+        Found {
+            account,
+            recorded: true,
+        }
     }
 }
 
@@ -91,7 +128,16 @@ fn fixture_for(tag: &str, limits: Limits, own_uid: Option<u32>) -> Fixture {
     fs::create_dir_all(&dir).unwrap();
     fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let (w, _) = World::load(&root.join("tests/fixture/world")).unwrap();
+    let (mut w, _) = World::load(&root.join("tests/fixture/world")).unwrap();
+    // A second character, so that one session can see another arrive.
+    w.characters.insert(
+        WREN.to_string(),
+        Character {
+            id: WREN.to_string(),
+            name: "Wren".to_string(),
+            description: "Someone else.".to_string(),
+        },
+    );
     let policy = Policy::load(&root.join("../core/tests/fixture/policy")).unwrap();
     let store = SqliteStore::open(&dir.join("live.sqlite")).unwrap();
     let (world, _thread, _) =
@@ -242,21 +288,19 @@ async fn a_live_pass_opens_a_session_that_answers_the_fixed_methods() {
     c.send(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
         .await;
     assert_eq!(c.request(2, "ping", json!({})).await["result"], json!({}));
-    // No tools yet: they come from the table in the next step (W15).
+    // The tools are the table's (W15).
     assert_eq!(
         c.request(3, "tools/list", json!({})).await["result"],
-        json!({ "tools": [] })
+        json!({ "tools": mcp::table_tool_definitions() })
     );
-    // Anything else is refused, without repeating the request.
-    let r = c
-        .request(
-            4,
-            "tools/call",
-            json!({ "name": "look", "secret": "xyzzy" }),
-        )
-        .await;
-    assert_eq!(r["error"]["code"], mcp::METHOD_NOT_FOUND, "{r}");
-    assert_eq!(r["error"]["message"], UNMATCHED);
+    // A call to no tool is refused, without repeating it (W10, W21).
+    let r = c.request(4, "tools/call", json!({ "name": "xyzzy" })).await;
+    assert_eq!(
+        r["result"]["structuredContent"]["outcome"], "refused",
+        "{r}"
+    );
+    assert!(!r.to_string().contains("xyzzy"), "{r}");
+    // Any other method is refused, without repeating the request.
     let r = c.request(5, "grant_role", json!({})).await;
     assert_eq!(r["error"]["message"], UNMATCHED);
 
@@ -278,7 +322,7 @@ async fn a_live_pass_opens_a_session_that_answers_the_fixed_methods() {
             r#""initialize" "done""#,
             r#""ping" "done""#,
             r#""tools/list" "done""#,
-            r#""unmatched" "refused""#,
+            r#""tools/call" "refused""#,
             r#""unmatched" "refused""#,
         ]
     );
@@ -429,6 +473,9 @@ async fn a_lookup_slower_than_the_delay_is_refused_at_the_delay() {
     assert!(took >= delay && took < stall, "took {took:?}");
     assert_eq!(f.logged("failed").await["class"], "unavailable");
     assert!(!f.log().contains("opened"));
+    // The server's stall is no wrong pass: the hourly tally is untouched
+    // (B1's review).
+    assert!(f.front.strikes.lock().unwrap().at.is_empty());
 }
 
 /// RFD 0011 Z8, as the porter's interface has it: a peer of any user but
@@ -793,7 +840,8 @@ fn every_lookup_class_is_one_failure() {
             expires: 1,
         })),
         Ok(Proved {
-            account: ACCOUNT.into()
+            account: ACCOUNT.into(),
+            terms: "1".into(),
         })
     );
     for (r, class) in [
@@ -803,4 +851,781 @@ fn every_lookup_class_is_one_failure() {
     ] {
         assert_eq!(classify(Lookup::Refused(r)), Err(class));
     }
+}
+
+// --- W15, W16: the tools, their results and `wait` --------------------------------
+
+impl Client {
+    /// A `tools/call` of `tool` with `arguments`, answered with a result.
+    /// Sent again a moment later if it was past the rate (W22), which a
+    /// test's quick calls reach.
+    async fn call(&mut self, id: u64, tool: &str, arguments: Value) -> Value {
+        loop {
+            let r = self
+                .request(
+                    id,
+                    "tools/call",
+                    json!({ "name": tool, "arguments": arguments.clone() }),
+                )
+                .await;
+            assert_eq!(r["id"], id, "{r}");
+            if r["error"]["message"] == TOO_MANY {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                continue;
+            }
+            assert!(r.get("result").is_some(), "{r}");
+            return r["result"].clone();
+        }
+    }
+}
+
+/// The text of a result's `content`, empty if it has none.
+fn content(result: &Value) -> String {
+    result["content"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["text"].as_str().unwrap().to_string())
+        .collect()
+}
+
+fn outcome(result: &Value) -> &str {
+    result["structuredContent"]["outcome"].as_str().unwrap()
+}
+
+/// W15: the fields of `structuredContent` carry nothing the text does not
+/// say: no identifier, count or time, so no number at all, and no key but
+/// the outcome and the events' fields. Every part's text is in the content.
+fn fields_tell_nothing_more(result: &Value) {
+    fn walk(v: &Value, at: &str) {
+        match v {
+            Value::Number(_) => panic!("a number at {at}"),
+            Value::Object(m) => {
+                for (k, v) in m {
+                    assert!(
+                        [
+                            "outcome", "events", "kind", "tag", "voice", "name", "parts", "text",
+                            "quoted"
+                        ]
+                        .contains(&k.as_str()),
+                        "the key {k} at {at}"
+                    );
+                    walk(v, &format!("{at}.{k}"));
+                }
+            }
+            Value::Array(items) => items.iter().for_each(|v| walk(v, at)),
+            _ => {}
+        }
+    }
+    let structured = &result["structuredContent"];
+    walk(structured, "structuredContent");
+    let text = content(result);
+    for event in structured["events"].as_array().unwrap() {
+        let voice = event["voice"].as_str().unwrap();
+        let tag = event["tag"].as_str().unwrap();
+        assert!(text.contains(&format!("{voice} {tag}:")), "{text}");
+        for part in event["parts"].as_array().unwrap() {
+            for word in part["text"].as_str().unwrap().split_whitespace() {
+                assert!(text.contains(word), "{word:?} not in {text}");
+            }
+        }
+    }
+    assert_eq!(result["isError"], outcome(result) == "failed");
+}
+
+/// W15: `tools/list` is the table's tools, `look`, `go`, `attach` with an
+/// optional character, `detach` and `wait` with an optional timeout, the
+/// same for every session.
+#[tokio::test]
+async fn the_tool_list_is_the_tables_and_the_same_for_every_session() {
+    let f = fixture("tools", limits());
+    f.passes.set(&pass(1), Ok(ACCOUNT));
+    f.passes.set(&pass(2), Ok(OTHER));
+    let mut a = f.open(&pass(1)).await;
+    let mut b = f.open(&pass(2)).await;
+    let mine = a.request(2, "tools/list", json!({})).await["result"].clone();
+    let theirs = b.request(2, "tools/list", json!({})).await["result"].clone();
+    assert_eq!(mine, theirs);
+    let tools = mine["tools"].as_array().unwrap();
+    let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
+    let table: Vec<&str> = table::TABLE
+        .iter()
+        .filter(|r| r.is_tool())
+        .map(|r| r.name)
+        .collect();
+    assert_eq!(names, table);
+    assert_eq!(names, ["look", "go", "attach", "detach", "wait"]);
+    for t in tools {
+        let row = table::find(t["name"].as_str().unwrap()).unwrap();
+        assert_eq!(t["description"], row.description);
+        let schema = &t["inputSchema"];
+        assert_eq!(schema["additionalProperties"], false);
+        let given: Vec<&String> = schema["properties"].as_object().unwrap().keys().collect();
+        assert_eq!(given.len(), row.arguments.len(), "{t}");
+    }
+    let attach = &tools[2]["inputSchema"];
+    assert!(attach.get("required").is_none(), "{attach}");
+    assert_eq!(attach["properties"]["character"]["type"], "string");
+    let wait = &tools[4]["inputSchema"]["properties"]["timeout"];
+    assert_eq!(
+        (
+            &wait["type"],
+            &wait["minimum"],
+            &wait["maximum"],
+            &wait["default"]
+        ),
+        (&json!("integer"), &json!(0), &json!(120), &json!(30))
+    );
+    assert_eq!(tools[1]["inputSchema"]["required"], json!(["exit"]));
+}
+
+/// W7 step 4: what an opening session is told, in the server's voice, comes
+/// with its first call: an older terms version, its state and the command
+/// names; and only once.
+#[tokio::test]
+async fn opening_events_arrive_with_the_first_call() {
+    let f = fixture("opening", limits());
+    // The fixture's version in force is "1"; this pass carries "0".
+    f.passes.set_terms(&pass(1), Ok(ACCOUNT), "0");
+    let mut c = f.open(&pass(1)).await;
+    let r = c.call(2, "wait", json!({ "timeout": 0 })).await;
+    assert_eq!(outcome(&r), "done");
+    fields_tell_nothing_more(&r);
+    let text = content(&r);
+    assert!(
+        text.starts_with(
+            "server out: This session's pass carries terms version 0, and version 1 is\n"
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains("server out: This session is unattached"),
+        "{text}"
+    );
+    assert!(
+        text.ends_with("server out: The commands are look, go, attach, detach, wait and quit.\n"),
+        "{text}"
+    );
+    let events = r["structuredContent"]["events"].as_array().unwrap();
+    assert_eq!(events.len(), 3);
+    for e in events {
+        assert_eq!(
+            (&e["kind"], &e["voice"], &e["tag"]),
+            (&json!("notice"), &json!("server"), &json!("out"))
+        );
+    }
+    // Told once: the next wait of 0 has nothing.
+    let r = c.call(3, "wait", json!({ "timeout": 0 })).await;
+    assert_eq!(outcome(&r), "done");
+    assert_eq!(r["content"], json!([]));
+    assert_eq!(r["structuredContent"]["events"], json!([]));
+
+    // A pass under the version in force is not told of terms, and the
+    // opening comes before the first command's own refusal.
+    f.passes.set(&pass(2), Ok(OTHER));
+    let mut d = f.open(&pass(2)).await;
+    let r = d.call(2, "look", json!({})).await;
+    assert_eq!(outcome(&r), "refused");
+    let text = content(&r);
+    assert!(!text.contains("terms version"), "{text}");
+    assert!(
+        text.starts_with("server out: This session is unattached"),
+        "{text}"
+    );
+    assert!(
+        text.contains("server in: This session is unattached, so it may give out-of-character"),
+        "{text}"
+    );
+    fields_tell_nothing_more(&r);
+}
+
+/// W15, W8, W17: each result's `content` is the rendered events and its
+/// `structuredContent` the same as fields, with the outcome; `isError` is
+/// false for `done` and `refused`.
+#[tokio::test]
+async fn results_carry_the_events_as_text_and_fields() {
+    let f = fixture("results", limits());
+    f.passes.set(&pass(1), Ok(ACCOUNT));
+    let mut c = f.open(&pass(1)).await;
+    c.call(2, "wait", json!({ "timeout": 0 })).await;
+
+    // A bare attach is refused, naming what may be attached (W8).
+    let r = c.call(3, "attach", json!({})).await;
+    assert_eq!(outcome(&r), "refused");
+    assert_eq!(r["isError"], false);
+    fields_tell_nothing_more(&r);
+    assert!(content(&r).contains(WALKER), "{}", content(&r));
+    let quoted = r["structuredContent"]["events"][0]["parts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|p| p["quoted"] == true);
+    assert!(quoted, "{r}");
+
+    for (id, tool, args, want) in [
+        (4, "attach", json!({ "character": WALKER }), "done"),
+        (5, "look", json!({}), "done"),
+        (6, "go", json!({ "exit": "north" }), "refused"),
+        (7, "go", json!({ "exit": "east" }), "done"),
+        (8, "attach", json!({ "character": WREN }), "refused"),
+        (9, "detach", json!({}), "done"),
+        (10, "attach", json!({ "character": null }), "refused"),
+    ] {
+        let r = c.call(id, tool, args).await;
+        assert_eq!(outcome(&r), want, "{tool}: {r}");
+        fields_tell_nothing_more(&r);
+    }
+    let r = c.call(11, "attach", json!({ "character": WALKER })).await;
+    assert!(content(&r).contains("Second Room"), "{}", content(&r));
+    let kinds: Vec<&str> = r["structuredContent"]["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["kind"].as_str().unwrap())
+        .collect();
+    assert!(
+        kinds.contains(&"place") || kinds.contains(&"notice"),
+        "{kinds:?}"
+    );
+
+    // The log has each command's name and outcome, and none of its
+    // arguments (W21).
+    let calls: Vec<String> = f
+        .records()
+        .iter()
+        .filter(|r| r["method"] == "tools/call")
+        .map(|r| format!("{} {}", r["command"], r["outcome"]))
+        .collect();
+    assert_eq!(
+        calls,
+        [
+            r#""wait" "done""#,
+            r#""attach" "refused""#,
+            r#""attach" "done""#,
+            r#""look" "done""#,
+            r#""go" "refused""#,
+            r#""go" "done""#,
+            r#""attach" "refused""#,
+            r#""detach" "done""#,
+            r#""attach" "refused""#,
+            r#""attach" "done""#,
+        ]
+    );
+    holds_none(
+        &f.log(),
+        &[pass(1)],
+        &["north", "east", WALKER, WREN, "Walker"],
+    );
+}
+
+/// W12, W22: arguments outside the table's types and limits are refused by
+/// the door, saying what may be given, with the row's tag, and nothing
+/// reaches the world; the refusal repeats nothing that was sent.
+#[tokio::test]
+async fn arguments_outside_the_table_are_refused_and_reach_nothing() {
+    let f = fixture("arguments", limits());
+    f.passes.set(&pass(1), Ok(ACCOUNT));
+    let mut c = f.open(&pass(1)).await;
+    c.call(2, "wait", json!({ "timeout": 0 })).await;
+    c.call(3, "attach", json!({ "character": WALKER })).await;
+    let long = "a".repeat(table::IDENTIFIER_MAX + 1);
+    for (id, tool, args, says) in [
+        (
+            4,
+            "go",
+            json!({ "exit": "East" }),
+            "The exit of go must be an identifier",
+        ),
+        (
+            5,
+            "go",
+            json!({ "exit": long }),
+            "The exit of go must be an identifier",
+        ),
+        (6, "go", json!({}), "go needs `exit`"),
+        (
+            7,
+            "go",
+            json!({ "exit": "east", "speed": "zzfast" }),
+            "go takes only `exit`.",
+        ),
+        (
+            8,
+            "look",
+            json!({ "zzwhere": 1 }),
+            "look takes no arguments.",
+        ),
+        (
+            9,
+            "wait",
+            json!({ "timeout": 121 }),
+            "The timeout of wait must be a whole number",
+        ),
+        (
+            10,
+            "wait",
+            json!({ "timeout": "5" }),
+            "The timeout of wait must be a whole number",
+        ),
+        (
+            11,
+            "wait",
+            json!({ "timeout": -1 }),
+            "The timeout of wait must be a whole number",
+        ),
+        (
+            12,
+            "wait",
+            json!({ "timeout": 1.5 }),
+            "The timeout of wait must be a whole number",
+        ),
+    ] {
+        let r = c.call(id, tool, args).await;
+        assert_eq!(outcome(&r), "refused", "{r}");
+        fields_tell_nothing_more(&r);
+        let text = content(&r);
+        assert!(text.starts_with("server in: "), "{text}");
+        assert!(text.contains(says), "{text}");
+        assert!(text.contains("Nothing was done."), "{text}");
+        for sent in ["East", "zzfast", "zzwhere", "speed", &long[..20]] {
+            assert!(!text.contains(sent), "{sent} in {text}");
+        }
+    }
+    // Nothing moved: the character is where it was.
+    let r = c.call(13, "look", json!({})).await;
+    assert!(content(&r).contains("First Room"), "{}", content(&r));
+    // A call that is not one is a JSON-RPC error.
+    let r = c.request(14, "tools/call", json!(["look"])).await;
+    assert_eq!(r["error"]["code"], mcp::INVALID_PARAMS, "{r}");
+}
+
+/// W16: a wait sleeps in the door and ends as soon as an event is queued,
+/// with it: here, another session's character arriving in its place.
+#[tokio::test]
+async fn a_wait_ends_with_an_arrival_in_its_place() {
+    let f = fixture("arrival", limits());
+    f.passes.set(&pass(1), Ok(ACCOUNT));
+    f.passes.set(&pass(2), Ok(OTHER));
+    let mut a = f.open(&pass(1)).await;
+    a.call(2, "wait", json!({ "timeout": 0 })).await;
+    assert_eq!(
+        outcome(&a.call(3, "attach", json!({ "character": WALKER })).await),
+        "done"
+    );
+    let mut b = f.open(&pass(2)).await;
+    b.call(2, "wait", json!({ "timeout": 0 })).await;
+
+    // A waits, up to 30 seconds; nothing yet.
+    let started = std::time::Instant::now();
+    let msg = json!({ "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+        "params": { "name": "wait", "arguments": { "timeout": 30 } } });
+    a.send(&msg.to_string()).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        outcome(&b.call(3, "attach", json!({ "character": WREN })).await),
+        "done"
+    );
+    let r: Value = serde_json::from_str(&a.line().await.unwrap()).unwrap();
+    assert!(started.elapsed() < Duration::from_secs(10));
+    assert_eq!(r["id"], 4);
+    let r = &r["result"];
+    assert_eq!(outcome(r), "done");
+    fields_tell_nothing_more(r);
+    assert_eq!(content(r), "world in: Wren is here.\n");
+
+    // A short wait with nothing to take ends at its timeout, with none.
+    let started = std::time::Instant::now();
+    let r = a.call(5, "wait", json!({ "timeout": 1 })).await;
+    assert!(started.elapsed() >= Duration::from_secs(1));
+    assert_eq!(outcome(&r), "done");
+    assert_eq!(r["structuredContent"]["events"], json!([]));
+}
+
+/// I4, W16: a wait in flight ends when its pass stops being live, with the
+/// reason, and the session with it; a stop ends a wait too.
+#[tokio::test]
+async fn a_wait_ends_when_the_pass_is_revoked_or_the_server_stops() {
+    let mut l = limits();
+    l.recheck = Duration::from_millis(100);
+    let f = fixture("wait-ends", l);
+    f.passes.set(&pass(1), Ok(ACCOUNT));
+    f.passes.set(&pass(2), Ok(OTHER));
+    let mut c = f.open(&pass(1)).await;
+    let msg = json!({ "jsonrpc": "2.0", "id": 7, "method": "tools/call",
+        "params": { "name": "wait", "arguments": { "timeout": 120 } } });
+    c.send(&msg.to_string()).await;
+    let mut d = f.open(&pass(2)).await;
+    d.call(2, "wait", json!({ "timeout": 0 })).await;
+    // C's wait took its opening at once; the next one sleeps.
+    let r: Value = serde_json::from_str(&c.line().await.unwrap()).unwrap();
+    assert_eq!(r["id"], 7);
+    c.send(
+        &json!({ "jsonrpc": "2.0", "id": 8, "method": "tools/call",
+        "params": { "name": "wait", "arguments": { "timeout": 120 } } })
+        .to_string(),
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    let started = std::time::Instant::now();
+    f.passes.set(&pass(1), Err("revoked"));
+    let r: Value = serde_json::from_str(&c.line().await.unwrap()).unwrap();
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert_eq!(r["id"], 8);
+    assert_eq!(r["error"]["message"], ENDED, "{r}");
+    c.closed().await;
+    assert_eq!(f.logged("closed").await["why"], "pass-not-live");
+
+    // A stop ends a wait in flight, with the reason.
+    d.send(
+        &json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+        "params": { "name": "wait", "arguments": { "timeout": 120 } } })
+        .to_string(),
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let _ = f._stop.send(true);
+    let r: Value = serde_json::from_str(&d.line().await.unwrap()).unwrap();
+    assert_eq!(r["id"], 3);
+    assert_eq!(r["error"]["message"], STOPPED, "{r}");
+    d.closed().await;
+}
+
+/// W15: `isError` is true only for `failed`, whose words are fixed.
+#[test]
+fn only_a_failure_is_an_error() {
+    let refusal = Event::new(Kind::Refusal, Tag::In, Voice::Server, "No.");
+    let failure = Event::new(Kind::Failure, Tag::In, Voice::Server, FAILED);
+    assert_eq!(tool_result("done", &[])["isError"], false);
+    assert_eq!(tool_result("refused", &[refusal])["isError"], false);
+    let failed = tool_result("failed", &[failure]);
+    assert_eq!(failed["isError"], true);
+    fields_tell_nothing_more(&failed);
+    // A character's name is a field, after the voice.
+    let name = downdelving_core::event::Name::new("Wren").unwrap();
+    let said = Event::new(
+        Kind::Arrival,
+        Tag::In,
+        Voice::Character { name },
+        "Hello\u{7}.",
+    );
+    let r = tool_result("done", &[said]);
+    assert_eq!(r["structuredContent"]["events"][0]["name"], "Wren");
+    // Stripped as the renderer strips it.
+    assert_eq!(
+        r["structuredContent"]["events"][0]["parts"][0]["text"],
+        "Hello."
+    );
+}
+
+// --- W12: a pass where none was asked for ------------------------------------
+
+/// W12 and RFD 0008 G4: a message holding the pass prefix is refused,
+/// shown to nobody, logged nowhere; a live pass in it is revoked through
+/// the table, and its account told at its next opening (RFD 0019 M14),
+/// whichever account sent it. An escape does not hide it, nor does a
+/// notification, which gets no reply.
+#[tokio::test]
+async fn a_pass_in_a_message_is_refused_revoked_and_its_account_told() {
+    let f = fixture("w12", limits());
+    f.passes.set(&pass(1), Ok(ACCOUNT));
+    f.passes.set(&pass(2), Ok(OTHER));
+    f.passes.set(&pass(3), Ok(OTHER));
+    f.passes.set(&pass(4), Ok(OTHER));
+    let mut c = f.open(&pass(1)).await;
+    c.call(2, "wait", json!({ "timeout": 0 })).await;
+    let logged = f.log();
+
+    // Another account's live pass, as an argument.
+    let r = c
+        .request(
+            3,
+            "tools/call",
+            json!({ "name": "go", "arguments": { "exit": pass(2) } }),
+        )
+        .await;
+    assert_eq!(r["id"], 3);
+    assert_eq!(r["error"]["message"], HELD_A_PASS, "{r}");
+    assert_eq!(r["error"]["code"], REFUSAL_CODE);
+    assert!(f.passes.found().contains(&pass_hash(&pass(2))));
+    // Revoked: it opens nothing now.
+    let mut gone = f.connect();
+    gone.send(&pass(2)).await;
+    assert_eq!(gone.line().await.as_deref(), Some(REFUSED));
+
+    // Hidden by an escape, in upper case, in a notification: no reply, and
+    // revoked all the same.
+    let escaped = format!(
+        r#"{{"jsonrpc":"2.0","method":"notifications/x","params":{{"p":"DDPASS1\u005f{}"}}}}"#,
+        &pass(3)[8..]
+    );
+    c.send(&escaped).await;
+    // In the id, which is not repeated.
+    let in_id = json!({ "jsonrpc": "2.0", "id": pass(4), "method": "ping" });
+    c.send(&in_id.to_string()).await;
+    let r: Value = serde_json::from_str(&c.line().await.unwrap()).unwrap();
+    assert_eq!(r["id"], Value::Null, "{r}");
+    assert_eq!(r["error"]["message"], HELD_A_PASS);
+    assert!(f.passes.found().contains(&pass_hash(&pass(3))));
+    assert!(f.passes.found().contains(&pass_hash(&pass(4))));
+
+    // The session goes on, its own pass untouched.
+    let r = c.call(5, "look", json!({})).await;
+    assert_eq!(outcome(&r), "refused");
+
+    // Logged nowhere: nothing was added to the log for any of the three.
+    let after = f.log();
+    let added: Vec<&str> = after[logged.len()..]
+        .lines()
+        .filter(|l| l.contains(r#""connection":1,"#))
+        // The three count toward the rate (W22), so `look` may first be
+        // turned away by it; such a line says nothing of them.
+        .filter(|l| !l.contains(r#""limit":"requests""#))
+        .collect();
+    assert_eq!(added.len(), 1, "{added:?}");
+    assert!(added[0].contains(r#""command":"look""#), "{added:?}");
+    holds_none(
+        &after,
+        &[pass(1), pass(2), pass(3), pass(4)],
+        &["ddpass1", "DDPASS1"],
+    );
+
+    // The other account is told at its next opening, and only it.
+    f.passes.set(&pass(5), Ok(OTHER));
+    let mut other = f.open(&pass(5)).await;
+    let told = content(&other.call(2, "wait", json!({ "timeout": 0 })).await);
+    assert!(
+        told.starts_with("server out: A pass of this account was found in the clear"),
+        "{told}"
+    );
+    holds_none(&told, &[pass(2), pass(3), pass(4)], &[OTHER]);
+    let mut mine = f.open(&pass(1)).await;
+    let told = content(&mine.call(2, "wait", json!({ "timeout": 0 })).await);
+    assert!(!told.contains("found in the clear"), "{told}");
+    // Told once: the account's next opening after that has no notice.
+    let mut again = f.open(&pass(5)).await;
+    let told = content(&again.call(2, "wait", json!({ "timeout": 0 })).await);
+    assert!(!told.contains("found in the clear"), "{told}");
+}
+
+/// W12, I4: a session that sends its own pass in a message has it revoked,
+/// and ends at once.
+#[tokio::test]
+async fn a_session_that_sends_its_own_pass_ends() {
+    let f = fixture("own-pass", limits());
+    f.passes.set(&pass(1), Ok(ACCOUNT));
+    let mut c = f.open(&pass(1)).await;
+    let r = c
+        .request(
+            2,
+            "ping",
+            json!({ "note": format!("my pass is {}", pass(1)) }),
+        )
+        .await;
+    assert_eq!(r["id"], 2);
+    assert_eq!(r["error"]["message"], ENDED, "{r}");
+    c.closed().await;
+    assert_eq!(f.logged("closed").await["why"], "pass-not-live");
+    holds_none(&f.log(), &[pass(1)], &["my pass"]);
+}
+
+/// W12's reading of a message: the prefix anywhere, without regard to case,
+/// as sent or once JSON's escapes are read; and the hashes of what may be a
+/// pass after it.
+#[test]
+fn pass_candidates_find_the_prefix_however_it_is_written() {
+    let p = pass(9);
+    let hash = pass_hash(&p);
+    for message in [
+        p.clone(),
+        format!("xx{p}yy"),
+        format!(r#"{{"a":"{}"}}"#, p.to_uppercase()),
+        format!(r#"{{"a":"ddpass1\u005f{}"}}"#, &p[8..]),
+        format!(r#"{{"a":"\u0064dpass1_{}"}}"#, &p[8..]),
+        // Not JSON, and spelt with escapes all the same.
+        format!(r#"not json "ddpass1\u005f{}" {{"#, &p[8..]),
+        format!("{p}\nand a second line"),
+        format!(r#"{{"{p}":1}}"#),
+        format!("{p}{}", "z".repeat(10)),
+    ] {
+        let found = pass_candidates(message.as_bytes()).expect(&message);
+        assert!(found.contains(&hash), "{message}");
+    }
+    assert!(pass_candidates(b"ddpass1_").is_some());
+    assert!(might_hold_a_pass(br"x \u0064 y"));
+    assert!(!might_hold_a_pass(b"{\"exit\":\"east\"}"));
+    assert!(pass_candidates(b"ddPass1_\xff").is_some());
+    for clean in [
+        &b"ddpass1"[..],
+        b"dd pass1_x",
+        b"{\"exit\":\"east\"}",
+        b"\xff\xfe",
+    ] {
+        assert!(pass_candidates(clean).is_none(), "{clean:?}");
+    }
+}
+
+// --- Round 1: a closed connection ends a wait; W12's cost, delay and reach ---
+
+/// W7 ("A connection lost after step 3 closes the session") and W16: a
+/// client gone mid-wait ends the wait and the session at once, rather than
+/// holding them to the wait's timeout.
+#[tokio::test]
+async fn a_client_gone_mid_wait_closes_the_session_at_once() {
+    let f = fixture("gone", limits());
+    f.passes.set(&pass(1), Ok(ACCOUNT));
+    let mut c = f.open(&pass(1)).await;
+    c.call(2, "wait", json!({ "timeout": 0 })).await;
+    let msg = json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+        "params": { "name": "wait", "arguments": { "timeout": 120 } } });
+    c.send(&msg.to_string()).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let started = std::time::Instant::now();
+    drop(c);
+    let closed = f.logged("closed").await;
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert_eq!(closed["why"], "client");
+    assert_eq!(closed["account"], ACCOUNT);
+}
+
+/// W5, W16: a request sent while a wait sleeps is not lost, and is
+/// answered after the wait, one at a time.
+#[tokio::test]
+async fn a_request_sent_during_a_wait_is_answered_after_it() {
+    let f = fixture("pipelined", limits());
+    f.passes.set(&pass(1), Ok(ACCOUNT));
+    let mut c = f.open(&pass(1)).await;
+    c.call(2, "wait", json!({ "timeout": 0 })).await;
+    let wait = json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+        "params": { "name": "wait", "arguments": { "timeout": 1 } } });
+    c.send(&wait.to_string()).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    c.send(&json!({ "jsonrpc": "2.0", "id": 4, "method": "ping" }).to_string())
+        .await;
+    let first: Value = serde_json::from_str(&c.line().await.unwrap()).unwrap();
+    assert_eq!(first["id"], 3, "{first}");
+    assert_eq!(outcome(&first["result"]), "done");
+    let second: Value = serde_json::from_str(&c.line().await.unwrap()).unwrap();
+    assert_eq!(second["id"], 4, "{second}");
+    assert_eq!(second["result"], json!({}));
+}
+
+/// W12, RFD 0008 G4: an expired pass, and one already revoked, are revoked
+/// and their account told all the same ("tells its account either way").
+#[tokio::test]
+async fn a_found_pass_tells_its_account_whatever_its_state() {
+    let f = fixture("either-way", limits());
+    f.passes.set(&pass(1), Ok(ACCOUNT));
+    f.passes.set(&pass(2), Ok(OTHER));
+    f.passes.set(&pass(2), Err("expired"));
+    let mut c = f.open(&pass(1)).await;
+    c.call(2, "wait", json!({ "timeout": 0 })).await;
+    let r = c.request(3, "ping", json!({ "x": pass(2) })).await;
+    assert_eq!(r["error"]["message"], HELD_A_PASS, "{r}");
+    f.passes.set(&pass(3), Ok(OTHER));
+    let mut other = f.open(&pass(3)).await;
+    let told = content(&other.call(2, "wait", json!({ "timeout": 0 })).await);
+    assert!(told.contains("found in the clear"), "{told}");
+    // An unknown one tells nobody.
+    let r = c.request(4, "ping", json!({ "x": pass(77) })).await;
+    assert_eq!(r["error"]["message"], HELD_A_PASS, "{r}");
+    let mut mine = f.open(&pass(1)).await;
+    let told = content(&mine.call(2, "wait", json!({ "timeout": 0 })).await);
+    assert!(!told.contains("found in the clear"), "{told}");
+}
+
+/// W12: every answer to a message holding the prefix waits the one fixed
+/// delay, a live pass's, an expired one's and an unknown one's alike.
+#[tokio::test]
+async fn a_message_holding_a_pass_is_answered_after_the_fixed_delay() {
+    let f = fixture("w12-delay", limits());
+    f.passes.set(&pass(1), Ok(ACCOUNT));
+    f.passes.set(&pass(2), Ok(OTHER));
+    f.passes.set(&pass(3), Ok(OTHER));
+    f.passes.set(&pass(3), Err("expired"));
+    let mut c = f.open(&pass(1)).await;
+    let delay = limits().failure_delay;
+    for (id, p) in [(2, pass(2)), (3, pass(3)), (4, pass(99))] {
+        let started = std::time::Instant::now();
+        let r = c.request(id, "ping", json!({ "x": p })).await;
+        let took = started.elapsed();
+        assert_eq!(r["error"]["message"], HELD_A_PASS, "{r}");
+        assert!(
+            took >= delay && took < delay + Duration::from_secs(1),
+            "{took:?}"
+        );
+    }
+}
+
+/// W12, W22: a message holding the prefix counts toward the rate once it
+/// has been revoked, so such messages cannot go past the rate.
+#[tokio::test]
+async fn a_message_holding_a_pass_counts_toward_the_rate() {
+    let mut l = limits();
+    l.failure_delay = Duration::from_millis(1);
+    let f = fixture("w12-rate", l);
+    f.passes.set(&pass(1), Ok(ACCOUNT));
+    let mut c = f.open(&pass(1)).await;
+    // `open` sent one ping; four messages holding the prefix make five.
+    for id in 2..6 {
+        let r = c.request(id, "ping", json!({ "x": pass(50) })).await;
+        assert_eq!(r["error"]["message"], HELD_A_PASS, "{r}");
+    }
+    let r = c.request(6, "ping", json!({})).await;
+    assert_eq!(r["error"]["message"], TOO_MANY, "{r}");
+}
+
+/// W12: a long message full of the prefix is read in time linear in its
+/// length, off the runtime's thread.
+#[test]
+fn a_message_full_of_the_prefix_is_read_quickly() {
+    let one = "ddpass1_ab ";
+    let message = one.repeat(MAX_MESSAGE / one.len());
+    let started = std::time::Instant::now();
+    let found = pass_candidates(message.as_bytes()).unwrap();
+    assert!(found.len() <= 4, "{}", found.len());
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "{:?}",
+        started.elapsed()
+    );
+}
+
+/// W12: what a closing refusal drains is read for a pass too: here the
+/// rest of a line past 64 KiB, which holds a live pass.
+#[tokio::test]
+async fn a_pass_past_the_size_limit_is_revoked_too() {
+    let f = fixture("drained", limits());
+    f.passes.set(&pass(1), Ok(ACCOUNT));
+    f.passes.set(&pass(2), Ok(OTHER));
+    let mut c = f.open(&pass(1)).await;
+    let line = format!("{} {}", "y".repeat(MAX_MESSAGE + 100), pass(2));
+    c.send(&line).await;
+    let r: Value = serde_json::from_str(&c.line().await.unwrap()).unwrap();
+    assert_eq!(r["error"]["message"], TOO_LONG, "{r}");
+    c.closed().await;
+    c.server.await.unwrap();
+    assert!(f.passes.found().contains(&pass_hash(&pass(2))));
+}
+
+/// W12, W21: a line too long that holds the prefix is refused and closes,
+/// and the log does not say a limit was reached: it says nothing of it.
+#[tokio::test]
+async fn a_too_long_message_holding_a_pass_is_logged_nowhere() {
+    let f = fixture("too-long-pass", limits());
+    f.passes.set(&pass(1), Ok(ACCOUNT));
+    f.passes.set(&pass(2), Ok(OTHER));
+    let mut c = f.open(&pass(1)).await;
+    let line = format!("{} {}", pass(2), "y".repeat(MAX_MESSAGE + 100));
+    c.send(&line).await;
+    let r: Value = serde_json::from_str(&c.line().await.unwrap()).unwrap();
+    assert_eq!(r["error"]["message"], TOO_LONG, "{r}");
+    c.closed().await;
+    c.server.await.unwrap();
+    assert!(f.passes.found().contains(&pass_hash(&pass(2))));
+    assert!(
+        !f.records().iter().any(|r| r["event"] == "limit"),
+        "{}",
+        f.log()
+    );
+    holds_none(&f.log(), &[pass(2)], &[]);
 }

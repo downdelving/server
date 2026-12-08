@@ -15,17 +15,17 @@
 //! `look`, `go`, and close. Several sessions may be attached to the same
 //! character at once; their commands are applied in the order they arrive.
 //!
-//! For the front doors of RFD 0012, which nothing serves yet, the crate also
-//! holds the one table of commands ([`table`], W10) and the events a session
-//! is shown, with the one text renderer ([`event`], W13, W14), and sessions
-//! opened for an account, which attach, hold a lease and keep a pooled
-//! character for a while ([`session`], W7 to W9). Every command of such a
-//! session is tested for its tag against the session's state, then checked
-//! against the policy, before its built-in part runs ([`check`], W10, W17;
-//! [`policy`], RFD 0009 Y1, Y2). Each such session has a queue of events,
-//! which the loop fills only as it commits, and which `wait` takes from
-//! without holding up the loop ([`queue`], W16). The milestone's sessions are
-//! untouched by them.
+//! For the front doors of RFD 0012 (on the branch `front-door/mcp` only,
+//! W1), the crate also holds the one table of commands ([`table`], W10) and
+//! the events a session is shown, with the one text renderer ([`event`],
+//! W13, W14), and sessions opened for an account, which attach, hold a lease
+//! and keep a pooled character for a while ([`session`], W7 to W9). Every
+//! command of such a session is tested for its tag against the session's
+//! state, then checked against the policy, before its built-in part runs
+//! ([`check`], W10, W17; [`policy`], RFD 0009 Y1, Y2). Each such session has
+//! a queue of events, which the loop fills only as it commits, and which
+//! `wait` takes from without holding up the loop ([`queue`], W16). The
+//! milestone's sessions are untouched by them.
 
 pub mod check;
 pub mod event;
@@ -50,7 +50,7 @@ use tokio::sync::{Notify, mpsc, oneshot};
 
 use policy::Policy;
 
-use session::{AccountSession, Answer, Limits, Opening, Request, Status};
+use session::{AccountSession, Answer, AtOpening, Limits, Opening, Request, Status};
 
 /// Identifies a session for as long as the server runs. Sessions are passing
 /// state (P12) and are not stored.
@@ -94,10 +94,19 @@ pub enum Command {
     Open {
         reply: oneshot::Sender<SessionId>,
     },
-    /// Opens a session for an account (RFD 0012 W7, step 3).
+    /// Opens a session for an account (RFD 0012 W7, step 3), and queues
+    /// what it is told as it opens (step 4).
     OpenFor {
         account: String,
+        at_opening: AtOpening,
         reply: oneshot::Sender<Opening>,
+    },
+    /// A pass of `account` was found in the clear and revoked (RFD 0012
+    /// W12; RFD 0008 G4): the account is told at its next opening (W7 step
+    /// 4; RFD 0019 M14), by a notice kept in the store.
+    Found {
+        account: String,
+        reply: oneshot::Sender<Result<(), Failure>>,
     },
     Close {
         session: SessionId,
@@ -171,10 +180,39 @@ impl WorldHandle {
 
     /// Opens a session for `account`, unattached (RFD 0012 W7, steps 3 and
     /// 4), or refuses it past capacity or past the account's own limit,
-    /// changing nothing ([`session`]).
+    /// changing nothing ([`session`]). What it is told as it opens is
+    /// queued for it, so it comes with its first request (plan conflict 7):
+    /// see [`open_for_with`](Self::open_for_with), which this calls with
+    /// nothing read by the door.
     pub async fn open_for(&self, account: &str) -> Result<Opening, Failure> {
+        self.open_for_with(account, AtOpening::default()).await
+    }
+
+    /// [`open_for`](Self::open_for), with what the door read for W7 step 4
+    /// that the loop cannot: the terms version of the pass that proved the
+    /// account, against the version in force (RFD 0008 I10).
+    pub async fn open_for_with(
+        &self,
+        account: &str,
+        at_opening: AtOpening,
+    ) -> Result<Opening, Failure> {
         let account = account.to_string();
-        self.ask(|reply| Command::OpenFor { account, reply }).await
+        self.ask(|reply| Command::OpenFor {
+            account,
+            at_opening,
+            reply,
+        })
+        .await
+    }
+
+    /// Keeps, for `account`'s next opening, the notice that a pass of it
+    /// was found in the clear and revoked (RFD 0012 W12; RFD 0008 G4; RFD
+    /// 0019 M14). Only the account identifier is kept: never the pass, its
+    /// hash, a DID or where it was found. An error means the store refused
+    /// it, and the account is not told; the revocation stands.
+    pub async fn pass_found(&self, account: &str) -> Result<(), Failure> {
+        let account = account.to_string();
+        self.ask(|reply| Command::Found { account, reply }).await?
     }
 
     /// Takes up a request of a session [`open_for`](Self::open_for) opened.
@@ -581,8 +619,15 @@ impl WorldLoop {
                     .insert(id, self.world.played_character().id.clone());
                 let _ = reply.send(id);
             }
-            Command::OpenFor { account, reply } => {
-                let _ = reply.send(self.open_for(account));
+            Command::OpenFor {
+                account,
+                at_opening,
+                reply,
+            } => {
+                let _ = reply.send(self.open_for(account, &at_opening));
+            }
+            Command::Found { account, reply } => {
+                let _ = reply.send(self.found(account));
             }
             Command::Close { session } => {
                 if self.sessions.remove(&session).is_none() {
@@ -600,12 +645,14 @@ impl WorldLoop {
                 self.lend(session);
                 let answer = self.request(session, request);
                 let loan = self.loan(session);
+                self.found_lent(session, loan);
                 let _ = reply.send(answer.map(|a| (a, loan)));
             }
             Command::Take { session, reply } => {
                 self.lend(session);
                 let taken = self.take_waiting(session);
                 let loan = self.loan(session);
+                self.found_lent(session, loan);
                 let _ = reply.send(taken.map(|(events, waker)| (events, waker, loan)));
             }
             Command::Acknowledge { session, loan } => self.acknowledge(session, loan),
@@ -638,11 +685,18 @@ impl WorldLoop {
         positions: Vec<(String, String)>,
         holds: Vec<(String, Option<Hold>)>,
     ) -> Result<(), Failure> {
-        let change = Change {
+        self.commit_change(Change {
             clock: self.clock.now(),
             positions,
             holds,
-        };
+            found: Vec::new(),
+        })
+    }
+
+    /// Commits `change`, its clock set to now, then applies it in memory. On
+    /// failure memory is untouched.
+    fn commit_change(&mut self, mut change: Change) -> Result<(), Failure> {
+        change.clock = self.clock.now();
         self.store
             .commit(&change)
             .map_err(|e| Failure(format!("the world could not be saved: {e}")))?;
@@ -652,6 +706,12 @@ impl WorldLoop {
             match hold {
                 Some(hold) => self.live.holds.insert(character, hold),
                 None => self.live.holds.remove(&character),
+            };
+        }
+        for (account, generation) in change.found {
+            match generation {
+                Some(g) => self.live.found.insert(account, g),
+                None => self.live.found.remove(&account),
             };
         }
         Ok(())

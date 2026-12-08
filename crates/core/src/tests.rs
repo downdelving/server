@@ -83,6 +83,12 @@ impl Store for SharedStore {
                 None => s.holds.remove(c),
             };
         }
+        for (a, g) in &change.found {
+            match g {
+                Some(g) => s.found.insert(a.clone(), *g),
+                None => s.found.remove(a),
+            };
+        }
         self.log.lock().unwrap().push(change.clone());
         Ok(())
     }
