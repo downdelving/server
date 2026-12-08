@@ -14,7 +14,9 @@
 //! and the voice comes first, so a screen reader says it before the words
 //! (W14).
 //!
-//! Nothing makes events yet: the milestone door still sends its own text.
+//! The milestone door still sends its own text; the events are an account's
+//! session's ([`crate::session`]), queued for it as the loop commits
+//! ([`crate::queue`]).
 
 use crate::table::Tag;
 
@@ -135,6 +137,12 @@ pub enum Kind {
     Place,
     /// That the session's character went through an exit.
     Went,
+    /// That a character is now present in the place: it came in, was
+    /// attached, or came back (RFD 0012 W9, W16).
+    Arrival,
+    /// That a character is no longer present in the place, the same however
+    /// it left: through an exit, detached, closed or lapsed (W9).
+    Leaving,
     /// A command refused, to its sender alone (W13). Nothing changed.
     Refusal,
     /// A command that could not be carried out for a reason outside play.
@@ -150,6 +158,8 @@ impl Kind {
         match self {
             Kind::Place => "place",
             Kind::Went => "went",
+            Kind::Arrival => "arrival",
+            Kind::Leaving => "leaving",
             Kind::Refusal => "refusal",
             Kind::Failure => "failure",
             Kind::Notice => "notice",

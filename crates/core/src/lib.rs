@@ -22,29 +22,35 @@
 //! character for a while ([`session`], W7 to W9). Every command of such a
 //! session is tested for its tag against the session's state, then checked
 //! against the policy, before its built-in part runs ([`check`], W10, W17;
-//! [`policy`], RFD 0009 Y1, Y2). The milestone's sessions are untouched by
-//! them.
+//! [`policy`], RFD 0009 Y1, Y2). Each such session has a queue of events,
+//! which the loop fills only as it commits, and which `wait` takes from
+//! without holding up the loop ([`queue`], W16). The milestone's sessions are
+//! untouched by them.
 
 pub mod check;
 pub mod event;
 pub mod policy;
+pub mod queue;
 pub mod session;
 pub mod table;
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::future::{Future, poll_fn};
+use std::pin::pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::task::Poll;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use downdelving_content::{Place, World};
 use downdelving_store::{Change, Hold, LiveState, Store, StoreError};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Notify, mpsc, oneshot};
 
 use policy::Policy;
 
-use session::{AccountSession, Answer, Limits, Opening, Request};
+use session::{AccountSession, Answer, Limits, Opening, Request, Status};
 
 /// Identifies a session for as long as the server runs. Sessions are passing
 /// state (P12) and are not stored.
@@ -97,6 +103,13 @@ pub enum Command {
         session: SessionId,
         request: Request,
         reply: oneshot::Sender<Result<Answer, Failure>>,
+    },
+    /// What a `wait` asleep in its door takes when it wakes (W16): up to 20
+    /// queued events, with no renewal and no check, and the waker to sleep
+    /// on again; `None` once the session has closed.
+    Take {
+        session: SessionId,
+        reply: oneshot::Sender<Option<(Vec<event::Event>, Arc<Notify>)>>,
     },
     Look {
         session: SessionId,
@@ -159,6 +172,80 @@ impl WorldHandle {
             reply,
         })
         .await?
+    }
+
+    /// `wait` (RFD 0012 W16; 0006 P2: "take the next event"), for a session
+    /// [`open_for`](Self::open_for) opened. `timeout` is in whole seconds, 30
+    /// if not given, at most 120, and 0 to ask without waiting.
+    ///
+    /// It sends the loop one request, which is tested, checked and renews
+    /// the lease like any other (W9, W10), and is answered at once with up to
+    /// 20 queued events. If none was queued, it sleeps here, in the door, on
+    /// the session's own queue, which the loop fills only as it commits, so
+    /// the loop and every other session go on meanwhile. It ends as soon as
+    /// an event is queued, with every queued event up to 20; at the timeout,
+    /// with none; or when the session ends, with the reason, as a
+    /// [`Failure`]. Waking renews nothing more.
+    ///
+    /// `sleep` gives the future that resolves at the timeout: the door's
+    /// timer, such as `tokio::time::sleep`, and a test's own future, so no
+    /// test waits on a real clock. It is called only if the wait sleeps.
+    pub async fn wait<F: Future<Output = ()>>(
+        &self,
+        session: SessionId,
+        timeout: Option<u32>,
+        sleep: impl FnOnce(Duration) -> F,
+    ) -> Result<Answer, Failure> {
+        let table::ArgType::Seconds { default, .. } = table::WAIT else {
+            unreachable!("wait's timeout is a number of seconds");
+        };
+        let timeout = timeout.unwrap_or(default);
+        let answer = self.request(session, Request::Wait { timeout }).await?;
+        if answer.status != Status::Done || !answer.events.is_empty() || timeout == 0 {
+            return Ok(answer);
+        }
+        let mut sleep = pin!(sleep(Duration::from_secs(u64::from(timeout))));
+        let mut gone = pin!(self.tx.closed());
+        loop {
+            let Some((events, waker)) = self.ask(|reply| Command::Take { session, reply }).await?
+            else {
+                return Err(Failure(format!(
+                    "session {session} has closed, so its wait has ended"
+                )));
+            };
+            if !events.is_empty() {
+                return Ok(Answer {
+                    status: Status::Done,
+                    events,
+                });
+            }
+            // A push between the take and here is not lost: the waker keeps
+            // it for this sleep. A stale one wakes it to find nothing, and it
+            // sleeps again.
+            let mut woken = pin!(waker.notified());
+            let why = poll_fn(|cx| {
+                if woken.as_mut().poll(cx).is_ready() {
+                    Poll::Ready(None)
+                } else if sleep.as_mut().poll(cx).is_ready() {
+                    Poll::Ready(Some(Ok(())))
+                } else if gone.as_mut().poll(cx).is_ready() {
+                    Poll::Ready(Some(Err(stopped())))
+                } else {
+                    Poll::Pending
+                }
+            })
+            .await;
+            match why {
+                None => continue,
+                Some(Ok(())) => {
+                    return Ok(Answer {
+                        status: Status::Done,
+                        events: Vec::new(),
+                    });
+                }
+                Some(Err(f)) => return Err(f),
+            }
+        }
     }
 
     /// Closes a session. The character stays where it is; one an account
@@ -465,6 +552,9 @@ impl WorldLoop {
             } => {
                 let _ = reply.send(self.request(session, request));
             }
+            Command::Take { session, reply } => {
+                let _ = reply.send(self.take_waiting(session));
+            }
             Command::Look { session, reply } => {
                 let _ = reply.send(self.look(session));
             }
@@ -564,6 +654,7 @@ impl WorldLoop {
         changes.extend(held);
         notes.extend(held_notes);
         let away = self.missing_holds(&world);
+        let left = self.leaving_the_world(&world);
         self.clock.rescale(world.clock_scale);
         if let Err(f) = self.commit_with(changes, away) {
             self.clock.unscale();
@@ -577,6 +668,7 @@ impl WorldLoop {
         }
         self.world = world;
         self.unattach_missing();
+        self.tell_left(left);
         Ok(notes)
     }
 }

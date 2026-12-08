@@ -283,6 +283,7 @@ fn every_request_is_a_row_of_the_table() {
         (go("east"), "go"),
         (Request::Attach { character: None }, "attach"),
         (Request::Detach, "detach"),
+        (Request::Wait { timeout: 0 }, "wait"),
     ] {
         assert_eq!(r.row().name, name);
     }

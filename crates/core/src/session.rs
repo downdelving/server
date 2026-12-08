@@ -52,11 +52,31 @@
 //! it so at once, as W9's return would, rather than being refused for a
 //! state it is not in.
 //!
-//! *Not here yet.* The session's queue and `wait` (W16) come later:
-//! until then a session is told what happened to it, such as a takeover, with
-//! the answer to its next request. Opening's notices (W7 step 4), zones (P33's
-//! return point) and the leaving and returning lines others see (W9) come with
-//! the code that makes them.
+//! *What a session is told* (W9, W13, W16). Each session has a queue
+//! ([`crate::queue`]), which the loop fills only as it commits: with what is
+//! addressed to it, such as a takeover, and with what anyone present in its
+//! character's place perceives, which is a character's arrival and its
+//! leaving. The answer to a request begins with what was queued (W15), and
+//! `wait` takes up to 20 queued events, sleeping in the door until one comes
+//! ([`WorldHandle::wait`](crate::WorldHandle::wait)).
+//!
+//! *Arrival and leaving* (W9: "One line that the character is no longer
+//! there, the same however it left, and one when it returns"). A character
+//! leaves its place's line by going through an exit, by detach, by its
+//! session's close, by its lease's lapse (shown when the lapse is committed,
+//! which may be long after) and by leaving the world in a swap; all give the
+//! same line. It arrives by an exit, by an attach that is not a takeover and
+//! by its session's return; all give the same line. A takeover gives neither,
+//! since the character is never away. Only sessions whose characters are
+//! present in that place are told, never the character's own: a character
+//! away, or whose lease has run out, perceives nothing. An away character is
+//! named in no later event, so its hold's end, which moves it to a start
+//! place, tells nobody.
+//!
+//! *Not here yet.* Opening's notices (W7 step 4) and zones (P33's return
+//! point) come with the code that makes them. The milestone's sessions have
+//! no queue, and its played character's moves are told to nobody: the two
+//! doors are not served in one run.
 //!
 //! *The milestone's door.* Its sessions play the played character with no
 //! lease and no hold, unchanged. An account's `attach` treats that character
@@ -71,6 +91,7 @@ use downdelving_store::Hold;
 use crate::check::{self, State, Verdict, Why};
 use crate::event::{Event, Kind, Voice};
 use crate::policy::Condition;
+use crate::queue::{self, BATCH, Queue};
 use crate::table::{self, Act, Row, Tag};
 use crate::{Failure, SessionId, WorldLoop};
 
@@ -116,15 +137,25 @@ impl Default for Limits {
 }
 
 /// What an account's session asks of the loop: W11's commands that exist,
-/// by row of the table ([`crate::table`]). `wait` and `quit` are not here:
-/// `quit` is [`WorldHandle::close`](crate::WorldHandle::close), and `wait`
-/// comes with the session's queue (W16).
+/// and `wait`, by row of the table ([`crate::table`]). `quit` is not here: it
+/// is [`WorldHandle::close`](crate::WorldHandle::close).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Request {
     Look,
-    Go { exit: String },
-    Attach { character: Option<String> },
+    Go {
+        exit: String,
+    },
+    Attach {
+        character: Option<String>,
+    },
     Detach,
+    /// Take up to 20 queued events without sleeping (W16), after one
+    /// renewal of the lease. `timeout` is the wait's, in whole seconds, held
+    /// to the table's limits; only [`WorldHandle::wait`](crate::WorldHandle::wait)
+    /// sleeps for it, in the door, never in the loop.
+    Wait {
+        timeout: u32,
+    },
 }
 
 impl Request {
@@ -135,6 +166,7 @@ impl Request {
             Request::Go { .. } => "go",
             Request::Attach { .. } => "attach",
             Request::Detach => "detach",
+            Request::Wait { .. } => "wait",
         };
         table::find(name).expect("every request is a row of the table")
     }
@@ -190,8 +222,8 @@ pub(crate) struct AccountSession {
     /// Its character's lapse has been committed (W9) and it has made no
     /// request since.
     lapsed: bool,
-    /// What it has been told and not yet shown.
-    pending: Vec<Event>,
+    /// What it has been told and not yet shown (W16).
+    queue: Queue,
 }
 
 /// Whose leases and holds [`WorldLoop::settle`] reads.
@@ -244,7 +276,7 @@ impl WorldLoop {
             attached: None,
             renewed: self.clock.tick(),
             lapsed: false,
-            pending: Vec::new(),
+            queue: Queue::new(),
         };
         self.accounts.insert(id, session);
         Opening::Opened(id)
@@ -257,6 +289,8 @@ impl WorldLoop {
         let Some(s) = self.accounts.remove(&session) else {
             return;
         };
+        // A wait in progress ends, with the session (W16).
+        s.queue.wake();
         let Some(character) = &s.attached else {
             return;
         };
@@ -272,7 +306,9 @@ impl WorldLoop {
         };
         if let Err(f) = self.commit_with(Vec::new(), vec![(character.clone(), Some(hold))]) {
             eprintln!("downdelving: a closed session's character could not be marked away: {f}");
+            return;
         }
+        self.tell_leaving(character);
     }
 
     fn expiry(&self, s: &AccountSession) -> Duration {
@@ -373,7 +409,9 @@ impl WorldLoop {
         }
 
         // Each lapse, and each held character no session plays, is dated
-        // away by the one rule the check also reads.
+        // away by the one rule the check also reads. Those present are told
+        // it left, in the place it was in (W9).
+        let mut left = Vec::new();
         for (character, h) in holds.iter_mut() {
             if h.away_since.is_some() || !self.in_scope(&scope, character) {
                 continue;
@@ -381,6 +419,9 @@ impl WorldLoop {
             if let Some(t) = self.effective_away(character, h) {
                 h.away_since = Some(t);
                 changed.insert(character.clone());
+                if let Some(place) = self.live.positions.get(character) {
+                    left.push((character.clone(), place.clone()));
+                }
             }
         }
 
@@ -423,30 +464,39 @@ impl WorldLoop {
                 s.lapsed = true;
             }
         }
+        for (character, place) in &left {
+            let line = self.leaving(character);
+            self.tell_place(place, character, &line);
+        }
+        // A hold's end moves its character while it is away, so nobody but
+        // its own session is told (W9: named in no later event).
         for character in &ended {
             let name = self.name_of(character);
             for s in self.accounts.values_mut() {
                 if s.attached.as_ref() == Some(character) {
                     s.attached = None;
                     s.lapsed = false;
-                    s.pending
-                        .push(notice("This account's hold on").quoted(&name).text(
+                    s.queue.push(
+                        queue::Scope::Session,
+                        notice("This account's hold on").quoted(&name).text(
                             "ended a day of world time after it went away, and it is \
                                  free again. This session is not attached. Give attach to \
                                  play a character.",
-                        ));
+                        ),
+                    );
                 }
             }
         }
         Ok(())
     }
 
-    /// The answer to `session`: what it was told before, then `events`.
+    /// The answer to `session`: everything queued for it, then `events`, its
+    /// request's own (W15).
     fn answer(&mut self, session: SessionId, status: Status, events: Vec<Event>) -> Answer {
         let mut all = self
             .accounts
             .get_mut(&session)
-            .map(|s| std::mem::take(&mut s.pending))
+            .map(|s| s.queue.take(usize::MAX))
             .unwrap_or_default();
         all.extend(events);
         Answer {
@@ -475,6 +525,64 @@ impl WorldLoop {
         )
     }
 
+    /// The line those present see when `character` arrives (W9, W16).
+    fn arrival(&self, character: &str) -> Event {
+        Event::new(
+            Kind::Arrival,
+            Tag::In,
+            Voice::World,
+            format!("{} is here.", self.name_of(character)),
+        )
+    }
+
+    /// The line those present see when `character` leaves, the same however
+    /// it left (W9).
+    fn leaving(&self, character: &str) -> Event {
+        Event::new(
+            Kind::Leaving,
+            Tag::In,
+            Voice::World,
+            format!("{} is no longer here.", self.name_of(character)),
+        )
+    }
+
+    /// Queues `event` for every session whose character is present in
+    /// `place`, `except` itself (W16's scope `place`). A session that is
+    /// lapsed, or whose lease has run out, has a character away, which is
+    /// shown nothing (W9).
+    fn tell_place(&mut self, place: &str, except: &str, event: &Event) {
+        let tick = self.clock.tick();
+        let lease = self.limits.lease;
+        let positions = &self.live.positions;
+        for s in self.accounts.values_mut() {
+            let Some(character) = &s.attached else {
+                continue;
+            };
+            if character == except || s.lapsed || tick >= s.renewed.saturating_add(lease) {
+                continue;
+            }
+            if positions.get(character).is_some_and(|p| p == place) {
+                s.queue.push(queue::Scope::Place, event.clone());
+            }
+        }
+    }
+
+    /// Tells those present in `character`'s place that it arrived.
+    fn tell_arrival(&mut self, character: &str) {
+        if let Some(place) = self.live.positions.get(character).cloned() {
+            let line = self.arrival(character);
+            self.tell_place(&place, character, &line);
+        }
+    }
+
+    /// Tells those present in `character`'s place that it left.
+    fn tell_leaving(&mut self, character: &str) {
+        if let Some(place) = self.live.positions.get(character).cloned() {
+            let line = self.leaving(character);
+            self.tell_place(&place, character, &line);
+        }
+    }
+
     /// Takes up an account's request by W10's one path: the tag test (W17),
     /// then the check (0009 Y2), then the built-in part. A refusal at either
     /// of the first two changes nothing and renews nothing (F5; W16: a
@@ -492,6 +600,19 @@ impl WorldLoop {
         };
         let account = s.account.clone();
         let attached = s.attached.clone();
+        // A timeout past the table's limits is malformed, and refused before
+        // anything (W12, W16), saying what may be given (W14).
+        if let Request::Wait { timeout } = request
+            && table::WAIT.seconds(u64::from(timeout)).is_none()
+        {
+            let row = request.row();
+            let tag = row.command(attached.is_some()).map_or(Tag::Out, |(t, _)| t);
+            let line = refusal(
+                tag,
+                &format!("The timeout of wait must be {}.", table::WAIT.requirement()),
+            );
+            return Ok(self.answer(session, Status::Refused, vec![line]));
+        }
         // The hold of the character it plays has ended unseen (D19): the
         // session is attached in name only. Settle and tell it now, before
         // the tag test reads a state it is not in (see the module's doc).
@@ -543,12 +664,39 @@ impl WorldLoop {
             (Request::Go { exit }, Some(character)) => self.go_as(session, &character, &exit),
             (Request::Attach { character }, None) => self.attach(session, character.as_deref()),
             (Request::Detach, _) => self.detach(session),
+            (Request::Wait { .. }, _) => Ok(self.take(session)),
             // The tag test has refused every other pairing (W17).
             (request, _) => Err(Failure(format!(
                 "{} reached its built-in part in the wrong state",
                 request.row().name
             ))),
         }
+    }
+
+    /// `wait`'s built-in part, past the check and its one renewal (W16): up
+    /// to 20 queued events, and none if none is queued. It never sleeps.
+    fn take(&mut self, session: SessionId) -> Answer {
+        let events = self
+            .accounts
+            .get_mut(&session)
+            .map(|s| s.queue.take(BATCH))
+            .unwrap_or_default();
+        Answer {
+            status: Status::Done,
+            events,
+        }
+    }
+
+    /// What a wait asleep in its door takes when it is woken (W16): up to 20
+    /// queued events, with no renewal, since the wait sent its one already,
+    /// and the queue's waker to sleep on again. `None` if the session has
+    /// closed.
+    pub(crate) fn take_waiting(
+        &mut self,
+        session: SessionId,
+    ) -> Option<(Vec<Event>, std::sync::Arc<tokio::sync::Notify>)> {
+        let s = self.accounts.get_mut(&session)?;
+        Some((s.queue.take(BATCH), s.queue.waker()))
     }
 
     /// Whether `condition` holds for `account` and `subject` (0009 Y1).
@@ -686,6 +834,7 @@ impl WorldLoop {
             s.lapsed = false;
         }
         self.renew(session);
+        self.tell_arrival(&character);
         let events = vec![
             notice("This session's lease had lapsed, and")
                 .quoted(self.name_of(&character))
@@ -728,8 +877,11 @@ impl WorldLoop {
             return Ok(self.answer(session, Status::Refused, vec![line]));
         };
         let (name, from, to) = (exit.name.clone(), here.id.clone(), exit.to.clone());
-        self.settle(Scope::Places(vec![from, to.clone()]))?;
-        self.commit(vec![(character.to_string(), to)])?;
+        self.settle(Scope::Places(vec![from.clone(), to.clone()]))?;
+        self.commit(vec![(character.to_string(), to.clone())])?;
+        let (left, came) = (self.leaving(character), self.arrival(character));
+        self.tell_place(&from, character, &left);
+        self.tell_place(&to, character, &came);
         let events = vec![
             Event::new(Kind::Went, Tag::In, Voice::World, format!("You go {name}.")),
             self.place_event(character),
@@ -872,6 +1024,13 @@ impl WorldLoop {
         } else {
             vec![(character.to_string(), self.world.first_start().id.clone())]
         };
+        // A takeover of a session still present: the character is never
+        // away between them (W8). One whose lapse was committed by the settle
+        // above was away, and its leaving shown, so it is seen to return.
+        let takeover = self
+            .accounts
+            .iter()
+            .any(|(&id, s)| id != session && !s.lapsed && s.attached.as_deref() == Some(character));
         self.commit_with(positions, vec![(character.to_string(), Some(hold))])?;
 
         // Takeover (W8): any other session attached to it is of this account,
@@ -881,7 +1040,8 @@ impl WorldLoop {
             if id != session && s.attached.as_deref() == Some(character) {
                 s.attached = None;
                 s.lapsed = false;
-                s.pending.push(
+                s.queue.push(
+                    queue::Scope::Session,
                     notice("Another session of this account has taken over")
                         .quoted(&name)
                         .text("This session is not attached. Give attach to play a character."),
@@ -891,6 +1051,11 @@ impl WorldLoop {
         if let Some(s) = self.accounts.get_mut(&session) {
             s.attached = Some(character.to_string());
             s.lapsed = false;
+        }
+        // A character taken over while present was never away, so nobody
+        // sees it arrive.
+        if !takeover {
+            self.tell_arrival(character);
         }
         let events = vec![
             notice("This session is attached to")
@@ -909,6 +1074,9 @@ impl WorldLoop {
             );
             return Ok(self.answer(session, Status::Refused, vec![line]));
         };
+        // Those present are shown it leave, so their lapses come first (W9).
+        let here = self.place_of(&character);
+        self.settle(Scope::Places(vec![here]))?;
         let Some(hold) = self.live.holds.get(&character) else {
             return Err(Failure(format!(
                 "session {session} plays a character no account holds"
@@ -922,6 +1090,7 @@ impl WorldLoop {
         if let Some(s) = self.accounts.get_mut(&session) {
             s.attached = None;
         }
+        self.tell_leaving(&character);
         let line = notice("This session is no longer attached to")
             .quoted(self.name_of(&character))
             .text(
@@ -929,6 +1098,34 @@ impl WorldLoop {
                  other character until that hold ends. Give attach with it to play again.",
             );
         Ok(self.answer(session, Status::Done, vec![line]))
+    }
+
+    /// The leaving lines of the characters a swap to `world` takes out of
+    /// it, made while the old world still names them, with the places they
+    /// were in: one for each an account's session plays and whose leaving has
+    /// not been shown (W9: the same however it left).
+    pub(crate) fn leaving_the_world(
+        &self,
+        world: &downdelving_content::World,
+    ) -> Vec<(String, String, Event)> {
+        self.accounts
+            .values()
+            .filter(|s| !s.lapsed)
+            .filter_map(|s| s.attached.as_ref())
+            .filter(|c| !world.characters.contains_key(*c))
+            .filter_map(|c| {
+                let place = self.live.positions.get(c)?.clone();
+                Some((place, c.clone(), self.leaving(c)))
+            })
+            .collect()
+    }
+
+    /// Shows the lines [`leaving_the_world`](Self::leaving_the_world) made,
+    /// once the swap has committed.
+    pub(crate) fn tell_left(&mut self, lines: Vec<(String, String, Event)>) {
+        for (place, character, line) in lines {
+            self.tell_place(&place, &character, &line);
+        }
     }
 
     /// After a swap: an account's session whose character is no longer in
@@ -948,7 +1145,7 @@ impl WorldLoop {
                 .text("This session is not attached. Give attach to play a character.");
             s.attached = None;
             s.lapsed = false;
-            s.pending.push(line);
+            s.queue.push(queue::Scope::Session, line);
         }
     }
 }

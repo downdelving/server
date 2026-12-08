@@ -605,3 +605,4 @@ async fn a_hold_on_a_removed_character_still_counts() {
 }
 
 mod check;
+mod wait;
