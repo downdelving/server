@@ -113,12 +113,18 @@ fn doors_prints_what_the_door_serves() {
     let printed: toml::Table = text.parse().unwrap();
     assert_eq!(printed["format"].as_integer(), Some(1), "{text}");
     let doors = printed["door"].as_array().unwrap();
-    // The milestone's door, and the MCP front door (RFD 0012 W5), which
-    // serves no tool yet and is compared with what it serves in
-    // `tests/front_door.rs` and `front::tests`.
+    // The milestone's door, and the MCP front door (RFD 0012 W5), whose
+    // tools are `core`'s table's (W15), compared with what it serves in
+    // `front::tests`.
     let ids: Vec<&str> = doors.iter().map(|d| d["id"].as_str().unwrap()).collect();
     assert_eq!(ids, ["milestone-socket-door", "mcp-front-door"], "{text}");
-    assert!(doors[1].get("tool").is_none(), "{text}");
+    let front: Vec<&str> = doors[1]["tool"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(front, ["attach", "detach", "go", "look", "wait"], "{text}");
     let door = doors[0].as_table().unwrap();
     assert_eq!(door["id"].as_str(), Some("milestone-socket-door"));
     assert_eq!(door["transport"].as_str(), Some("unix-socket"));

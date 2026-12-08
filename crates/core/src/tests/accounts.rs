@@ -66,7 +66,17 @@ fn begin_with(
     (w, t, ticks)
 }
 
+/// Opens a session for `account` and takes what it is told as it opens
+/// (W7 step 4), so that a test sees only what comes after.
 async fn opened(w: &WorldHandle, account: &str) -> SessionId {
+    let s = opened_untold(w, account).await;
+    let told = w.request(s, Request::Wait { timeout: 0 }).await.unwrap();
+    assert_eq!(told.events.last().map(|e| e.kind), Some(Kind::Notice));
+    s
+}
+
+/// Opens a session for `account`, leaving what it is told queued.
+async fn opened_untold(w: &WorldHandle, account: &str) -> SessionId {
     match w.open_for(account).await.unwrap() {
         Opening::Opened(s) => s,
         other => panic!("expected a session, got {other:?}"),
@@ -602,6 +612,155 @@ async fn a_hold_on_a_removed_character_still_counts() {
     );
     assert_eq!(hold(&store, WREN), None);
     assert_eq!(ask(&w, a, attach(WALKER)).await.status, Status::Done);
+}
+
+/// The kinds, voices and tags of `a`'s events, all of which must be the
+/// server's notices, and their text.
+fn notices(a: &Answer) -> String {
+    for e in &a.events {
+        assert_eq!(
+            (e.kind, e.voice.name(), e.tag),
+            (Kind::Notice, "server", crate::table::Tag::Out)
+        );
+    }
+    text(a)
+}
+
+/// W7 step 4: an opening session is told, in the server's voice, an older
+/// terms version first (RFD 0008 I10), then its state (W17) and the table's
+/// command names (W10), the same for every session; and it is told them
+/// with its first request, whatever that is.
+#[tokio::test]
+async fn an_opening_is_told_its_terms_its_state_and_the_commands() {
+    use crate::session::{AtOpening, Terms};
+    let store = SharedStore::default();
+    let (w, _t, _ticks) = begin(pool(1), &store, limits());
+    let older = AtOpening {
+        terms: Some(Terms {
+            pass: "1".into(),
+            in_force: "2".into(),
+        }),
+    };
+    let Opening::Opened(s) = w.open_for_with("acct-a", older).await.unwrap() else {
+        panic!("not opened");
+    };
+    let told = ask(&w, s, Request::Wait { timeout: 0 }).await;
+    assert_eq!(told.status, Status::Done);
+    assert_eq!(told.events.len(), 3);
+    let shown = notices(&told);
+    assert!(
+        shown.starts_with("server out: This session's pass carries terms version 1, and version 2"),
+        "{shown}"
+    );
+    assert!(
+        shown.contains("server out: This session is unattached, so it may give out-of-character"),
+        "{shown}"
+    );
+    assert!(
+        shown.ends_with("server out: The commands are look, go, attach, detach, wait and quit.\n"),
+        "{shown}"
+    );
+    // Told once.
+    assert!(
+        ask(&w, s, Request::Wait { timeout: 0 })
+            .await
+            .events
+            .is_empty()
+    );
+
+    // The same version in force, or none read: no terms notice, and the
+    // rest the same for every session. It comes before a command's own.
+    let same = AtOpening {
+        terms: Some(Terms {
+            pass: "2".into(),
+            in_force: "2".into(),
+        }),
+    };
+    let Opening::Opened(t) = w.open_for_with("acct-b", same).await.unwrap() else {
+        panic!("not opened");
+    };
+    let u = opened_untold(&w, "acct-c").await;
+    let first = ask(&w, t, Request::Look).await;
+    assert_eq!(first.status, Status::Refused);
+    assert_eq!(first.events.len(), 3);
+    assert_eq!(
+        notices(&Answer {
+            status: Status::Done,
+            events: first.events[..2].to_vec()
+        }),
+        render(&told.events[1..])
+    );
+    assert_eq!(first.events[2].kind, Kind::Refusal);
+    assert_eq!(
+        render(&ask(&w, u, Request::Wait { timeout: 0 }).await.events),
+        render(&told.events[1..])
+    );
+}
+
+/// RFD 0012 W12 and RFD 0019 M14: a pass found in the clear is told to its
+/// account at its next opening (W7 step 4), whichever session that is, and
+/// only to it. The notice is kept by account alone, survives a restart, is
+/// shown again if no session had it, and is cleared once one did, unless a
+/// later finding replaced it.
+#[tokio::test]
+async fn a_found_pass_is_told_at_the_accounts_next_opening() {
+    use crate::session::FOUND;
+    let store = SharedStore::default();
+    let (w, t, _ticks) = begin(pool(1), &store, limits());
+    let found = |store: &SharedStore| store.state.lock().unwrap().found.clone();
+    let has_found = |a: &Answer| text(a).contains("A pass of this account was found in the clear");
+    assert!(FOUND.starts_with("A pass of this account was found in the clear"));
+
+    // A session open before the finding is not told by it.
+    let before = opened(&w, "acct-a").await;
+    w.pass_found("acct-a").await.unwrap();
+    assert_eq!(found(&store).get("acct-a"), Some(&1));
+    assert!(!has_found(
+        &ask(&w, before, Request::Wait { timeout: 0 }).await
+    ));
+
+    // Another account is never told.
+    let other = opened_untold(&w, "acct-b").await;
+    assert!(!has_found(
+        &ask(&w, other, Request::Wait { timeout: 0 }).await
+    ));
+
+    // An opening that never asks anything loses nothing of it.
+    let dropped = opened_untold(&w, "acct-a").await;
+    w.close(dropped).await;
+    assert_eq!(found(&store).get("acct-a"), Some(&1));
+
+    // Kept across a restart: it is live state in the store.
+    drop(w);
+    t.join().unwrap();
+    let (w, _t, _ticks) = begin(pool(1), &store, limits());
+
+    // A finding after the opening that showed it is not cleared with it.
+    let first = opened_untold(&w, "acct-a").await;
+    w.pass_found("acct-a").await.unwrap();
+    let told = ask(&w, first, Request::Wait { timeout: 0 }).await;
+    assert!(has_found(&told));
+    let shown = notices(&told);
+    assert!(
+        shown.starts_with("server out: A pass of this account"),
+        "{shown}"
+    );
+    assert_eq!(found(&store).get("acct-a"), Some(&2));
+
+    // The next opening has it, and once it has it, it is gone.
+    let second = opened_untold(&w, "acct-a").await;
+    assert!(has_found(&ask(&w, second, Request::Look).await));
+    assert_eq!(found(&store).get("acct-a"), None);
+    let third = opened_untold(&w, "acct-a").await;
+    assert!(!has_found(
+        &ask(&w, third, Request::Wait { timeout: 0 }).await
+    ));
+
+    // What is kept names the account and nothing else.
+    w.pass_found("acct-a").await.unwrap();
+    let kept = store.log.lock().unwrap().last().unwrap().clone();
+    assert_eq!(kept.found, vec![("acct-a".to_string(), Some(1))]);
+    assert!(kept.positions.is_empty() && kept.holds.is_empty());
 }
 
 mod check;

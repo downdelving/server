@@ -5,7 +5,10 @@
 //! its text. At the milestone live state is two things, both *durable* in P12's
 //! sense: where each played character is, and the world clock. A third waits
 //! for the front doors (RFD 0012): which account holds which pooled character
-//! (0007 D19), so that a restart does not hand a character on.
+//! (0007 D19), so that a restart does not hand a character on. A fourth is
+//! for the front doors too: which accounts have a pass found in the clear
+//! and revoked to be told of at their next opening (RFD 0008 G4; RFD 0012
+//! W7 step 4, W12; RFD 0019 M14).
 //!
 //! The world loop is the only caller. It holds live state in memory and hands
 //! every change to [`Store::commit`] before it replies, so a killed process
@@ -34,6 +37,14 @@ pub struct LiveState {
     pub positions: BTreeMap<String, String>,
     /// Character identifier to the account that holds it (0007 D19).
     pub holds: BTreeMap<String, Hold>,
+    /// Account identifier to the generation of its notice that a pass of
+    /// it was found in the clear and revoked (RFD 0008 G4; RFD 0012 W12),
+    /// shown at its next opening (W7 step 4; RFD 0019 M14) and cleared once
+    /// a session has had it. The generation grows with each finding, so a
+    /// finding after the one shown is not cleared with it. Only the account
+    /// identifier is kept: never a DID (0008 I1), a pass, its hash or where
+    /// it was found. The revocation itself is the ledger's record (M14).
+    pub found: BTreeMap<String, u64>,
 }
 
 /// An account's hold on a pooled character (RFD 0007, D19): "it stays that
@@ -59,6 +70,9 @@ pub struct Change {
     /// Holds set, `(character, Some(hold))`, or ended, `(character, None)`,
     /// in order.
     pub holds: Vec<(String, Option<Hold>)>,
+    /// Found-pass notices set, `(account, Some(generation))`, or cleared,
+    /// `(account, None)`, in order ([`LiveState::found`]).
+    pub found: Vec<(String, Option<u64>)>,
 }
 
 /// A failure of the store. Its text is for an operator's log.
@@ -107,6 +121,15 @@ const MIGRATIONS: &[&str] = &[
          character TEXT PRIMARY KEY,
          account TEXT NOT NULL,
          away_since INTEGER
+     );",
+    // 2 -> 3: notices of a pass found in the clear and revoked, for the
+    // account's next opening (RFD 0008 G4; RFD 0012 W7 step 4, W12; RFD
+    // 0019 M14). On the branch `front-door/mcp` only, with the front door:
+    // if `main` takes another migration 3 first, this one is renumbered
+    // after it, and a test instance's store at this version is discarded.
+    "CREATE TABLE found (
+         account TEXT PRIMARY KEY,
+         generation INTEGER NOT NULL
      );",
 ];
 
@@ -354,10 +377,24 @@ impl Store for SqliteStore {
                 },
             );
         }
+        let mut stmt = self
+            .conn
+            .prepare("SELECT account, generation FROM found ORDER BY account")?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut found = BTreeMap::new();
+        for (account, generation) in rows {
+            let generation = u64::try_from(generation).map_err(|_| {
+                StoreError("store is corrupt: a found-pass notice's generation is negative".into())
+            })?;
+            found.insert(account, generation);
+        }
         Ok(LiveState {
             clock,
             positions,
             holds,
+            found,
         })
     }
 
@@ -390,6 +427,22 @@ impl Store for SqliteStore {
                 }
                 None => {
                     tx.execute("DELETE FROM holds WHERE character = ?1", [character])?;
+                }
+            }
+        }
+        for (account, generation) in &change.found {
+            match generation {
+                Some(g) => {
+                    let g = i64::try_from(*g)
+                        .map_err(|_| StoreError("generation out of range".to_string()))?;
+                    tx.execute(
+                        "INSERT INTO found (account, generation) VALUES (?1, ?2)
+                         ON CONFLICT (account) DO UPDATE SET generation = excluded.generation",
+                        rusqlite::params![account, g],
+                    )?;
+                }
+                None => {
+                    tx.execute("DELETE FROM found WHERE account = ?1", [account])?;
                 }
             }
         }
@@ -672,6 +725,44 @@ mod tests {
             std::fs::read(snapshot_path(&path, 1)).unwrap(),
             b"left from before"
         );
+    }
+
+    /// RFD 0012 W12, W7 step 4: a found-pass notice is kept by account
+    /// identifier and generation alone, survives reopening, and is cleared.
+    #[test]
+    fn found_notices_are_set_cleared_and_survive_reopening() {
+        let dir = TempDir::new("found");
+        let path = dir.0.join("live.sqlite");
+        {
+            let mut store = SqliteStore::open(&path).unwrap();
+            store
+                .commit(&Change {
+                    clock: 1,
+                    found: vec![("acct-a".into(), Some(1)), ("acct-b".into(), Some(1))],
+                    ..Change::default()
+                })
+                .unwrap();
+            store
+                .commit(&Change {
+                    clock: 2,
+                    found: vec![("acct-a".into(), Some(2)), ("acct-b".into(), None)],
+                    ..Change::default()
+                })
+                .unwrap();
+        }
+        let state = SqliteStore::open(&path).unwrap().load().unwrap();
+        assert_eq!(state.found.len(), 1);
+        assert_eq!(state.found["acct-a"], 2);
+        // The table has the account and the generation, and nothing else.
+        let conn = Connection::open(&path).unwrap();
+        let columns: Vec<String> = conn
+            .prepare("SELECT name FROM pragma_table_info('found') ORDER BY cid")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(columns, ["account", "generation"]);
     }
 
     #[test]

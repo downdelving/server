@@ -1,11 +1,14 @@
 //! The MCP front door's listener, switch and pass, through the real binary
-//! (RFD 0012 W2, W5, W7 steps 1 to 3, W21): off unless set; on without the
+//! (RFD 0012 W2, W5, W7, W12, W15, W21): off unless set; on without the
 //! ledger, or with a policy it cannot read, the server stays shut; on, the
 //! milestone's door is not bound, the socket has its modes, a pass admitted
-//! through the porter's interface opens a session, a wrong one is answered
-//! with the fixed line after the fixed delay, and a revocation through the
-//! interface ends the live session; and no log holds a pass, a piece of its
-//! hash, a DID or a request's words.
+//! through the porter's interface opens a session, which is told its opening
+//! with its first call and plays through the table's tools; a wrong pass is
+//! answered with the fixed line after the fixed delay; a live pass sent in a
+//! message is revoked in the ledger and its account told at its next
+//! opening; and a revocation through the interface ends the live session;
+//! and no log holds a pass, a piece of its hash, a DID, a request's words or
+//! an argument.
 //!
 //! Every pass and DID here is fake, admitted through the interface exactly
 //! as `tests/interface.rs` does it; no porter runs. Tests that open the
@@ -149,6 +152,41 @@ impl Door {
         serde_json::from_str(&self.line()).unwrap()
     }
 
+    /// A `tools/call`, sent again a moment later if it was past the rate
+    /// (W22); the whole reply.
+    fn call(&mut self, id: u64, tool: &str, arguments: Value) -> Value {
+        loop {
+            let msg = json!({"jsonrpc":"2.0","id":id,"method":"tools/call",
+                "params":{"name":tool,"arguments":arguments.clone()}});
+            self.send(&msg.to_string());
+            let r: Value = serde_json::from_str(&self.line()).unwrap();
+            let past_rate = r["error"]["message"]
+                .as_str()
+                .is_some_and(|m| m.starts_with("Too many requests"));
+            if !past_rate {
+                return r;
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+    }
+
+    /// The text of a call's result, and its outcome.
+    fn play(&mut self, id: u64, tool: &str, arguments: Value) -> (String, String) {
+        let r = self.call(id, tool, arguments);
+        let result = &r["result"];
+        let text = result["content"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{r}"))
+            .iter()
+            .map(|c| c["text"].as_str().unwrap().to_string())
+            .collect();
+        let outcome = result["structuredContent"]["outcome"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        (text, outcome)
+    }
+
     /// The server has closed the connection.
     fn closed(&mut self) -> bool {
         let mut rest = Vec::new();
@@ -283,12 +321,70 @@ fn a_pass_admitted_through_the_interface_opens_and_its_revocation_ends_a_session
         init["result"]["serverInfo"]["name"], "downdelving",
         "{init}"
     );
-    assert_eq!(
-        door.request(2, "tools/list")["result"],
-        json!({"tools": []})
+    // W15: the table's tools.
+    let tools = door.request(2, "tools/list");
+    let names: Vec<&str> = tools["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["look", "go", "attach", "detach", "wait"]);
+
+    // W7 step 4 with the first call; then play, W17's state first.
+    let (told, outcome) = door.play(3, "wait", json!({"timeout": 0}));
+    assert_eq!(outcome, "done");
+    assert!(
+        told.contains("server out: This session is unattached"),
+        "{told}"
     );
-    let r = door.request(3, "tools/call");
-    assert!(r["error"].is_object(), "{r}");
+    assert!(told.contains("The commands are look, go, attach, detach, wait and quit."));
+    let (text, outcome) = door.play(4, "look", json!({}));
+    assert_eq!(outcome, "refused");
+    assert!(text.contains("unattached"), "{text}");
+    let (text, outcome) = door.play(5, "attach", json!({}));
+    assert_eq!(outcome, "refused");
+    assert!(text.contains("characters/walker"), "{text}");
+    for (id, tool, args, want) in [
+        (
+            6,
+            "attach",
+            json!({"character": "characters/walker"}),
+            "First Room",
+        ),
+        (7, "look", json!({}), "First Room"),
+        (8, "go", json!({"exit": "east"}), "Second Room"),
+        (9, "look", json!({}), "Second Room"),
+    ] {
+        let (text, outcome) = door.play(id, tool, args);
+        assert_eq!(outcome, "done", "{tool}: {text}");
+        assert!(text.contains(want), "{tool}: {text}");
+    }
+
+    // W12: another live pass of the account, sent in a message: refused,
+    // revoked in the ledger, and the account told at its next opening.
+    admit(&s, &pass(3));
+    let r = door.call(10, "go", json!({"exit": pass(3)}));
+    assert_eq!(r["id"], 10, "{r}");
+    assert!(
+        r["error"]["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("That message held the beginning of a pass"),
+        "{r}"
+    );
+    let mut found = Door::connect(&s);
+    found.send(&pass(3));
+    assert_eq!(found.line(), REFUSED);
+    drop(found);
+    let mut next = Door::connect(&s);
+    next.send(&pass(1));
+    let (told, _) = next.play(1, "wait", json!({"timeout": 0}));
+    assert!(
+        told.starts_with("server out: A pass of this account was found in the clear"),
+        "{told}"
+    );
+    drop(next);
 
     // RFD 0008 I4: a revocation through the interface ends the live
     // session at its next request.
@@ -325,13 +421,17 @@ fn a_pass_admitted_through_the_interface_opens_and_its_revocation_ends_a_session
     assert!(log.contains(&account), "{log}");
     assert!(log.contains("\"event\":\"ended\""), "{log}");
     assert!(log.contains("\"event\":\"failed\""), "{log}");
-    // W21: nothing it forbids, in any log the server writes.
+    assert!(log.contains("\"command\":\"go\""), "{log}");
+    // W21: no argument in the door's log (the server's own start-up lines
+    // name the played character, as ever), and nothing it forbids in any log
+    // the server writes.
+    holds_none(&log, &[], &["characters/walker", "east"]);
     for text in [
         log,
         s.server_log(),
         fs::read_to_string(s.data().join("use.log")).unwrap_or_default(),
         fs::read_to_string(s.data().join("porter/interface.log")).unwrap(),
     ] {
-        holds_none(&text, &[pass(1), pass(2)], &["tools/call"]);
+        holds_none(&text, &[pass(1), pass(2), pass(3)], &["ddpass1"]);
     }
 }

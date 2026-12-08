@@ -6,7 +6,9 @@
 //! `notifications/initialized`) are accepted and ignored. Batches are not
 //! supported. The milestone's door has exactly two tools, [`TOOLS`], and logs
 //! every other method before refusing it (see `door::respond`). The front
-//! door (`crate::front`) speaks the same subset after its pass line.
+//! door (`crate::front`) speaks the same subset after its pass line, with
+//! tools made from `core`'s one table instead ([`table_tool_definitions`],
+//! [`parse_table_call`]; RFD 0012 W10, W15).
 //!
 //! [`Method`] and [`TOOLS`] are what a row of the table of doors
 //! (`crate::doors`) is made of: the dispatcher answers only the methods its
@@ -20,6 +22,8 @@
 //! own id, where it has a usable one).
 
 use downdelving_content::format::is_identifier;
+use downdelving_core::session::Request;
+use downdelving_core::table::{self, Row};
 use serde_json::{Map, Value, json};
 
 /// Protocol versions this door accepts, newest first. A client asking for
@@ -399,6 +403,175 @@ pub fn parse_tool_call(tools: &[Tool], params: &Value) -> Result<ToolCall, CallE
     })
 }
 
+// --- The front door's tools: `core`'s one table (RFD 0012 W10, W15) -------
+
+/// The tool definitions the front door's `tools/list` gives (RFD 0012 W15):
+/// one for each row of `core`'s table that is a tool, which is every command
+/// and `wait` (closing the connection is `quit`), in the table's order, with
+/// the row's typed arguments and their limits, made from the table and from
+/// nothing else. The same for every session, so it says nothing of roles.
+pub fn table_tool_definitions() -> Vec<Value> {
+    table::TABLE
+        .iter()
+        .filter(|row| row.is_tool())
+        .map(|row| {
+            let properties: Map<String, Value> = row
+                .arguments
+                .iter()
+                .map(|a| (a.name.to_string(), table_schema(a)))
+                .collect();
+            let mut schema = json!({
+                "type": "object",
+                "properties": properties,
+                "additionalProperties": false,
+            });
+            let required: Vec<&str> = row
+                .arguments
+                .iter()
+                .filter(|a| a.required)
+                .map(|a| a.name)
+                .collect();
+            if !required.is_empty() {
+                schema["required"] = json!(required);
+            }
+            json!({
+                "name": row.name,
+                "description": row.description,
+                "inputSchema": schema,
+            })
+        })
+        .collect()
+}
+
+/// The JSON Schema of one of the table's arguments, with its limits.
+fn table_schema(arg: &table::Arg) -> Value {
+    match arg.ty {
+        table::ArgType::Identifier { max } => json!({
+            "type": "string",
+            "pattern": IDENTIFIER_PATTERN,
+            "maxLength": max,
+            "description": arg.description,
+        }),
+        table::ArgType::Seconds { max, default } => json!({
+            "type": "integer",
+            "minimum": 0,
+            "maximum": max,
+            "default": default,
+            "description": arg.description,
+        }),
+    }
+}
+
+/// A front door's `tools/call`, taken apart against `core`'s table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TableCall {
+    /// A command for [`WorldHandle::request`](downdelving_core::WorldHandle::request).
+    Request(Request),
+    /// `wait`, for [`WorldHandle::wait`](downdelving_core::WorldHandle::wait),
+    /// with its timeout if given.
+    Wait(Option<u32>),
+}
+
+/// Why a front door's `tools/call` could not be taken apart. None repeats
+/// what was sent: an unmatched call's words go nowhere (RFD 0012 W21).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TableCallError {
+    /// `params` is not a call at all: a JSON-RPC error.
+    BadParams(&'static str),
+    /// No tool has that name: refused, with the tools' names (W10: a line
+    /// that matches nothing "is answered with the table's command names").
+    UnknownTool,
+    /// A tool of the table, its arguments outside the table's types or
+    /// limits (W12): refused, saying what may be given (W14).
+    BadArguments(&'static Row, String),
+}
+
+/// Reads the `params` of a front door's `tools/call` against `core`'s table
+/// (RFD 0012 W10, W12): the tool is a row that is a tool, found by name as
+/// [`table::find`] finds it; no argument but the row's; each required one
+/// given; each of its type and within its limits, counted as the table
+/// counts them. An optional argument given as `null` is not given. Nothing
+/// is done with an argument before it passes.
+pub fn parse_table_call(params: &Value) -> Result<(&'static Row, TableCall), TableCallError> {
+    let Some(params) = params.as_object() else {
+        return Err(TableCallError::BadParams("`params` must be an object"));
+    };
+    let Some(name) = params.get("name").and_then(Value::as_str) else {
+        return Err(TableCallError::BadParams("`params.name` must be a string"));
+    };
+    let Some(row) = table::find(name).filter(|r| r.is_tool()) else {
+        return Err(TableCallError::UnknownTool);
+    };
+    let bad = |why: String| Err(TableCallError::BadArguments(row, why));
+    let empty = Map::new();
+    let args = match params.get("arguments") {
+        None | Some(Value::Null) => &empty,
+        Some(Value::Object(m)) => m,
+        Some(_) => return bad("The arguments must be an object.".to_string()),
+    };
+    if args
+        .keys()
+        .any(|k| !row.arguments.iter().any(|a| a.name == k.as_str()))
+    {
+        let taken: Vec<String> = row
+            .arguments
+            .iter()
+            .map(|a| format!("`{}`", a.name))
+            .collect();
+        return bad(if taken.is_empty() {
+            format!("{} takes no arguments.", row.name)
+        } else {
+            format!("{} takes only {}.", row.name, taken.join(" and "))
+        });
+    }
+    let mut identifier = None;
+    let mut seconds = None;
+    for a in row.arguments {
+        let given = args.get(a.name).filter(|v| !(v.is_null() && !a.required));
+        let Some(v) = given else {
+            if a.required {
+                return bad(format!(
+                    "{} needs `{}`: {}.",
+                    row.name, a.name, a.description
+                ));
+            }
+            continue;
+        };
+        let taken = match a.ty {
+            table::ArgType::Identifier { .. } => v
+                .as_str()
+                .filter(|s| a.ty.accepts(s))
+                .map(|s| identifier = Some(s.to_string())),
+            table::ArgType::Seconds { .. } => v
+                .as_u64()
+                .and_then(|n| a.ty.seconds(n))
+                .map(|n| seconds = Some(n)),
+        };
+        if taken.is_none() {
+            // The value is not repeated (W21; W12: it may hold anything).
+            return bad(format!(
+                "The {} of {} must be {}.",
+                a.name,
+                row.name,
+                a.ty.requirement()
+            ));
+        }
+    }
+    let call = match row.name {
+        "look" => TableCall::Request(Request::Look),
+        "go" => TableCall::Request(Request::Go {
+            exit: identifier.unwrap_or_default(),
+        }),
+        "attach" => TableCall::Request(Request::Attach {
+            character: identifier,
+        }),
+        "detach" => TableCall::Request(Request::Detach),
+        "wait" => TableCall::Wait(seconds),
+        other => unreachable!("tool {other} is in the table but not handled"),
+    };
+    Ok((row, call))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -565,6 +738,75 @@ mod tests {
                 "additionalProperties": false,
             })
         );
+    }
+
+    /// RFD 0012 W10, W12: a front door's call is read against the table
+    /// alone: its rows that are tools, their arguments, types and limits.
+    #[test]
+    fn parses_calls_against_the_table() {
+        let call = |v: Value| parse_table_call(&v).map(|(row, c)| (row.name, c));
+        assert_eq!(
+            call(json!({"name": "look"})),
+            Ok(("look", TableCall::Request(Request::Look)))
+        );
+        assert_eq!(
+            call(json!({"name": "LOOK", "arguments": null})),
+            Ok(("look", TableCall::Request(Request::Look)))
+        );
+        assert_eq!(
+            call(json!({"name": "attach", "arguments": {"character": null}})),
+            Ok((
+                "attach",
+                TableCall::Request(Request::Attach { character: None })
+            ))
+        );
+        assert_eq!(
+            call(json!({"name": "attach", "arguments": {"character": "characters/walker"}})),
+            Ok((
+                "attach",
+                TableCall::Request(Request::Attach {
+                    character: Some("characters/walker".into())
+                })
+            ))
+        );
+        assert_eq!(
+            call(json!({"name": "wait"})),
+            Ok(("wait", TableCall::Wait(None)))
+        );
+        assert_eq!(
+            call(json!({"name": "wait", "arguments": {"timeout": 120}})),
+            Ok(("wait", TableCall::Wait(Some(120))))
+        );
+        // `quit` is no tool (W15): closing the connection is quit.
+        for name in ["quit", "fly", ""] {
+            assert_eq!(
+                call(json!({"name": name})),
+                Err(TableCallError::UnknownTool),
+                "{name}"
+            );
+        }
+        assert!(matches!(
+            call(json!({"name": 5})),
+            Err(TableCallError::BadParams(_))
+        ));
+        for bad in [
+            json!({"name": "go", "arguments": {"exit": null}}),
+            json!({"name": "go", "arguments": {"exit": "a".repeat(table::IDENTIFIER_MAX + 1)}}),
+            json!({"name": "wait", "arguments": {"timeout": 121}}),
+            json!({"name": "wait", "arguments": {"timeout": 0.5}}),
+            json!({"name": "detach", "arguments": {"x": 1}}),
+            json!({"name": "look", "arguments": []}),
+        ] {
+            assert!(
+                matches!(call(bad.clone()), Err(TableCallError::BadArguments(..))),
+                "{bad}"
+            );
+        }
+        // The tools listed are the rows parsed.
+        for tool in table_tool_definitions() {
+            let name = tool["name"].as_str().unwrap();
+            assert_eq!(table::find(name).map(|r| r.name), Some(name));
+        }
     }
 
     #[test]
