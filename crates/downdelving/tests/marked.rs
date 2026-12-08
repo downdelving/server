@@ -40,18 +40,15 @@ const GENESIS_RECORD: &str = r#"{"kind":"genesis","instance":"inst-abcdefghijklm
 /// for it. The account id is made up.
 const ACCOUNT_RECORD: &str = r#"{"kind":"account","account":"acct-abcdefghijklmnopqrstuvwxyz234567","anchor":"local","for":"project-sessions","terms":"1"}"#;
 
-/// A marked ledger: the genesis record, then two project accounts, each
-/// entry chained as `downdelving_store::ledger::checksum` chains them
+/// A ledger whose entries hold `entries`, each the records' JSON as
+/// written, chained as `downdelving_store::ledger::checksum` chains them
 /// (SHA-256 of the previous sum, a newline and the entry without its sum),
-/// so that the only thing this server finds wrong with it is the kind. The
-/// store's unit tests check that this chaining matches the ledger's own.
-fn marked_ledger() -> String {
+/// each line ending in a newline. The store's unit tests check that this
+/// chaining matches the ledger's own.
+fn chained(entries: &[&str]) -> String {
     let mut prev = "0".repeat(64);
     let mut text = String::new();
-    for (seq, records) in [GENESIS_RECORD, &[ACCOUNT_RECORD, ACCOUNT_RECORD].join(",")]
-        .iter()
-        .enumerate()
-    {
+    for (seq, records) in entries.iter().enumerate() {
         let body = format!(
             r#"{{"seq":{seq},"time":{},"records":[{records}]"#,
             1_765_000_000 + seq
@@ -61,6 +58,31 @@ fn marked_ledger() -> String {
         prev = sum;
     }
     text
+}
+
+/// A marked ledger: the genesis record, then two project accounts, so that
+/// the only thing this server finds wrong with it is the kind.
+fn marked_ledger() -> String {
+    chained(&[GENESIS_RECORD, &[ACCOUNT_RECORD, ACCOUNT_RECORD].join(",")])
+}
+
+/// A marked ledger as a crash during its first write can leave it, or a
+/// copy that drops the final newline: the genesis record alone, complete,
+/// with no newline after it (the adversarial review of #46).
+fn marked_ledger_unended() -> String {
+    chained(&[GENESIS_RECORD])
+        .trim_end_matches('\n')
+        .to_string()
+}
+
+/// The names in the data directory, sorted.
+fn data_names(s: &Scratch) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(s.data())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    names
 }
 
 /// `serve` exits non-zero with nothing listening, and its log says `why`.
@@ -82,32 +104,37 @@ fn stays_shut(s: &Scratch, config: Option<&Path>, why: &str) -> String {
 #[test]
 fn a_marked_ledger_keeps_serve_shut() {
     let second = second_device_or_skip!("marked");
-    let s = Scratch::new("marked-ledger");
-    let copies = [s.data().join("ledger"), second.0.join("ledger")];
-    for copy in &copies {
-        fs::write(copy, marked_ledger()).unwrap();
-    }
-    let config = s.root.join("config.toml");
-    fs::write(
-        &config,
-        format!("[ledger]\nsecond = \"{}\"\n", copies[1].display()),
-    )
-    .unwrap();
+    for (text, why) in [
+        (
+            marked_ledger(),
+            "line 1 is not a ledger entry this server knows",
+        ),
+        (marked_ledger_unended(), "does not know"),
+    ] {
+        let s = Scratch::new("marked-ledger");
+        let copies = [s.data().join("ledger"), second.0.join("ledger")];
+        for copy in &copies {
+            fs::write(copy, &text).unwrap();
+        }
+        let config = s.root.join("config.toml");
+        fs::write(
+            &config,
+            format!("[ledger]\nsecond = \"{}\"\n", copies[1].display()),
+        )
+        .unwrap();
 
-    let log = stays_shut(
-        &s,
-        Some(&config),
-        "line 1 is not a ledger entry this server knows",
-    );
-    assert!(log.contains("stays shut"), "{log}");
-    for value in ["inst-", "acct-", "project-sessions"] {
-        assert!(!log.contains(value), "{log}");
+        let log = stays_shut(&s, Some(&config), why);
+        assert!(log.contains("stays shut"), "{log}");
+        for value in ["inst-", "acct-", "project-sessions"] {
+            assert!(!log.contains(value), "{log}");
+        }
+        // Both copies are as they were, and nothing else was written: the
+        // ledger is refused before the store is made.
+        for copy in &copies {
+            assert_eq!(fs::read_to_string(copy).unwrap(), text);
+        }
+        assert_eq!(data_names(&s), ["ledger"]);
     }
-    // Both copies are as they were, and nothing else was written.
-    for copy in &copies {
-        assert_eq!(fs::read_to_string(copy).unwrap(), marked_ledger());
-    }
-    assert!(!s.data().join("use.log").exists());
 }
 
 /// The offset of SQLite's `user_version` in the database header: four bytes,
@@ -158,23 +185,37 @@ fn a_marked_ledger_keeps_plain_serve_shut_without_the_ledger_configured() {
         marked_ledger()
     );
     // Refused before anything in the data directory was made.
-    let mut names: Vec<_> = fs::read_dir(s.data())
-        .unwrap()
-        .map(|e| e.unwrap().file_name())
-        .collect();
-    names.sort();
-    assert_eq!(names, ["ledger"]);
+    assert_eq!(data_names(&s), ["ledger"]);
 }
 
 #[test]
-fn plain_serve_still_starts_beside_an_ordinary_ledger_or_none() {
+fn a_marked_ledger_with_no_final_newline_keeps_plain_serve_shut() {
+    let s = Scratch::new("marked-unended");
+    fs::write(s.data().join("ledger"), marked_ledger_unended()).unwrap();
+    stays_shut(&s, None, "torn line");
+    assert_eq!(
+        fs::read_to_string(s.data().join("ledger")).unwrap(),
+        marked_ledger_unended()
+    );
+    assert_eq!(data_names(&s), ["ledger"]);
+}
+
+#[test]
+fn plain_serve_still_starts_beside_an_empty_or_ordinary_ledger() {
     // The check refuses only what it cannot show is a ledger this server
-    // knows: an empty one starts as before (and no ledger at all is every
-    // other test here).
-    let s = Scratch::new("marked-empty");
-    fs::write(s.data().join("ledger"), "").unwrap();
-    let mut server = Server::start(&s);
-    server.signal("TERM");
-    assert!(server.wait_exit());
-    assert_eq!(fs::read(s.data().join("ledger")).unwrap(), b"");
+    // knows. An empty ledger, and a whole one of known kinds, such as a
+    // deployment that dropped `[ledger]` leaves, start as before and are
+    // left unchanged. (No ledger at all is the other tests' case.) The
+    // ordinary entry is an acceptance by a made-up account: no DID.
+    let ordinary = chained(&[
+        r#"{"kind":"acceptance","account":"acct-abcdefghijklmnopqrstuvwxyz234567","terms":"1"}"#,
+    ]);
+    for text in [String::new(), ordinary] {
+        let s = Scratch::new("marked-ordinary");
+        fs::write(s.data().join("ledger"), &text).unwrap();
+        let mut server = Server::start(&s);
+        server.signal("TERM");
+        assert!(server.wait_exit());
+        assert_eq!(fs::read_to_string(s.data().join("ledger")).unwrap(), text);
+    }
 }

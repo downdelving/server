@@ -874,3 +874,113 @@ fn an_unopened_ledger_that_is_marked_or_not_whole_is_refused() {
     fs::create_dir(d.primary()).unwrap();
     assert!(check_unopened(&d.primary()).is_err());
 }
+
+// --- A torn line is not cut if it may be a mark (RFD 0023 J1) ---------------
+
+#[test]
+fn the_known_kinds_are_record_s_kinds() {
+    // Adding a `Record` kind fails to build here until it is listed.
+    fn kind_of(r: &Record) -> &'static str {
+        match r {
+            Record::Binding { .. } => "binding",
+            Record::Acceptance { .. } => "acceptance",
+            Record::Pass { .. } => "pass",
+            Record::Revocation { .. } => "revocation",
+        }
+    }
+    let mut records = enrolment(0);
+    records.push(Record::Revocation {
+        hash_fn: PASS_HASH_FN.into(),
+        hash: format!("{:064x}", 0),
+    });
+    let mut kinds: Vec<&str> = records.iter().map(kind_of).collect();
+    for r in &records {
+        let json: serde_json::Value = serde_json::from_slice(&to_json(r)).unwrap();
+        assert_eq!(json["kind"], kind_of(r));
+    }
+    kinds.sort_unstable();
+    let mut known = KNOWN_KINDS.to_vec();
+    known.sort_unstable();
+    assert_eq!(kinds, known);
+}
+
+#[test]
+fn a_marked_ledger_with_no_final_newline_is_not_cut_away() {
+    // The adversarial review's case on #46: a marked ledger whose only entry
+    // is the genesis record, complete but for its newline in both copies.
+    // Cutting it as torn would leave an empty, unmarked ledger, and serve.
+    let marked = chained_by_hand(GENESIS, 0, &[&[GENESIS_RECORD]]);
+    let d = dir("marked-unended");
+    fs::write(d.primary(), marked[0].as_bytes()).unwrap();
+    fs::write(d.second(), marked[0].as_bytes()).unwrap();
+    let err = d.open().err().expect("a marked ledger must not open");
+    assert!(err.0.contains("does not know"), "{err}");
+    assert!(err.0.contains("stays shut"), "{err}");
+    assert!(!err.0.contains("inst-"), "{err}");
+    for copy in [d.primary(), d.second()] {
+        assert_eq!(fs::read(&copy).unwrap(), marked[0].as_bytes());
+    }
+    assert!(check_unopened(&d.primary()).is_err());
+}
+
+#[test]
+fn a_torn_line_showing_a_kind_this_server_does_not_know_is_not_cut() {
+    // After one ordinary entry, a last line torn at points that show an
+    // unknown kind, or a kind not in the form this module writes.
+    let d = dir("torn-kinds");
+    let first = written(&d, 1).remove(0);
+    let whole = fs::read(d.primary()).unwrap();
+    let marked = chained_by_hand(&first.sum, 1, &[&[GENESIS_RECORD]]).remove(0);
+    let at = marked.find(r#""kind":"#).unwrap();
+    let tails = [
+        marked.clone(),                                         // complete, no newline
+        marked[..at + 14].to_string(),                          // `"kind":"genes`
+        marked[..at + 9].to_string(),                           // `"kind":"g`
+        format!("{}\"kind\": \"genesis\"", &marked[..at]),      // a space
+        format!("{}\"kind\":\"gen\\u0065sis\"", &marked[..at]), // an escape
+        format!("{}\"kind\":\"pass\"}},{{\"kind\":\"deed\"", &marked[..at]),
+    ];
+    for tail in tails {
+        let mut bytes = whole.clone();
+        bytes.extend_from_slice(tail.as_bytes());
+        fs::write(d.primary(), &bytes).unwrap();
+        fs::write(d.second(), &whole).unwrap();
+        let err = d
+            .open()
+            .err()
+            .unwrap_or_else(|| panic!("must not cut {tail}"));
+        assert!(err.0.contains("is not cut"), "{tail}: {err}");
+        assert_eq!(fs::read(d.primary()).unwrap(), bytes, "{tail}");
+        assert_eq!(fs::read(d.second()).unwrap(), whole, "{tail}");
+    }
+    // Torn where it shows only known kinds, or none yet, it is cut as before.
+    let ordinary = line(&Entry {
+        seq: 1,
+        time: 2,
+        records: enrolment(1),
+        sum: checksum(&first.sum, 1, 2, &enrolment(1)),
+    });
+    let at = ordinary.find(r#""kind":"#).unwrap();
+    for cut in [at - 3, at + 2, at + 7, at + 10, at + 17, ordinary.len()] {
+        let mut bytes = whole.clone();
+        bytes.extend_from_slice(&ordinary.as_bytes()[..cut]);
+        fs::write(d.primary(), &bytes).unwrap();
+        fs::write(d.second(), &whole).unwrap();
+        let opened = d.open().unwrap_or_else(|e| panic!("cut at {cut}: {e}"));
+        assert_eq!(opened.entries.len(), 1);
+        drop(opened);
+        assert_eq!(fs::read(d.primary()).unwrap(), whole);
+    }
+}
+
+#[test]
+fn an_unopened_torn_ledger_says_how_to_mend_it() {
+    let d = dir("unopened-torn");
+    written(&d, 1);
+    let mut bytes = fs::read(d.primary()).unwrap();
+    bytes.extend_from_slice(br#"{"seq":1,"ti"#);
+    fs::write(d.primary(), &bytes).unwrap();
+    let err = check_unopened(&d.primary()).unwrap_err();
+    assert!(err.0.contains("torn line"), "{err}");
+    assert!(err.0.contains("ledger.second"), "{err}");
+}

@@ -79,7 +79,10 @@
 //! no reply went out, can leave only two things, and [`open`] mends just
 //! these, saying so in [`Opened::notes`]:
 //!
-//! - a last line with no newline, torn mid-write; it is cut off;
+//! - a last line with no newline, torn mid-write; it is cut off, unless it
+//!   shows a record kind this server does not know, such as RFD 0023's
+//!   `genesis`, complete but for its newline: then the ledger stays shut,
+//!   so that a marked ledger is never emptied and served (J1);
 //! - one copy one entry behind the other; the missing entry, already checked
 //!   against the chain the two copies share, is copied across. Rolling
 //!   forward is as faithful as rolling back when no reply went out, and it is
@@ -457,11 +460,18 @@ pub fn open(primary: &Path, second: &Path) -> Result<Opened, LedgerError> {
 /// 0023 J1): the marker is a kind this server does not know. It fails
 /// closed: a link, an unreadable file, an unknown kind or field, a gap, a
 /// bad checksum and a torn last line are all refused, the last although
-/// [`open`] would mend it, since nothing here may change the file.
+/// [`open`] would mend it, since nothing here may change the file; the
+/// error says how to let [`open`] mend it.
+///
+/// The file is looked at, opened and its opened handle compared with what
+/// was looked at, as [`find`] does, so a link put in its place between the
+/// two is refused, and what is read is what was checked. No lock is taken:
+/// `serve` reads the ledger nowhere else when it is not configured, so
+/// nothing may rely on this check having been made under a lock.
 pub fn check_unopened(primary: &Path) -> Result<(), LedgerError> {
     let shown = primary.display();
-    match fs::symlink_metadata(primary) {
-        Ok(m) if m.file_type().is_file() => {}
+    let looked = match fs::symlink_metadata(primary) {
+        Ok(m) if m.file_type().is_file() => m,
         Ok(_) => {
             return err(format!(
                 "{shown} is not a regular file, so it cannot be shown to be a ledger this server knows; the server stays shut"
@@ -473,12 +483,26 @@ pub fn check_unopened(primary: &Path) -> Result<(), LedgerError> {
                 "cannot inspect {shown}: {e}; the server stays shut"
             ));
         }
+    };
+    let mut file = File::open(primary)
+        .map_err(|e| LedgerError(format!("cannot open {shown}: {e}; the server stays shut")))?;
+    let opened = file.metadata().map_err(|e| {
+        LedgerError(format!(
+            "cannot inspect {shown}: {e}; the server stays shut"
+        ))
+    })?;
+    if !opened.file_type().is_file() || (opened.dev(), opened.ino()) != (looked.dev(), looked.ino())
+    {
+        return err(format!(
+            "{shown} changed while it was being opened; the server stays shut"
+        ));
     }
-    let text = fs::read(primary)
+    let mut text = Vec::new();
+    file.read_to_end(&mut text)
         .map_err(|e| LedgerError(format!("cannot read {shown}: {e}; the server stays shut")))?;
     if text.last().is_some_and(|&b| b != b'\n') {
         return err(format!(
-            "{shown} ends in a torn line; the server stays shut"
+            "{shown} ends in a torn line, as a crash during a write leaves, and no `[ledger]` setting opens it; the server stays shut. To have the torn line cut, start once with `ledger.second` set to the ledger's second copy"
         ));
     }
     parse(&text).map(drop).map_err(|why| {
@@ -627,6 +651,58 @@ fn lock(file: &File, path: &Path) -> Result<(), LedgerError> {
     })
 }
 
+/// Every record kind [`Record`] serializes to. A test checks that this
+/// matches [`Record`].
+const KNOWN_KINDS: [&str; 4] = ["binding", "acceptance", "pass", "revocation"];
+
+/// Checks a torn last line, which [`open`] would cut, for every record kind
+/// it shows, without parsing it (it is torn). Every `"kind"` key must be
+/// followed, as this module writes it, by `:"`, a value of lowercase letters
+/// and hyphens, and a closing quote, and the value must be a kind this
+/// server knows; where the line ends part way, what is there must be the
+/// start of that form and of a known kind. Anything else, an escape or a
+/// space included, is refused: the line may hold a kind this server does
+/// not know. A line torn before its first record's kind shows none and
+/// passes, as there is nothing to see.
+fn torn_kinds_known(tail: &[u8]) -> Result<(), String> {
+    const KEY: &[u8] = b"\"kind\"";
+    let mut at = 0;
+    while let Some(found) = tail[at..].windows(KEY.len()).position(|w| w == KEY) {
+        let rest = &tail[at + found + KEY.len()..];
+        if rest.len() < 2 {
+            if !b":\"".starts_with(rest) {
+                return Err("holds a record kind not in the form this server writes".into());
+            }
+            return Ok(());
+        }
+        if &rest[..2] != b":\"" {
+            return Err("holds a record kind not in the form this server writes".into());
+        }
+        let value = &rest[2..];
+        let end = value
+            .iter()
+            .position(|&b| !(b.is_ascii_lowercase() || b == b'-'));
+        match end {
+            Some(n) if value[n] == b'"' => {
+                if !KNOWN_KINDS.iter().any(|k| k.as_bytes() == &value[..n]) {
+                    return Err("holds a record kind this server does not know".into());
+                }
+                at += found + KEY.len() + 2 + n + 1;
+            }
+            Some(_) => {
+                return Err("holds a record kind not in the form this server writes".into());
+            }
+            None => {
+                if !KNOWN_KINDS.iter().any(|k| k.as_bytes().starts_with(value)) {
+                    return Err("holds a record kind this server does not know".into());
+                }
+                return Ok(());
+            }
+        }
+    }
+    Ok(())
+}
+
 /// [`open`], with or without the device check. First it looks and decides,
 /// changing nothing; only once it knows the ledger opens does it mend.
 fn open_inner(primary: &Path, second: &Path, devices: bool) -> Result<Opened, LedgerError> {
@@ -667,6 +743,18 @@ fn open_inner(primary: &Path, second: &Path, devices: bool) -> Result<Opened, Le
         _ => text(i).len(),
     };
     let keep = [keep(0), keep(1)];
+    // A torn line is cut only if it shows no kind this server does not
+    // know: a marked ledger's genesis record (RFD 0023 U2), complete but
+    // for its newline or torn part way, is refused, not cut away (J1).
+    for i in 0..2 {
+        torn_kinds_known(&text(i)[keep[i]..]).map_err(|why| {
+            LedgerError(format!(
+                "{} of the ledger, {}, ends in a torn line that {why}, so it is not cut; the server stays shut",
+                NAMES[i],
+                paths[i].display()
+            ))
+        })?;
+    }
 
     let mut entries = [Vec::new(), Vec::new()];
     for i in 0..2 {
