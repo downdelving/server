@@ -149,6 +149,7 @@ impl SqliteStore {
         };
         // Create the file owner-only before SQLite opens it; SQLite gives the
         // files it adds beside it the same mode.
+        let existed = fs::symlink_metadata(path).is_ok();
         OpenOptions::new()
             .write(true)
             .create(true)
@@ -156,6 +157,19 @@ impl SqliteStore {
             .mode(0o600)
             .open(path)
             .map_err(other)?;
+        // A new file's name is made durable in its directory, so that a
+        // power loss cannot take the whole store with it once commits to it
+        // have been answered (P20 b). SQLite does this for the write-ahead
+        // log it creates, not for the database file.
+        if !existed {
+            let dir = match path.parent() {
+                Some(d) if !d.as_os_str().is_empty() => d,
+                _ => Path::new("."),
+            };
+            fs::File::open(dir)
+                .and_then(|d| d.sync_all())
+                .map_err(other)?;
+        }
         let mut conn = Connection::open(path)?;
         conn.busy_timeout(Duration::from_millis(200))?;
         // Exclusive locking before WAL, so that no shared-memory file is used
@@ -165,6 +179,11 @@ impl SqliteStore {
         // FULL: a commit is on disk, as far as the storage honours a flush,
         // before `commit` returns (P20 b).
         conn.pragma_update(None, "synchronous", "FULL")?;
+        // On macOS a plain `fsync` leaves the write in the drive's cache;
+        // only `F_FULLFSYNC` asks the drive to flush it, and SQLite uses it
+        // only when this is on (the use log and the ledger get it from std's
+        // `sync_data` and `sync_all`). Elsewhere it does nothing (issue 4).
+        conn.pragma_update(None, "fullfsync", "ON")?;
 
         // P20 (f): "Schema changes are numbered, forward-only, and preceded
         // by a snapshot." A store that has a schema and is about to change
@@ -390,6 +409,69 @@ mod tests {
         let dir = TempDir::new("empty");
         let mut store = SqliteStore::open(&dir.0.join("live.sqlite")).unwrap();
         assert_eq!(store.load().unwrap(), LiveState::default());
+    }
+
+    /// What "durably" rests on for the store (P20 b; issue 4): a commit is
+    /// in the write-ahead log and synced before it returns (`synchronous`
+    /// FULL, 2), and on macOS synced with `F_FULLFSYNC` (`fullfsync` on).
+    #[test]
+    fn the_store_syncs_every_commit_fully() {
+        let dir = TempDir::new("durable");
+        let store = SqliteStore::open(&dir.0.join("live.sqlite")).unwrap();
+        let pragma = |name: &str| -> String {
+            store
+                .conn
+                .query_row(&format!("PRAGMA {name}"), [], |r| {
+                    r.get::<_, rusqlite::types::Value>(0)
+                })
+                .map(|v| format!("{v:?}"))
+                .unwrap()
+        };
+        assert_eq!(pragma("journal_mode"), "Text(\"wal\")");
+        assert_eq!(pragma("synchronous"), "Integer(2)");
+        assert_eq!(pragma("fullfsync"), "Integer(1)");
+        assert_eq!(pragma("locking_mode"), "Text(\"exclusive\")");
+    }
+
+    /// A commit SQLite cannot find room for fails with SQLITE_FULL, as on a
+    /// full disk, and leaves nothing of itself, in memory or on disk; the
+    /// next commit that fits goes through (issue 4). The room is cut with
+    /// `max_page_count`, which fails the commit by SQLite's own path for a
+    /// full database; a full disk was filled by hand.
+    #[test]
+    fn a_full_database_commits_nothing() {
+        let dir = TempDir::new("fulldb");
+        let path = dir.0.join("live.sqlite");
+        let mut store = SqliteStore::open(&path).unwrap();
+        let one = |clock, place: &str| Change {
+            clock,
+            positions: vec![("characters/w".into(), place.into())],
+            ..Change::default()
+        };
+        store.commit(&one(1, "areas/a/places/one")).unwrap();
+        let pages: i64 = store
+            .conn
+            .query_row("PRAGMA page_count", [], |r| r.get(0))
+            .unwrap();
+        store
+            .conn
+            .query_row(&format!("PRAGMA max_page_count = {pages}"), [], |_| Ok(()))
+            .unwrap();
+        let mut big = one(2, "areas/a/places/two");
+        for n in 0..2000 {
+            big.positions
+                .push((format!("characters/c{n:04}"), "x".repeat(64)));
+        }
+        let err = store.commit(&big).unwrap_err();
+        assert!(err.0.contains("full"), "{err}");
+        let state = store.load().unwrap();
+        assert_eq!((state.clock, state.positions.len()), (1, 1));
+        assert_eq!(state.positions["characters/w"], "areas/a/places/one");
+        store.commit(&one(3, "areas/a/places/three")).unwrap();
+        drop(store);
+        let state = SqliteStore::open(&path).unwrap().load().unwrap();
+        assert_eq!((state.clock, state.positions.len()), (3, 1));
+        assert_eq!(state.positions["characters/w"], "areas/a/places/three");
     }
 
     #[test]
