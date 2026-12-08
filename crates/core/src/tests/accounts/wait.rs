@@ -488,22 +488,38 @@ async fn poll_once<F: Future>(mut fut: std::pin::Pin<&mut F>) -> Poll<F::Output>
     std::future::poll_fn(|cx| Poll::Ready(fut.as_mut().poll(cx))).await
 }
 
+/// Polls `fut` once, here, with a waker that does nothing: for a test that
+/// must not await while it holds the loop up.
+fn poll_now<F: Future>(fut: std::pin::Pin<&mut F>) -> Poll<F::Output> {
+    fut.poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+}
+
 /// W16, and server #38's review: a door that drops a `wait` part way loses
 /// no event, even after the loop has taken them and answered, while its
 /// reply is unread; they reach the next wait, and each reaches the session
 /// once. Dropped asleep and then woken, and dropped with events already
-/// queued, after one poll and after two. Between polls another session's
-/// request is answered, so the loop has taken up whatever the wait sent.
+/// queued, with the loop's reply unread and with it read.
+///
+/// The world loop runs on its own thread, so how far one poll gets depends
+/// on how quickly the loop answers (#41). Nothing here counts polls: the
+/// unread reply is made certain by holding the loop up at a commit while the
+/// wait sends its command, and the read one by polling, a bounded number of
+/// times, until the wait is done.
 #[tokio::test]
 async fn a_wait_dropped_part_way_loses_nothing() {
     let store = SharedStore::default();
-    let (w, _t, _ticks) = begin(pool(1), &store, limits());
+    let (w, _t, _ticks) = begin(pool3(), &store, limits());
     let a = opened(&w, "acct-a").await;
     let b = opened(&w, "acct-b").await;
+    // Rook's session holds the loop up: its look commits, and so stops at
+    // the store's lock. Attached first, so Walker's session is told nothing
+    // of it.
+    let c = opened(&w, "acct-c").await;
+    assert_eq!(ask(&w, c, attach(ROOK)).await.status, Status::Done);
     assert_eq!(ask(&w, a, attach(WALKER)).await.status, Status::Done);
     let mut here = false;
     for asleep_first in [true, false] {
-        for polls in [1, 2] {
+        for read in [false, true] {
             assert!(drain(&w, a).await.is_empty());
             let (asleep_tx, mut asleep) = oneshot::channel();
             let mut fut = Box::pin(w.wait(a, Some(60), move |_| {
@@ -521,26 +537,47 @@ async fn a_wait_dropped_part_way_loses_nothing() {
                 wren_moves(&w, b, &mut here).await
             };
             let mut delivered = Vec::new();
-            for _ in 0..polls {
-                if let Poll::Ready(r) = poll_once(fut.as_mut()).await {
-                    delivered = r.unwrap().events;
-                    break;
+            if read {
+                // Each round, the loop answers a later request, so it has
+                // taken up what the wait sent; the wait reads the reply.
+                let mut rounds = 0;
+                loop {
+                    if let Poll::Ready(r) = poll_once(fut.as_mut()).await {
+                        delivered = r.unwrap().events;
+                        break;
+                    }
+                    rounds += 1;
+                    assert!(rounds < 100, "the wait never read the loop's reply");
+                    ask(&w, c, Request::Look).await;
                 }
-                // The loop takes up what the wait sent, and answers it.
-                ask(&w, b, Request::Look).await;
+                assert_eq!(lines(&delivered), expected);
+            } else {
+                // A fresh budget, so no send below is put off by tokio's.
+                tokio::task::yield_now().await;
+                let mut held = Box::pin(ask(&w, c, Request::Look));
+                {
+                    let _gate = store.state.lock().unwrap();
+                    // Rook's look is sent, and the loop stops at its commit.
+                    assert!(poll_now(held.as_mut()).is_pending());
+                    // The wait's command is sent behind it, so no reply can
+                    // have come.
+                    assert!(poll_now(fut.as_mut()).is_pending());
+                }
+                held.await;
+                // The channel is first in, first out: this is answered only
+                // once the loop has taken up the wait's command and answered.
+                ask(&w, c, Request::Look).await;
             }
-            // One poll leaves it awaiting the loop's reply; a second reads it.
-            assert_eq!(delivered.is_empty(), polls == 1);
             drop(fut);
             let after = drain(&w, a).await;
             assert_eq!(
                 (lines(&delivered), lines(&after)),
-                if delivered.is_empty() {
-                    (String::new(), expected.to_string())
-                } else {
+                if read {
                     (expected.to_string(), String::new())
+                } else {
+                    (String::new(), expected.to_string())
                 },
-                "asleep first: {asleep_first}, polls: {polls}"
+                "asleep first: {asleep_first}, read: {read}"
             );
         }
     }
