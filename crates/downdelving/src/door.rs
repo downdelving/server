@@ -1007,7 +1007,10 @@ pub(crate) mod tests {
 
     /// The disk is full when the world commits: each call is recorded,
     /// fails, nothing changes, and its `failed` outcome says why. The door
-    /// stays open, since the log can still be written.
+    /// stays open, since the log can still be written. The store here is a
+    /// stub, [`FullStore`], returning its own "database or disk is full"
+    /// text; the real SQLITE_FULL path is covered by the store's
+    /// `a_full_database_commits_nothing` and by the run by hand (issue 4).
     #[tokio::test]
     async fn a_full_disk_at_the_commit() {
         let f = on_a_full_disk("fullcommit", None, true).await;

@@ -278,6 +278,22 @@ fn snapshot_before_migrating(
             copy.display()
         ))
     })?;
+    // The copy, and its name in the directory, are made durable before the
+    // migration changes the store (P20 b, f; issue 4).
+    let dir = match copy.parent() {
+        Some(d) if !d.as_os_str().is_empty() => d,
+        _ => Path::new("."),
+    };
+    fs::File::open(&copy)
+        .and_then(|f| f.sync_all())
+        .and_then(|()| fs::File::open(dir))
+        .and_then(|d| d.sync_all())
+        .map_err(|e| {
+            fail(format!(
+                "its copy {} could not be synced: {e}",
+                copy.display()
+            ))
+        })?;
     Ok(())
 }
 
