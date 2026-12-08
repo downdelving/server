@@ -529,8 +529,13 @@ async fn a_wait_dropped_part_way_loses_nothing() {
                 // The loop takes up what the wait sent, and answers it.
                 ask(&w, b, Request::Look).await;
             }
-            // One poll leaves it awaiting the loop's reply; a second reads it.
-            assert_eq!(delivered.is_empty(), polls == 1);
+            // One poll mostly leaves it awaiting the loop's reply, but the
+            // loop's thread may answer before that poll looks, as it once
+            // did on a loaded CI runner (server #44): so only the second
+            // poll's reading is asserted. What follows holds either way.
+            if polls == 2 {
+                assert!(!delivered.is_empty());
+            }
             drop(fut);
             let after = drain(&w, a).await;
             assert_eq!(
