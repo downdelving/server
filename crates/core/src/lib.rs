@@ -14,6 +14,13 @@
 //! attaches it to the one played character, since there are no accounts),
 //! `look`, `go`, and close. Several sessions may be attached to the same
 //! character at once; their commands are applied in the order they arrive.
+//!
+//! For the front doors of RFD 0012, which nothing serves yet, the crate also
+//! holds the one table of commands ([`table`], W10) and the events a session
+//! is shown, with the one text renderer ([`event`], W13, W14).
+
+pub mod event;
+pub mod table;
 
 use std::collections::BTreeMap;
 use std::fmt;
