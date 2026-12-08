@@ -964,3 +964,523 @@ fn a_project_account_s_debug_shows_its_identifier_and_label_only() {
     assert!(!shown.contains(&instance), "{shown}");
     assert!(!shown.contains("acct-"), "{shown}");
 }
+
+// --- RFD 0023: declared passes settled at start ----------------------------------
+
+const NOW: u64 = 100_000;
+const LIFE: u64 = 24 * 60 * 60;
+
+/// A marked ledger with accounts `a` and `b`, made at 1_000; its instance
+/// identifier and the two account identifiers.
+fn marked(d: &Dir) -> (String, String, String) {
+    let mut e = d.start();
+    let instance = e.mark(1_000).unwrap();
+    let ids = e.create_project_accounts(1_001, &["a", "b"], "1").unwrap();
+    (instance, ids[0].clone(), ids[1].clone())
+}
+
+fn declare(label: &str, n: u32, genesis: &str, not_after: u64) -> DeclaredPass {
+    DeclaredPass {
+        label: label.into(),
+        hash: hash(n),
+        genesis: genesis.into(),
+        not_after,
+    }
+}
+
+/// The ledger's bytes in both copies, to show a refusal changed nothing.
+fn bytes(d: &Dir) -> (Vec<u8>, Vec<u8>) {
+    (
+        fs::read(d.0.join("data/ledger")).unwrap(),
+        fs::read(d.0.join("second/ledger")).unwrap(),
+    )
+}
+
+fn live_account(e: &Enrolment, n: u32, now: u64) -> Option<String> {
+    match e.lookup(&pass(n), now) {
+        crate::passes::Lookup::Live(p) => Some(p.account),
+        crate::passes::Lookup::Refused(_) => None,
+    }
+}
+
+#[test]
+fn the_project_pass_lifetime_is_a_day() {
+    assert_eq!(PROJECT_PASS_LIFETIME, 24 * 60 * 60);
+}
+
+#[test]
+fn a_declared_pass_is_issued_once_with_the_account_s_terms() {
+    let d = dir("settle-issue");
+    let (g, a, b) = marked(&d);
+    let mut e = d.start();
+    let settled = e
+        .settle_project_passes(
+            NOW,
+            &[
+                declare("a", 1, &g, NOW + LIFE),
+                declare("b", 2, &g, NOW + 11 * 3_600),
+            ],
+        )
+        .unwrap();
+    assert_eq!(settled.issued, vec![a.clone(), b.clone()]);
+    assert_eq!(settled.revoked, 0);
+    let entries = d.entries();
+    assert_eq!(entries.len(), 4, "one entry per account");
+    assert_eq!(entries[2].time, NOW);
+    assert_eq!(
+        entries[2].records,
+        vec![Record::Pass {
+            account: a.clone(),
+            hash_fn: "sha-256".into(),
+            hash: hash(1),
+            terms: "1".into(),
+            expires: NOW + LIFE,
+        }]
+    );
+    assert_eq!(
+        entries[3].records,
+        vec![Record::Pass {
+            account: b.clone(),
+            hash_fn: "sha-256".into(),
+            hash: hash(2),
+            terms: "1".into(),
+            expires: NOW + 11 * 3_600,
+        }]
+    );
+    assert_eq!(live_account(&e, 1, NOW + 1), Some(a.clone()));
+    assert_eq!(live_account(&e, 2, NOW + 1), Some(b));
+    // Ten hours later, the same declarations write nothing.
+    drop(e);
+    let mut e = d.start();
+    let later = NOW + 10 * 3_600;
+    let settled = e
+        .settle_project_passes(
+            later,
+            &[
+                declare("a", 1, &g, NOW + LIFE),
+                declare("b", 2, &g, NOW + 11 * 3_600),
+            ],
+        )
+        .unwrap();
+    assert_eq!(settled, Settled::default());
+    assert_eq!(d.entries().len(), 4);
+    assert_eq!(live_account(&e, 1, later), Some(a));
+}
+
+#[test]
+fn the_expiry_is_capped_by_the_server_s_clock() {
+    // U3 step 2, ruling 5: refused more than a day ahead, refused at or
+    // before now, and capped at the earlier of `not_after` and a day on.
+    for (not_after, expires) in [
+        (NOW + LIFE, Some(NOW + LIFE)),
+        (NOW + LIFE - 1, Some(NOW + LIFE - 1)),
+        (NOW + 3_600, Some(NOW + 3_600)),
+        (NOW + 1, Some(NOW + 1)),
+        (NOW + LIFE + 1, None),
+        (NOW + LIFE + 120, None),
+        (u64::MAX, None),
+        (NOW, None),
+        (NOW - 1, None),
+        (0, None),
+    ] {
+        let d = dir("settle-cap");
+        let (g, a, _) = marked(&d);
+        let mut e = d.start();
+        let before = bytes(&d);
+        let got = e.settle_project_passes(NOW, &[declare("a", 1, &g, not_after)]);
+        match expires {
+            Some(expires) => {
+                got.unwrap();
+                assert_eq!(
+                    d.entries()[2].records[0],
+                    Record::Pass {
+                        account: a,
+                        hash_fn: "sha-256".into(),
+                        hash: hash(1),
+                        terms: "1".into(),
+                        expires,
+                    },
+                    "{not_after}"
+                );
+            }
+            None => {
+                let err = got.expect_err("refused");
+                let want = if not_after > NOW {
+                    ProjectPassError::TooLong { label: "a".into() }
+                } else {
+                    ProjectPassError::Expired { label: "a".into() }
+                };
+                assert_eq!(err, want, "{not_after}");
+                assert_eq!(bytes(&d), before);
+            }
+        }
+    }
+}
+
+#[test]
+fn the_cap_holds_at_the_end_of_the_clock() {
+    // `now + LIFETIME` saturates instead of wrapping.
+    let d = dir("settle-max");
+    let (g, _, _) = marked(&d);
+    let mut e = d.start();
+    e.settle_project_passes(u64::MAX - 10, &[declare("a", 1, &g, u64::MAX)])
+        .unwrap();
+    assert!(matches!(
+        &d.entries()[2].records[0],
+        Record::Pass { expires, .. } if *expires == u64::MAX
+    ));
+}
+
+#[test]
+fn each_refusal_writes_nothing_even_for_good_declarations() {
+    // Every declaration is checked before anything is written: a good one
+    // for `a` beside a bad one for `b` is not issued either.
+    let d = dir("settle-refusals");
+    let (g, _, _) = marked(&d);
+    // A pass of `a`'s, to be revoked, and so refused when declared again.
+    {
+        let mut e = d.start();
+        e.settle_project_passes(NOW, &[declare("a", 7, &g, NOW + 60)])
+            .unwrap();
+        e.revoke_pass(NOW + 1, &hash(7)).unwrap();
+    }
+    let good = declare("a", 1, &g, NOW + 3_600);
+    let other_instance = "inst-zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz";
+    let cases: Vec<(Vec<DeclaredPass>, ProjectPassError)> = vec![
+        (
+            vec![good.clone(), declare("b", 7, &g, NOW + 60)],
+            ProjectPassError::Revoked { label: "b".into() },
+        ),
+        (
+            vec![good.clone(), declare("b", 2, other_instance, NOW + 60)],
+            ProjectPassError::ForeignGenesis { label: "b".into() },
+        ),
+        (
+            vec![good.clone(), declare("b", 2, &g, NOW)],
+            ProjectPassError::Expired { label: "b".into() },
+        ),
+        (
+            vec![good.clone(), declare("b", 2, &g, NOW + 2 + LIFE + 1)],
+            ProjectPassError::TooLong { label: "b".into() },
+        ),
+        (
+            vec![good.clone(), declare("c", 2, &g, NOW + 60)],
+            ProjectPassError::NotAProjectAccount { label: "c".into() },
+        ),
+        (
+            vec![good.clone(), declare("a", 2, &g, NOW + 60)],
+            ProjectPassError::Repeated,
+        ),
+        (
+            vec![good.clone(), declare("b", 1, &g, NOW + 60)],
+            ProjectPassError::Repeated,
+        ),
+        (
+            vec![
+                good.clone(),
+                DeclaredPass {
+                    hash: hash(2).to_uppercase(),
+                    ..declare("b", 2, &g, NOW + 60)
+                },
+            ],
+            ProjectPassError::Invalid { label: "b".into() },
+        ),
+    ];
+    for (declared, want) in cases {
+        let before = bytes(&d);
+        let mut e = d.start();
+        let err = e.settle_project_passes(NOW + 2, &declared).unwrap_err();
+        assert_eq!(err, want);
+        assert_eq!(bytes(&d), before, "{want:?}");
+        assert_eq!(live_account(&e, 1, NOW + 3), None);
+        let shown = format!("{err} {err:?}");
+        for n in 0..10 {
+            assert!(!shown.contains(&hash(n)), "{shown}");
+            assert!(!shown.contains(&hash(n).to_uppercase()), "{shown}");
+        }
+        assert!(!shown.contains(&g), "{shown}");
+    }
+}
+
+#[test]
+fn another_account_s_hash_is_refused() {
+    let d = dir("settle-known");
+    let (g, _, _) = marked(&d);
+    let mut e = d.start();
+    e.settle_project_passes(NOW, &[declare("a", 1, &g, NOW + 60)])
+        .unwrap();
+    // `a` drops it, and `b` declares it.
+    let before = bytes(&d);
+    let err = e
+        .settle_project_passes(NOW + 1, &[declare("b", 1, &g, NOW + 60)])
+        .unwrap_err();
+    assert_eq!(err, ProjectPassError::Known { label: "b".into() });
+    assert_eq!(bytes(&d), before);
+}
+
+#[test]
+fn a_label_not_in_its_form_is_not_echoed() {
+    // A label is shown only in its form: a hash pasted into the label's
+    // place, or a look-alike, does not reach an error.
+    let d = dir("settle-label");
+    let (g, _, _) = marked(&d);
+    let mut e = d.start();
+    for label in [hash(3), "а".to_string(), "Walker".to_string()] {
+        let err = e
+            .settle_project_passes(
+                NOW,
+                &[DeclaredPass {
+                    label: label.clone(),
+                    ..declare("a", 1, &g, NOW + 60)
+                }],
+            )
+            .unwrap_err();
+        assert!(
+            matches!(err, ProjectPassError::NotAProjectAccount { .. }),
+            "{err:?}"
+        );
+        let shown = format!("{err} {err:?}");
+        assert!(!shown.contains(&label), "{shown}");
+        assert!(shown.contains("not in its form"), "{shown}");
+    }
+    assert_eq!(d.entries().len(), 2);
+}
+
+#[test]
+fn settling_an_unmarked_ledger_is_refused() {
+    let d = dir("settle-unmarked");
+    let mut e = d.start();
+    assert_eq!(
+        e.settle_project_passes(NOW, &[]),
+        Err(ProjectPassError::NotMarked)
+    );
+    assert!(d.entries().is_empty());
+}
+
+#[test]
+fn rotation_issues_the_new_pass_and_revokes_the_old_in_one_entry() {
+    let d = dir("settle-rotate");
+    let (g, a, _) = marked(&d);
+    let mut e = d.start();
+    e.settle_project_passes(NOW, &[declare("a", 1, &g, NOW + 3_600)])
+        .unwrap();
+    drop(e);
+    let mut e = d.start();
+    let settled = e
+        .settle_project_passes(NOW + 60, &[declare("a", 2, &g, NOW + 7_200)])
+        .unwrap();
+    assert_eq!(settled.issued, vec![a.clone()]);
+    assert_eq!(settled.revoked, 1);
+    let entries = d.entries();
+    assert_eq!(entries.len(), 4);
+    assert_eq!(
+        entries[3].records,
+        vec![
+            Record::Pass {
+                account: a.clone(),
+                hash_fn: "sha-256".into(),
+                hash: hash(2),
+                terms: "1".into(),
+                expires: NOW + 7_200,
+            },
+            Record::Revocation {
+                hash_fn: "sha-256".into(),
+                hash: hash(1),
+            },
+        ]
+    );
+    assert_eq!(live_account(&e, 1, NOW + 61), None);
+    assert_eq!(live_account(&e, 2, NOW + 61), Some(a.clone()));
+    // And after a restart.
+    drop(e);
+    let e = d.start();
+    assert_eq!(live_account(&e, 1, NOW + 61), None);
+    assert_eq!(live_account(&e, 2, NOW + 61), Some(a));
+}
+
+#[test]
+fn a_removed_declaration_revokes_the_live_pass() {
+    // U4 and ruling 10: removing the account's declaration revokes its
+    // pass at the next start. The other account's stays.
+    let d = dir("settle-remove");
+    let (g, _, b) = marked(&d);
+    let mut e = d.start();
+    e.settle_project_passes(
+        NOW,
+        &[
+            declare("a", 1, &g, NOW + 3_600),
+            declare("b", 2, &g, NOW + 3_600),
+        ],
+    )
+    .unwrap();
+    drop(e);
+    let mut e = d.start();
+    let settled = e
+        .settle_project_passes(NOW + 60, &[declare("b", 2, &g, NOW + 3_600)])
+        .unwrap();
+    assert_eq!(settled.issued, Vec::<String>::new());
+    assert_eq!(settled.revoked, 1);
+    assert_eq!(
+        d.entries()[4].records,
+        vec![Record::Revocation {
+            hash_fn: "sha-256".into(),
+            hash: hash(1),
+        }]
+    );
+    assert_eq!(live_account(&e, 1, NOW + 61), None);
+    assert_eq!(live_account(&e, 2, NOW + 61), Some(b));
+    // Nothing more to revoke the next time.
+    drop(e);
+    let mut e = d.start();
+    assert_eq!(
+        e.settle_project_passes(NOW + 120, &[declare("b", 2, &g, NOW + 3_600)])
+            .unwrap(),
+        Settled::default()
+    );
+    assert_eq!(d.entries().len(), 5);
+}
+
+#[test]
+fn a_pass_revoked_at_the_door_keeps_the_next_start_shut_until_replaced() {
+    // W12 revokes a pass found in the clear; the declaration then names a
+    // revoked hash, and the start is refused until it is rotated or removed.
+    let d = dir("settle-w12");
+    let (g, a, _) = marked(&d);
+    let mut e = d.start();
+    e.settle_project_passes(NOW, &[declare("a", 1, &g, NOW + 3_600)])
+        .unwrap();
+    e.revoke_pass(NOW + 10, &hash(1)).unwrap();
+    drop(e);
+    let before = bytes(&d);
+    let mut e = d.start();
+    assert_eq!(
+        e.settle_project_passes(NOW + 60, &[declare("a", 1, &g, NOW + 3_600)]),
+        Err(ProjectPassError::Revoked { label: "a".into() })
+    );
+    assert_eq!(bytes(&d), before);
+    // Removed: the start goes on, with nothing to revoke.
+    assert_eq!(
+        e.settle_project_passes(NOW + 60, &[]).unwrap(),
+        Settled::default()
+    );
+    // Rotated: the new pass is issued.
+    let settled = e
+        .settle_project_passes(NOW + 60, &[declare("a", 2, &g, NOW + 3_600)])
+        .unwrap();
+    assert_eq!(settled.issued, vec![a.clone()]);
+    assert_eq!(settled.revoked, 0);
+    assert_eq!(live_account(&e, 2, NOW + 61), Some(a));
+}
+
+#[test]
+fn a_revocation_held_in_memory_refuses_its_hash_too() {
+    let d = dir("settle-held");
+    let (g, _, _) = marked(&d);
+    let mut e = d.start();
+    e.settle_project_passes(NOW, &[declare("a", 1, &g, NOW + 3_600)])
+        .unwrap();
+    e.ledger.set_sink(1, Box::new(Failing));
+    assert!(e.revoke_pass(NOW + 10, &hash(1)).is_err());
+    assert_eq!(
+        e.settle_project_passes(NOW + 20, &[declare("a", 1, &g, NOW + 3_600)]),
+        Err(ProjectPassError::Revoked { label: "a".into() })
+    );
+}
+
+#[test]
+fn a_pass_already_expired_in_the_ledger_is_refused() {
+    // Its `not_after` was moved later after issue; the record's expiry
+    // stands, and the start says the pass is dead instead of serving it.
+    let d = dir("settle-dead");
+    let (g, _, _) = marked(&d);
+    let mut e = d.start();
+    e.settle_project_passes(NOW, &[declare("a", 1, &g, NOW + 60)])
+        .unwrap();
+    assert_eq!(
+        e.settle_project_passes(NOW + 60, &[declare("a", 1, &g, NOW + 3_600)]),
+        Err(ProjectPassError::Expired { label: "a".into() })
+    );
+}
+
+#[test]
+fn an_account_never_holds_two_live_passes() {
+    // U3.3, across issue, rotation, a restart and a repeat.
+    let d = dir("settle-one");
+    let (g, a, b) = marked(&d);
+    let mut e = d.start();
+    let mut now = NOW;
+    for n in [1, 2, 2, 3, 4] {
+        if n == 3 {
+            drop(e);
+            e = d.start();
+        }
+        e.settle_project_passes(
+            now,
+            &[
+                declare("a", n, &g, now + 3_600),
+                declare("b", n + 10, &g, now + 3_600),
+            ],
+        )
+        .unwrap();
+        for account in [&a, &b] {
+            let live = (0..20)
+                .filter(|&k| live_account(&e, k, now).as_ref() == Some(account))
+                .count();
+            assert_eq!(live, 1, "{n}");
+        }
+        now += 60;
+    }
+}
+
+#[test]
+fn a_ledger_refusing_part_way_says_so() {
+    let d = dir("settle-part");
+    let (g, _, _) = marked(&d);
+    let mut e = d.start();
+    e.settle_project_passes(NOW, &[declare("b", 2, &g, NOW + 3_600)])
+        .unwrap();
+    // `a`'s entry is written; then the ledger refuses `b`'s revocation.
+    struct OneMore(Option<fs::File>);
+    impl Sink for OneMore {
+        fn append(&mut self, line: &[u8]) -> io::Result<()> {
+            match self.0.take() {
+                Some(mut f) => Sink::append(&mut f, line),
+                None => Err(io::Error::other("device gone")),
+            }
+        }
+        fn truncate(&mut self, _len: u64) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let second = fs::OpenOptions::new()
+        .append(true)
+        .open(d.0.join("second/ledger"))
+        .unwrap();
+    e.ledger.set_sink(1, Box::new(OneMore(Some(second))));
+    let err = e
+        .settle_project_passes(NOW + 60, &[declare("a", 1, &g, NOW + 3_600)])
+        .unwrap_err();
+    assert!(matches!(err, ProjectPassError::Ledger(_)), "{err:?}");
+    let shown = err.to_string();
+    assert!(shown.contains("1 of 2"), "{shown}");
+    assert!(shown.contains("stays shut"), "{shown}");
+    for n in [1, 2] {
+        assert!(!shown.contains(&hash(n)), "{shown}");
+    }
+    // `b`'s revocation is held in memory meanwhile.
+    assert_eq!(live_account(&e, 2, NOW + 61), None);
+}
+
+#[test]
+fn declared_passes_and_their_errors_show_no_hash() {
+    let p = declare("a", 1, INSTANCE, NOW + 60);
+    let shown = format!("{p:?}");
+    assert!(shown.contains("\"a\""), "{shown}");
+    assert!(!shown.contains(&hash(1)), "{shown}");
+    assert!(!shown.contains(INSTANCE), "{shown}");
+    let settled = Settled {
+        issued: vec![ACCT_A.into()],
+        revoked: 1,
+    };
+    holds_no_did_or_hash(&format!("{settled:?}"));
+}

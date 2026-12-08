@@ -88,6 +88,27 @@
 //! Z2). Whether to start on a marked or unmarked ledger is `serve`'s to
 //! decide, from [`Enrolment::instance`].
 //!
+//! *Project passes* (RFD 0023 U3 step 2 and 3, U4; J3). A test instance's
+//! configuration declares, for each project account it gives a pass, the
+//! pass's hash, the genesis identifier and a `not_after` time, naming the
+//! account by its label. At every start [`Enrolment::settle_project_passes`]
+//! takes the declarations and checks every one before it writes anything,
+//! by the server's own clock (M14; controller's ruling 5). It refuses, so
+//! that the server stays shut, a declaration whose hash is revoked, in the
+//! ledger or in memory; whose `not_after` is at or before now, or more
+//! than [`PROJECT_PASS_LIFETIME`] after it; whose genesis is not this
+//! ledger's; whose label names no project account; which shares an
+//! account or hash with another; whose hash is another account's pass; or
+//! whose pass is already issued and has expired. Then, for each project
+//! account in ledger order, one entry: a hash seen for the first time is
+//! issued, expiring at the earlier of `not_after` and a day on, a second,
+//! independent cap; and every other pass of the account not yet revoked is
+//! revoked, so that an account holds at most one live pass (U3.3). An
+//! account with no declaration has every pass revoked (U4: removing the
+//! hash and restarting revokes; ruling 10). A hash already issued to its
+//! own account writes nothing. The pass record carries the terms version
+//! the account was created with.
+//!
 //! No error or `Debug` here holds a DID or a hash. Account identifiers
 //! appear in answers and in the interface's log (M7, M11).
 
@@ -102,7 +123,7 @@ use crate::ledger::{
     ANCHOR_LOCAL, Entry, FOR_PROJECT_SESSIONS, Ledger, LedgerError, PASS_HASH_FN, Record,
     TEST_INSTANCE_MARK,
 };
-use crate::passes::{Lookup, PassTable, Revoked};
+use crate::passes::{Lookup, PassTable, Refusal, Revoked};
 
 /// How long a pass lives: 30 days, RFD 0008 I4's guess, which M14 keeps.
 pub const PASS_LIFETIME: u64 = 30 * 24 * 60 * 60;
@@ -183,6 +204,139 @@ pub fn is_label(label: &str) -> bool {
         && label
             .bytes()
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+}
+
+/// How long a project pass lives at most: a day (RFD 0023 U3), fixed in
+/// reviewed code. The server caps every declared pass's expiry at this
+/// after its own now, whatever the configuration says.
+pub const PROJECT_PASS_LIFETIME: u64 = 24 * 60 * 60;
+
+/// A project pass as a test instance's configuration declares it (RFD 0023
+/// U3 step 1). Its `Debug` shows the label and `not_after`, never the hash
+/// or the genesis identifier.
+#[derive(Clone, PartialEq, Eq)]
+pub struct DeclaredPass {
+    /// The label of the project account it is for.
+    pub label: String,
+    /// The pass's SHA-256, in lowercase hex.
+    pub hash: String,
+    /// The instance identifier of the genesis it was made for.
+    pub genesis: String,
+    /// The latest expiry asked for, in seconds since the Unix epoch.
+    pub not_after: u64,
+}
+
+impl fmt::Debug for DeclaredPass {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DeclaredPass")
+            .field("label", &shown_label(&self.label))
+            .field("not_after", &self.not_after)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A label as an error or `Debug` may show it: only in its form, so that a
+/// hash or anything else put in its place never reaches a log.
+fn shown_label(label: &str) -> String {
+    if is_label(label) {
+        label.to_string()
+    } else {
+        "(a label not in its form)".to_string()
+    }
+}
+
+/// Why declared passes were refused, so that the server does not start.
+/// Names a declaration by its label at most, and only a label in its form;
+/// never a hash or pass.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ProjectPassError {
+    /// The ledger is not a test instance's.
+    NotMarked,
+    /// The label names no project account of this ledger.
+    NotAProjectAccount { label: String },
+    /// The hash is not a SHA-256 in lowercase hex.
+    Invalid { label: String },
+    /// Two declarations share an account or a hash.
+    Repeated,
+    /// The declaration was made for another instance's genesis: a copied
+    /// configuration (U4).
+    ForeignGenesis { label: String },
+    /// Its `not_after` is at or before now, or its pass, already issued,
+    /// has expired.
+    Expired { label: String },
+    /// Its `not_after` is more than [`PROJECT_PASS_LIFETIME`] after now.
+    TooLong { label: String },
+    /// The hash is revoked, in the ledger or in memory.
+    Revoked { label: String },
+    /// The hash is already another account's pass.
+    Known { label: String },
+    /// The ledger refused an entry; the error says how many were written.
+    Ledger(LedgerError),
+}
+
+impl ProjectPassError {
+    fn label(&self) -> Option<&str> {
+        match self {
+            ProjectPassError::NotAProjectAccount { label }
+            | ProjectPassError::Invalid { label }
+            | ProjectPassError::ForeignGenesis { label }
+            | ProjectPassError::Expired { label }
+            | ProjectPassError::TooLong { label }
+            | ProjectPassError::Revoked { label }
+            | ProjectPassError::Known { label } => Some(label),
+            ProjectPassError::NotMarked
+            | ProjectPassError::Repeated
+            | ProjectPassError::Ledger(_) => None,
+        }
+    }
+}
+
+impl fmt::Display for ProjectPassError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(label) = self.label() {
+            write!(f, "the pass declared for project account {label} ")?;
+        }
+        match self {
+            ProjectPassError::NotMarked => {
+                f.write_str("project passes are declared, but this ledger is not a test instance's")
+            }
+            ProjectPassError::NotAProjectAccount { .. } => {
+                f.write_str("names no project account of this test instance")
+            }
+            ProjectPassError::Invalid { .. } => {
+                f.write_str("has a hash that is not a SHA-256 in lowercase hex")
+            }
+            ProjectPassError::Repeated => {
+                f.write_str("two declared passes share an account or a hash")
+            }
+            ProjectPassError::ForeignGenesis { .. } => f.write_str(
+                "was made for another instance's genesis; a copied configuration is refused",
+            ),
+            ProjectPassError::Expired { .. } => {
+                f.write_str("has expired, or its not_after is not after now by this server's clock")
+            }
+            ProjectPassError::TooLong { .. } => {
+                f.write_str("has a not_after more than 24 hours after now by this server's clock")
+            }
+            ProjectPassError::Revoked { .. } => {
+                f.write_str("is revoked; make a new one, or remove the declaration")
+            }
+            ProjectPassError::Known { .. } => f.write_str("is already another account's pass"),
+            ProjectPassError::Ledger(e) => e.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for ProjectPassError {}
+
+/// What settling the declared passes wrote. Its `Debug` shows account
+/// identifiers and a count only.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Settled {
+    /// The accounts given a new pass, in ledger order.
+    pub issued: Vec<String>,
+    /// How many passes were revoked.
+    pub revoked: usize,
 }
 
 /// Whether `did` is a `did:plc` in its one form (RFD 0008 I2).
@@ -567,6 +721,136 @@ impl Enrolment {
             }
         }
         Ok(())
+    }
+
+    /// RFD 0023 U3 step 2 and 3, U4: settles the declared project passes
+    /// at `now`, by the server's clock, at start, before anything listens.
+    /// Checks every declaration first and writes nothing if any fails; then
+    /// writes one entry per project account that needs one, in ledger order
+    /// (see the module's documentation).
+    ///
+    /// If the ledger refuses an entry partway, the entries before it stay
+    /// written, the error says how many, and the server does not start; any
+    /// revocation in the refused entry is held in memory meanwhile. The
+    /// next start settles again from what was written, so it repeats
+    /// nothing already done.
+    pub fn settle_project_passes(
+        &mut self,
+        now: u64,
+        declared: &[DeclaredPass],
+    ) -> Result<Settled, ProjectPassError> {
+        let Some(instance) = self.instance.clone() else {
+            return Err(ProjectPassError::NotMarked);
+        };
+        let latest = now.saturating_add(PROJECT_PASS_LIFETIME);
+        // --- Check every declaration. ---
+        let mut labels = HashSet::new();
+        let mut hashes = HashSet::new();
+        // For each account index, its declaration and whether it is new.
+        let mut wanted: Vec<Option<(&DeclaredPass, bool)>> = vec![None; self.project.len()];
+        for d in declared {
+            let label = || shown_label(&d.label);
+            let Some(at) = self.project.iter().position(|p| p.label == d.label) else {
+                return Err(ProjectPassError::NotAProjectAccount { label: label() });
+            };
+            if !is_pass_hash(&d.hash) {
+                return Err(ProjectPassError::Invalid { label: label() });
+            }
+            if !labels.insert(&d.label) || !hashes.insert(&d.hash) {
+                return Err(ProjectPassError::Repeated);
+            }
+            if d.genesis != instance {
+                return Err(ProjectPassError::ForeignGenesis { label: label() });
+            }
+            if d.not_after <= now {
+                return Err(ProjectPassError::Expired { label: label() });
+            }
+            if d.not_after > latest {
+                return Err(ProjectPassError::TooLong { label: label() });
+            }
+            let account = &self.project[at].account;
+            let new = match self.passes.lookup_hash(&d.hash, now) {
+                Lookup::Refused(Refusal::Revoked) => {
+                    return Err(ProjectPassError::Revoked { label: label() });
+                }
+                Lookup::Refused(Refusal::Unknown) => true,
+                _ if self.passes.account_of(&d.hash) != Some(account.as_str()) => {
+                    return Err(ProjectPassError::Known { label: label() });
+                }
+                Lookup::Refused(Refusal::Expired) => {
+                    return Err(ProjectPassError::Expired { label: label() });
+                }
+                Lookup::Live(_) => false,
+            };
+            wanted[at] = Some((d, new));
+        }
+        // --- Write, one entry per account. ---
+        let mut plans: Vec<Vec<Record>> = Vec::new();
+        let mut issued_by: Vec<Option<String>> = Vec::new();
+        for (p, want) in self.project.iter().zip(&wanted) {
+            let mut records = Vec::new();
+            let keep = match want {
+                Some((d, true)) => {
+                    records.push(Record::Pass {
+                        account: p.account.clone(),
+                        hash_fn: PASS_HASH_FN.to_string(),
+                        hash: d.hash.clone(),
+                        terms: p.terms.clone(),
+                        expires: d.not_after.min(latest),
+                    });
+                    Some(d.hash.as_str())
+                }
+                Some((d, false)) => Some(d.hash.as_str()),
+                None => None,
+            };
+            let mut others: Vec<&str> = self
+                .passes
+                .hashes_of(&p.account)
+                .into_iter()
+                .filter(|h| Some(*h) != keep && !self.passes.revoked_in_ledger(h))
+                .collect();
+            others.sort_unstable();
+            records.extend(others.into_iter().map(|h| Record::Revocation {
+                hash_fn: PASS_HASH_FN.to_string(),
+                hash: h.to_string(),
+            }));
+            if !records.is_empty() {
+                issued_by.push(matches!(want, Some((_, true))).then(|| p.account.clone()));
+                plans.push(records);
+            }
+        }
+        let total = plans.len();
+        let mut settled = Settled::default();
+        for (done, (records, issued)) in plans.into_iter().zip(issued_by).enumerate() {
+            let revoking: Vec<String> = records
+                .iter()
+                .filter_map(|r| match r {
+                    Record::Revocation { hash, .. } => Some(hash.clone()),
+                    _ => None,
+                })
+                .collect();
+            match self.ledger.append(now, records) {
+                Ok(entry) => {
+                    // Checked above as the table and replay check it.
+                    self.passes
+                        .apply(&entry)
+                        .map_err(ProjectPassError::Ledger)?;
+                    self.apply_project(&entry)
+                        .map_err(ProjectPassError::Ledger)?;
+                    settled.issued.extend(issued);
+                    settled.revoked += revoking.len();
+                }
+                Err(LedgerError(why)) => {
+                    for hash in &revoking {
+                        self.passes.hold(hash);
+                    }
+                    return Err(ProjectPassError::Ledger(LedgerError(format!(
+                        "the ledger refused the project passes' entry after {done} of {total} were written ({why}); the server stays shut, and the next start settles the passes again"
+                    ))));
+                }
+            }
+        }
+        Ok(settled)
     }
 
     /// `admit` (M11): enrols `did`, at `now` by the server's clock, with a
