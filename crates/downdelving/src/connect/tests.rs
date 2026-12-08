@@ -47,7 +47,7 @@ impl Drop for Dir {
 
 fn read(path: &Path) -> Result<Vec<u8>, String> {
     let mut pass = Pass::new();
-    pass.read(path).map(|()| pass.bytes().to_vec())
+    pass.read(path).map(|_| pass.bytes().to_vec())
 }
 
 #[test]
@@ -228,7 +228,7 @@ fn a_refused_pass_is_answered_per_request_and_not_presented_again() {
     assert!(!message.contains("0000001"), "{message}");
 
     // The same pass is not presented again: the socket is not even dialled.
-    let nowhere = d.0.join("no.sock");
+    let nowhere = door_dirs(&d).join("mcp.sock");
     match target.open(&nowhere) {
         Err(Unopened::Pass(m)) => assert!(m.contains("does not present it again"), "{m}"),
         _ => panic!("the refused pass was presented again"),
@@ -252,4 +252,85 @@ fn the_milestone_door_relays_every_line_as_it_is() {
     };
     let line = front::REFUSED.trim_end().to_string();
     assert_eq!(target.answer(&c, json!(1), line.clone()), (line, true));
+}
+
+/// `<d>/data/mcp`, both 0700, as the server makes them; returns `mcp`.
+fn door_dirs(d: &Dir) -> PathBuf {
+    let mcp = d.0.join("data/mcp");
+    fs::create_dir_all(&mcp).unwrap();
+    for p in [d.0.join("data"), mcp.clone()] {
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    mcp
+}
+
+/// Opens the front door at `socket` with the pass in `file`.
+fn open_front(file: &Path, socket: &Path) -> Result<Connection, Unopened> {
+    Target::Front {
+        pass_file: file.to_path_buf(),
+        dead: None,
+    }
+    .open(socket)
+}
+
+#[test]
+fn the_pass_goes_only_to_a_socket_in_a_directory_its_owner_alone_controls() {
+    use std::os::unix::net::UnixListener;
+
+    let d = Dir::new("dir");
+    let file = d.file("pass", PASS.as_bytes(), 0o600);
+    let mcp = door_dirs(&d);
+    let socket = mcp.join("mcp.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let nothing_dialled = |l: &UnixListener| {
+        assert!(matches!(l.accept(), Err(e) if e.kind() == ErrorKind::WouldBlock));
+    };
+
+    // A directory others may enter, or one above it others may change.
+    for (dir, mode) in [(&mcp, 0o777), (&mcp, 0o750), (&mcp, 0o701)] {
+        fs::set_permissions(dir, fs::Permissions::from_mode(mode)).unwrap();
+        match open_front(&file, &socket) {
+            Err(Unopened::Pass(m)) => {
+                assert!(m.contains("pass was not sent"), "{m}");
+                assert!(!m.contains("0000001"), "{m}");
+            }
+            _ => panic!("sent to a door in a directory of mode {mode:o}"),
+        }
+        nothing_dialled(&listener);
+    }
+    fs::set_permissions(&mcp, fs::Permissions::from_mode(0o700)).unwrap();
+    let data = d.0.join("data");
+    for mode in [0o777, 0o720, 0o702] {
+        fs::set_permissions(&data, fs::Permissions::from_mode(mode)).unwrap();
+        assert!(matches!(open_front(&file, &socket), Err(Unopened::Pass(_))));
+        nothing_dialled(&listener);
+    }
+    fs::set_permissions(&data, fs::Permissions::from_mode(0o700)).unwrap();
+
+    // `mcp` as a link to a directory that would pass every other check.
+    let linked = d.0.join("linked");
+    fs::create_dir(&linked).unwrap();
+    fs::set_permissions(&linked, fs::Permissions::from_mode(0o700)).unwrap();
+    symlink(&mcp, linked.join("mcp")).unwrap();
+    match open_front(&file, &linked.join("mcp/mcp.sock")) {
+        Err(Unopened::Pass(m)) => assert!(m.contains("symbolic link"), "{m}"),
+        _ => panic!("sent through a linked directory"),
+    }
+    nothing_dialled(&listener);
+
+    // A directory owned by another user cannot be made without the
+    // superuser; the owner is compared as the mode is, on what was read.
+
+    // As the server makes them: the pass, alone, on the first line.
+    let c = match open_front(&file, &socket) {
+        Ok(c) => c,
+        Err(_) => panic!("refused a door the server would make"),
+    };
+    let (mut peer, _) = listener.accept().unwrap();
+    peer.set_nonblocking(false).unwrap();
+    c.writer.shutdown(std::net::Shutdown::Write).unwrap();
+    let mut got = Vec::new();
+    peer.read_to_end(&mut got).unwrap();
+    assert_eq!(got, format!("{PASS}\n").as_bytes());
 }

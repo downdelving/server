@@ -202,9 +202,12 @@ impl Door {
     }
 }
 
-/// No pass, piece of a pass's hash, DID or `words` in `text`.
+/// No pass, piece of a pass's hash, DID (of either account) or `words` in
+/// `text`.
 fn holds_none(text: &str, passes: &[String], words: &[&str]) {
-    assert!(!text.contains(DID) && !text.contains(&DID[8..]), "{text}");
+    for did in [DID, DID_2] {
+        assert!(!text.contains(did) && !text.contains(&did[8..]), "{text}");
+    }
     for p in passes {
         assert!(!text.contains(p.as_str()), "a pass in:\n{text}");
         let h = pass_hash(p);

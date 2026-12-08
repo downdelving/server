@@ -43,6 +43,14 @@
 //! an error for the request that needed it. Every message names the path and
 //! the check, never what the file holds.
 //!
+//! *The door's directory.* Whatever listens at the socket is sent the pass,
+//! so before each connection `connect` checks, without following a link,
+//! that `<data>/mcp` is a real directory owned by the pass file's owner with
+//! no access for group or others, and that `<data>` is owned by the same
+//! user and writable by nobody else ([`trusted_door`]). A directory others
+//! could enter or change, a link, or another owner is refused, and nothing
+//! is sent.
+//!
 //! *The pass in memory.* It is read afresh at each connection, so a new pass
 //! from a new sign-in, written to the same file, is taken up without
 //! restarting the harness; and so it is held only for as long as it takes to
@@ -65,7 +73,10 @@
 //!   refused (RFD 0008 I4, I13), and every attempt would count toward the
 //!   door's limit on wrong passes (W22), which slows the owner's own pass for
 //!   an hour. Every later request is answered with an error saying so, until
-//!   the file holds another pass.
+//!   the file holds another pass, or `connect` is restarted. That includes a
+//!   pass the door refused only because its lookup stalled (its class
+//!   `unavailable`, which the door answers with the same bytes): restarting
+//!   `connect` presents it again.
 //! - [`front::ENDED`]: the pass is no longer live, and the session has ended
 //!   (I4). As for a refused pass, it is not presented again. The door sends
 //!   it as the answer to a request, or unasked, when it finds an idle
@@ -93,7 +104,7 @@
 //! after the wait.
 
 use std::io::{self, BufRead, BufReader, ErrorKind, Read, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 
@@ -210,7 +221,7 @@ impl Target {
             return Connection::open(path).map_err(Unopened::Unreachable);
         };
         let mut pass = Pass::new();
-        pass.read(pass_file).map_err(Unopened::Pass)?;
+        let owner = pass.read(pass_file).map_err(Unopened::Pass)?;
         let hash = pass.hash();
         if dead.as_deref() == Some(hash.as_str()) {
             return Err(Unopened::Pass(format!(
@@ -218,6 +229,10 @@ impl Target {
                 pass_file.display()
             )));
         }
+        // Only a socket in a directory the pass's owner alone controls is
+        // given the pass (W5: the directory "only the server's user can
+        // enter").
+        trusted_door(path, owner)?;
         let mut c = Connection::open(path).map_err(Unopened::Unreachable)?;
         // Straight from the pass's own buffer: no copy is made to send it.
         c.writer
@@ -284,6 +299,69 @@ impl Target {
             Target::Front { .. } => AGAIN,
         }
     }
+}
+
+/// Whether the front door's socket at `socket` may be given a pass whose
+/// file `owner` owns (RFD 0012 W5; RFD 0008 I14). Whatever listens at the
+/// socket is sent the pass, so the socket's directory, `<data>/mcp`, must be
+/// a real directory, not a link, owned by the pass file's owner, with no
+/// access for group or others: then only that user, or the superuser, can
+/// have bound a listener there or can swap one in. The data directory above
+/// it (followed if it is a link, as the operator names it) must be owned by
+/// the same user and writable by nobody else, so that `mcp` itself cannot be
+/// renamed away and replaced. The server makes both so (`crate::door::bind`).
+/// A directory that does not exist yet is a server that is not running.
+fn trusted_door(socket: &Path, owner: u32) -> Result<(), Unopened> {
+    let refuse = |what: &Path, why: &str| {
+        Unopened::Pass(format!(
+            "The front door's directory {} {why}, so the pass was not sent, and nothing was done. The server makes it mode 0700, owned by the user who runs it, which must be the pass file's owner (RFD 0012 W5).",
+            what.display()
+        ))
+    };
+    let (Some(dir), Some(data)) = (socket.parent(), socket.parent().and_then(Path::parent)) else {
+        return Err(refuse(socket, "cannot be found"));
+    };
+    let stat = |p: &Path, follow: bool| {
+        let m = if follow {
+            std::fs::metadata(p)
+        } else {
+            std::fs::symlink_metadata(p)
+        };
+        m.map_err(|e| match e.kind() {
+            ErrorKind::NotFound => Unopened::Unreachable(e),
+            _ => refuse(p, &format!("cannot be read ({e})")),
+        })
+    };
+    let d = stat(data, true)?;
+    if !d.is_dir() {
+        return Err(refuse(data, "is not a directory"));
+    }
+    if d.uid() != owner {
+        return Err(refuse(data, "is not owned by the pass file's owner"));
+    }
+    if d.mode() & 0o022 != 0 {
+        return Err(refuse(data, "can be changed by others than its owner"));
+    }
+    let m = stat(dir, false)?;
+    if m.file_type().is_symlink() {
+        return Err(refuse(dir, "is a symbolic link"));
+    }
+    if !m.is_dir() {
+        return Err(refuse(dir, "is not a directory"));
+    }
+    if m.uid() != owner {
+        return Err(refuse(dir, "is not owned by the pass file's owner"));
+    }
+    if m.mode() & 0o077 != 0 {
+        return Err(refuse(
+            dir,
+            &format!(
+                "has mode {:04o}, open to others than its owner",
+                m.mode() & 0o7777
+            ),
+        ));
+    }
+    Ok(())
 }
 
 /// What a connection the front door closed leaves to the next request (RFD
@@ -384,9 +462,9 @@ impl Pass {
         pass_hash(std::str::from_utf8(self.bytes()).unwrap_or_default())
     }
 
-    /// Reads the pass in `path`, or says which check the file failed,
-    /// naming the path and never what it holds.
-    fn read(&mut self, path: &Path) -> Result<(), String> {
+    /// Reads the pass in `path` and gives the file's owner, or says which
+    /// check the file failed, naming the path and never what it holds.
+    fn read(&mut self, path: &Path) -> Result<u32, String> {
         let shown = path.display();
         let mut file = match nofollow::open_read(path, false) {
             Ok(f) => f,
@@ -453,7 +531,7 @@ impl Pass {
                 "the pass file {shown} does not hold one pass alone ({PASS_PREFIX} and its letters and digits, on one line), and nothing was sent"
             ));
         }
-        Ok(())
+        Ok(m.uid())
     }
 }
 
