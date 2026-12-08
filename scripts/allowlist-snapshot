@@ -1,0 +1,465 @@
+#!/usr/bin/env python3
+"""Take a snapshot of the merged allowlist (RFD 0019 M12; M17 step 4).
+
+Needs Python 3.11 or later (for `tomllib`), and git.
+
+The allowlist is `registry/allowlist.toml` in `downdelving/rfd`, as merged
+(RFD 0008 I5). Neither the porter nor the world process runs or links git
+(RFD 0006 P3), so this script, run by a project session or by the project
+owner, fetches a checkout of `rfd` and, only if the fetch succeeds, writes a
+snapshot of `origin/main` into `<data>/allowlist/`, where both read it at
+every call without a restart (M12). The layout is format 1, which
+`crates/downdelving/src/allowlist.rs` defines and the server reads, and which
+`crates/porter/src/snapshot.rs` reads for the porter:
+
+    <data>/allowlist/
+        current             a symbolic link naming the snapshot in force
+        <name>/             one snapshot, never changed once named
+            snapshot.toml   format, commit, fetch time, and each file's
+                            commit and SHA-256
+            allowlist.toml  registry/allowlist.toml at the commit
+            terms-<v>.md    the terms text of version <v> at the commit
+
+Usage:
+
+    scripts/allowlist-snapshot --rfd <checkout of rfd> --data <data dir> \
+        --terms 1 [--terms 2 ...]
+
+`--rfd` is the top of a clone of `downdelving/rfd` whose `origin` is
+`https://github.com/downdelving/rfd` (or with `.git`), after any `insteadOf`
+rewrite; any other origin is refused, so the fetch time is when the merged
+`rfd` was read, not a mirror or fork (M12). `--any-origin` lifts that check,
+for the tests' scratch repositories only. The clone is fetched, and read only
+through `origin/main`'s objects, so its working tree and branches are never
+touched. git runs without any `GIT_*` variable from the caller's
+environment, never prompts, and is given a timeout. `--data` is the server's data directory, the
+one `serve --data` and the porter's configuration name. Each `--terms` is a
+terms version to carry; the version in force must be among them, or both
+readers fail closed (M13). Its file is found at
+`rfd/<NNNN>-<slug>/terms-<v>.md`, where RFD 0008 I7 puts each version, and
+must be found exactly once.
+
+What it does, in order (M12):
+
+1. Fetches `origin`'s `main`. If the fetch fails, it writes nothing and
+   exits 1: the snapshot in force ages, and at 24 hours both readers refuse
+   it (M4).
+2. Takes the fetch time from this machine's clock the moment the fetch
+   succeeds. A fetch that brings nothing new still writes a new snapshot
+   with a new time, which is what renews it (M12).
+3. Reads the allowlist and each terms file from that one commit, so no two
+   files name different commits, and checks them as the readers will, so
+   a snapshot they would refuse is never reported as made.
+4. Writes them and the manifest into a new hidden directory, syncs them,
+   renames the directory to its name, then makes a new link beside
+   `current` and renames it over `current`. rename(2) replaces the link in
+   one step, so a reader sees the old snapshot or the new one, never a mix
+   ("writes into a new directory and renames it into place in one step").
+5. Only then removes the snapshots `current` no longer names, but the one
+   it named until this run: a reader that read the link just before the
+   rename still finds that one whole. A reader caught across two runs in
+   between fails closed, and its next call reads the new one.
+
+*Failing closed* (M4, M12). Anything that fails up to and including the
+fetch (a refused checkout or origin, a fetch that fails or times out)
+changes nothing: `current` stays, and ages. Anything that fails after the
+fetch has succeeded, because the merged state cannot be snapshotted (no
+allowlist, one that is a link in the tree or does not parse as format 1, a
+terms version missing, found twice or empty, a file too large or not
+UTF-8) or because writing it fails, removes `current`: both readers then
+refuse every DID until a snapshot succeeds. The fetch said what is merged
+now, and an older snapshot must not go on backing a DID the merged state
+may have removed; deleting the file is one way to remove the last entry.
+In both cases the script exits 1 and says which it was. If `current`
+itself cannot be removed (an unwritable data directory), it says that the
+fetch succeeded and the earlier snapshot may still be live, until it ages
+out at 24 hours.
+Runs are serialised by a lock on `<data>/allowlist/.lock`.
+
+It prints the snapshot's name, the commit it records and the fetch time, for
+the operator, and never a DID: a removal's pull request is not complete until
+a project session has taken a snapshot on each machine running a porter and
+posted the commit it records (M12). Removal (I5) takes effect at that
+snapshot.
+
+*Not proved* (M12): the server's user can write any snapshot it likes; the
+readers catch a broken or stale one, not a forged one.
+"""
+
+import argparse
+import fcntl
+import hashlib
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+import tomllib
+
+DIR = "allowlist"
+CURRENT = "current"
+MANIFEST = "snapshot.toml"
+ALLOWLIST = "allowlist.toml"
+REGISTRY_PATH = "registry/allowlist.toml"
+LOCK = ".lock"
+PREFIX = "snap-"
+# The largest file a snapshot may hold; the readers refuse a larger one.
+MAX_FILE = 1 << 20
+# The one repository whose merged state is the allowlist (RFD 0008 I5).
+CANONICAL = ("https://github.com/downdelving/rfd", "https://github.com/downdelving/rfd.git")
+# How long git may take: a fetch, and anything else.
+FETCH_TIMEOUT = 120
+GIT_TIMEOUT = 60
+DID_PLC = re.compile(r"did:plc:[a-z2-7]{24}")
+
+
+class Refused(Exception):
+    """A reason to change nothing, before or at the fetch: `current` is left
+    as it was, and ages (M12: "only if the fetch succeeds")."""
+
+
+class CloseFailed(Exception):
+    """The fetch succeeded and what it brought cannot be snapshotted, but
+    `current` could not be removed either: the earlier snapshot may still
+    be live, until it is 24 hours old."""
+
+
+class Closed(Exception):
+    """A reason to close: the fetch succeeded, and what it brought cannot be
+    snapshotted. `current` is removed, so both readers refuse every DID
+    (M4: no pass if "the allowlist cannot be read")."""
+
+
+def git_env():
+    """git's environment: this one without any `GIT_*` variable, so a run
+    from inside a hook, a rebase or another repository's shell reads only
+    `--rfd` (no `GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE`,
+    `GIT_OBJECT_DIRECTORY`, `GIT_ALTERNATE_OBJECT_DIRECTORIES`,
+    `GIT_CONFIG_*`); and never prompting. `GIT_TERMINAL_PROMPT=0` stops
+    git's own prompts; `ssh` reads the terminal itself, so it runs in batch
+    mode, though the canonical origin is HTTPS and takes no credentials."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    env["GIT_SSH_COMMAND"] = "ssh -o BatchMode=yes"
+    return env
+
+
+def git(rfd, *args, timeout=GIT_TIMEOUT):
+    """Runs git in the checkout `rfd`, and returns its standard output as
+    bytes, or raises Refused with what git said."""
+    try:
+        run = subprocess.run(
+            ["git", "-C", rfd, *args],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            env=git_env(),
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        raise Refused(f"git {args[0]} took more than {timeout}s")
+    if run.returncode != 0:
+        said = run.stderr.decode("utf-8", "replace").strip()
+        raise Refused(f"git {args[0]} failed: {said}")
+    return run.stdout
+
+
+def check_checkout(rfd, any_origin):
+    """`rfd` is the top of a clone of downdelving/rfd over HTTPS. A path, a
+    fork, an SSH or `insteadOf` rewrite of the URL is refused: the fetch time
+    must be when the merged `rfd` was read (M12), not some copy of it.
+    `--any-origin` lifts the URL check, for tests on scratch repositories."""
+    top = git(rfd, "rev-parse", "--show-toplevel").decode().strip()
+    if os.path.realpath(top) != os.path.realpath(rfd):
+        raise Refused(f"{rfd} is not the top of a checkout")
+    url = git(rfd, "remote", "get-url", "origin").decode().strip()
+    if not any_origin and url not in CANONICAL:
+        raise Refused(f"origin is {url}, not {CANONICAL[0]}")
+
+
+def blob(rfd, commit, path):
+    """The bytes of `path` at `commit`, checked as the readers will: a
+    regular file (a link in the tree is refused), at most 1 MiB, UTF-8."""
+    try:
+        entry = git(rfd, "ls-tree", commit, "--", path).decode("utf-8", "replace")
+    except Refused as e:
+        raise Closed(str(e))
+    mode = entry.split(" ", 1)[0] if entry else ""
+    if mode not in ("100644", "100755"):
+        raise Closed(f"{path} at {commit} is missing or not a regular file")
+    try:
+        data = git(rfd, "cat-file", "blob", f"{commit}:{path}")
+    except Refused as e:
+        raise Closed(str(e))
+    if len(data) > MAX_FILE:
+        raise Closed(f"{path} at {commit} is larger than {MAX_FILE} bytes")
+    try:
+        data.decode("utf-8")
+    except UnicodeDecodeError:
+        raise Closed(f"{path} at {commit} is not UTF-8")
+    return data
+
+
+def check_allowlist(data, commit):
+    """The allowlist's format 1 shape, as both readers check it, so that a
+    snapshot they would refuse is not reported as made. Never quotes it."""
+    try:
+        parsed = tomllib.loads(data.decode("utf-8"))
+    except tomllib.TOMLDecodeError:
+        raise Closed(f"{REGISTRY_PATH} at {commit} does not parse")
+    if set(parsed) - {"entry"}:
+        raise Closed(f"{REGISTRY_PATH} at {commit} has a key format 1 does not name")
+    entries = parsed.get("entry", [])
+    if not isinstance(entries, list) or not all(isinstance(e, dict) for e in entries):
+        raise Closed(f"{REGISTRY_PATH} at {commit}: `entry` is not a list of tables")
+    for e in entries:
+        if set(e) != {"did", "quote", "where", "when"}:
+            raise Closed(f"an entry of {REGISTRY_PATH} at {commit} has keys format 1 does not name")
+        if not all(isinstance(e[k], str) for k in ("did", "quote", "where")):
+            raise Closed(f"an entry of {REGISTRY_PATH} at {commit} is not all strings")
+        if isinstance(e["when"], (int, float, bool, list, dict)):
+            raise Closed(f"an entry of {REGISTRY_PATH} at {commit} has no `when`")
+        if not DID_PLC.fullmatch(e["did"]):
+            raise Closed(f"an entry of {REGISTRY_PATH} at {commit} is not a did:plc")
+
+
+def terms_path(rfd, commit, version):
+    """Where terms version `version` lives at `commit`: exactly one
+    `rfd/<NNNN>-<slug>/terms-<v>.md` (RFD 0008 I7)."""
+    try:
+        names = git(rfd, "ls-tree", "-r", "--name-only", commit, "--", "rfd/")
+    except Refused as e:
+        raise Closed(str(e))
+    pattern = re.compile(r"rfd/[0-9]{4}-[a-z0-9-]+/terms-" + re.escape(version) + r"\.md")
+    found = [
+        n for n in names.decode("utf-8", "replace").splitlines() if pattern.fullmatch(n)
+    ]
+    if len(found) != 1:
+        raise Closed(
+            f"terms version {version} is found {len(found)} times at {commit}, not once"
+        )
+    return found[0]
+
+
+def full_sync(fd):
+    """Flushes `fd` to the disk. On macOS `fsync` leaves data in the
+    drive's cache; `F_FULLFSYNC` flushes that too. Were the link's rename to
+    outlive the files after a power loss, the readers' SHA-256 check would
+    refuse the snapshot: it fails closed either way."""
+    if hasattr(fcntl, "F_FULLFSYNC"):
+        try:
+            fcntl.fcntl(fd, fcntl.F_FULLFSYNC)
+            return
+        except OSError:
+            pass
+    os.fsync(fd)
+
+
+def write_file(path, data):
+    """Creates `path` new, owner-only, never through a link, and syncs it."""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    try:
+        view = memoryview(data)
+        written = 0
+        # os.write may write less than asked; write the rest.
+        while written < len(view):
+            written += os.write(fd, view[written:])
+        full_sync(fd)
+    finally:
+        os.close(fd)
+
+
+def sync_dir(path):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        full_sync(fd)
+    finally:
+        os.close(fd)
+
+
+def allowlist_dir(data):
+    """`<data>/allowlist`, made owner-only if missing. A link there, or
+    anything but a directory, is refused, as the readers refuse it."""
+    if not os.path.isdir(data):
+        raise Refused(f"the data directory {data} is not a directory")
+    path = os.path.join(data, DIR)
+    try:
+        os.mkdir(path, 0o700)
+    except FileExistsError:
+        pass
+    if os.path.islink(path) or not os.path.isdir(path):
+        raise Refused(f"{path} is not a directory (a link there is refused)")
+    return path
+
+
+def manifest(commit, fetched, files):
+    """snapshot.toml, format 1. Every value written is hex, digits or a
+    fixed name, so none needs escaping."""
+    out = ["format = 1", f'commit = "{commit}"', f"fetched = {fetched}"]
+    for name, data in files:
+        out += [
+            "",
+            "[[file]]",
+            f'name = "{name}"',
+            f'commit = "{commit}"',
+            f'sha256 = "{hashlib.sha256(data).hexdigest()}"',
+        ]
+    return ("\n".join(out) + "\n").encode("utf-8")
+
+
+def close(top, why):
+    """Takes `current` down, so both readers refuse every DID until a
+    snapshot succeeds, and raises Closed with `why`. The snapshots stay,
+    unnamed, for the operator to look at; the next successful run removes
+    them. If `current` cannot be removed, raises CloseFailed."""
+    path = os.path.join(top, CURRENT)
+    try:
+        if os.path.islink(path):
+            os.remove(path)
+        sync_dir(top)
+    except OSError as e:
+        raise CloseFailed(f"{why}; and removing `current` failed: {e}")
+    raise Closed(why)
+
+
+def install(top, commit, fetched, files):
+    """Steps 4 and 5: the new snapshot, renamed into place, then the link;
+    then the old ones removed."""
+    name = f"{PREFIX}{fetched}-{commit[:12]}"
+    n = 0
+    while os.path.lexists(os.path.join(top, name)):
+        n += 1
+        name = f"{PREFIX}{fetched}-{commit[:12]}-{n}"
+    tmp = os.path.join(top, f".tmp-{name}")
+    os.mkdir(tmp, 0o700)
+    for file, content in files:
+        write_file(os.path.join(tmp, file), content)
+    write_file(os.path.join(tmp, MANIFEST), manifest(commit, fetched, files))
+    sync_dir(tmp)
+    os.rename(tmp, os.path.join(top, name))
+    try:
+        previous = os.readlink(os.path.join(top, CURRENT))
+    except OSError:
+        previous = None
+    link = os.path.join(top, f".link-{name}")
+    os.symlink(name, link)
+    os.replace(link, os.path.join(top, CURRENT))
+    sync_dir(top)
+
+    # Remove the snapshots `current` no longer names, but the one it named
+    # until now, so that a reader that read the link just before the rename
+    # still finds its files; and anything a run that died left behind (the
+    # lock is held, so no run is in progress).
+    for entry in os.listdir(top):
+        if entry in (CURRENT, LOCK, name, previous):
+            continue
+        path = os.path.join(top, entry)
+        if entry.startswith((PREFIX, ".tmp-" + PREFIX)) and not os.path.islink(path):
+            shutil.rmtree(path)
+        elif entry.startswith(".link-" + PREFIX) and os.path.islink(path):
+            os.remove(path)
+    sync_dir(top)
+    return name
+
+
+def snapshot(rfd, data, versions, any_origin=False):
+    for v in versions:
+        if not re.fullmatch(r"[0-9]+", v):
+            raise Refused(f"`{v}` is not a terms version (digits)")
+    if not versions:
+        raise Refused("name at least one terms version with --terms")
+    top = allowlist_dir(data)
+
+    lock = os.open(
+        os.path.join(top, LOCK), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600
+    )
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        check_checkout(rfd, any_origin)
+
+        # 1. Fetch, and nothing is changed unless it succeeds.
+        git(rfd, "fetch", "--quiet", "--no-tags", "origin",
+            "+refs/heads/main:refs/remotes/origin/main", timeout=FETCH_TIMEOUT)
+        # 2. The fetch time, the moment it succeeded.
+        fetched = int(time.time())
+
+        # From here the fetch has succeeded: whatever goes wrong closes,
+        # rather than leave an older state backing DIDs the merged state may
+        # no longer back (M4, M12). Any exception at all, not only the ones
+        # foreseen: a pathological allowlist can make `tomllib` raise
+        # RecursionError (review of #28).
+        try:
+            try:
+                commit = git(rfd, "rev-parse", "--verify", "--quiet",
+                             "refs/remotes/origin/main^{commit}").decode().strip()
+            except Refused as e:
+                raise Closed(str(e))
+            if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", commit):
+                raise Closed("origin/main does not name a commit")
+
+            # 3. Every file from the one commit, checked.
+            allowlist = blob(rfd, commit, REGISTRY_PATH)
+            check_allowlist(allowlist, commit)
+            files = [(ALLOWLIST, allowlist)]
+            for v in versions:
+                text = blob(rfd, commit, terms_path(rfd, commit, v))
+                if not text.strip():
+                    raise Closed(f"terms version {v} at {commit} is empty")
+                files.append((f"terms-{v}.md", text))
+
+            # 4 and 5.
+            name = install(top, commit, fetched, files)
+        except Exception as e:
+            close(top, str(e) or type(e).__name__)
+        return name, commit, fetched
+    finally:
+        os.close(lock)
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Take a snapshot of rfd's merged allowlist (RFD 0019 M12)."
+    )
+    parser.add_argument("--rfd", required=True, help="a clone of downdelving/rfd")
+    parser.add_argument("--data", required=True, help="the server's data directory")
+    parser.add_argument(
+        "--terms", action="append", default=[], help="a terms version to carry"
+    )
+    parser.add_argument(
+        "--any-origin",
+        action="store_true",
+        help="take any origin, not only downdelving/rfd over HTTPS: for tests only",
+    )
+    args = parser.parse_args()
+    try:
+        name, commit, fetched = snapshot(args.rfd, args.data, args.terms, args.any_origin)
+    except CloseFailed as e:
+        print(
+            "allowlist-snapshot: the fetch succeeded, but what it brought cannot be "
+            "snapshotted, and `current` could not be removed, so the earlier "
+            "snapshot may still be live until it is 24 hours old; fix the data "
+            f"directory and run again: {e}",
+            file=sys.stderr,
+        )
+        return 1
+    except Closed as e:
+        print(
+            "allowlist-snapshot: the fetch succeeded, but what it brought cannot be "
+            "snapshotted, so `current` is removed and every sign-in and admit is "
+            f"refused until a snapshot succeeds: {e}",
+            file=sys.stderr,
+        )
+        return 1
+    except (Refused, OSError) as e:
+        print(
+            "allowlist-snapshot: nothing was fetched, so the snapshot in force is "
+            f"unchanged, and ages: {e}",
+            file=sys.stderr,
+        )
+        return 1
+    print(f"snapshot {name}: rfd commit {commit}, fetched {fetched}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

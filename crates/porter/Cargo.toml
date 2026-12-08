@@ -1,0 +1,38 @@
+[package]
+name = "downdelving-porter"
+description = "The porter: sign-in by atproto OAuth on loopback, and passes, at the server's request (RFD 0019)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+# `nofollow` only: opening snapshot files without following a link, as the
+# server does. Not the loader or anything of the world (M6).
+downdelving-content.workspace = true
+# ES256 signing of DPoP proofs (RFD 0014 H6: nothing home-made); RustCrypto.
+p256.workspace = true
+# setrlimit(RLIMIT_CORE, 0) and, on Linux, PR_SET_DUMPABLE, without `unsafe`
+# (RFD 0019 M7: "sets no core dumps").
+rustix.workspace = true
+# TLS for the outbound calls, with the aws-lc-rs provider and its
+# post-quantum hybrid key exchange (RFD 0014 H6).
+rustls.workspace = true
+# The operating system's trusted roots, for rustls.
+rustls-native-certs.workspace = true
+# Reading the token response into zeroed strings.
+serde.workspace = true
+serde_json.workspace = true
+# Pass hashes, PKCE and snapshot checksums.
+sha2.workspace = true
+# The configuration and the snapshot.
+toml.workspace = true
+# The outbound HTTPS client, with a resolver that refuses non-public
+# addresses (RFD 0019 M8 step 2).
+ureq.workspace = true
+# Zeroing secrets after use (RFD 0019 M7).
+zeroize.workspace = true
+
+[lints]
+workspace = true
