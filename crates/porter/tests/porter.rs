@@ -78,9 +78,15 @@ fn a_full_enrolment() {
     assert_eq!(page.status, 200);
     // M13: the terms in full, the warning set apart, the ceiling, what is
     // recorded, and that this is a test instance.
-    assert!(page.body.contains("Operators, be warned"));
-    assert!(page.body.contains("<div class=\"warn\">"));
-    assert!(page.body.contains("3. Who is bound."));
+    // The terms are rendered from their Markdown, and point 4 is set apart
+    // in place, once.
+    assert_eq!(page.body.matches("Operators, be warned").count(), 1);
+    assert!(page.body.contains(
+        "<li value=\"4\" class=\"warn\"><strong>Operators, be warned</strong> (the project owner&#39;s words): &quot;a warning&quot;.</li>"
+    ));
+    assert!(page.body.contains("<li value=\"3\">Who is bound.</li>"));
+    assert!(!page.body.contains("**"));
+    assert!(!page.body.contains("not a ruling"));
     assert!(page.body.contains("The content ceiling is R."));
     assert!(page.body.contains("permanently"));
     assert!(page.body.contains("test instance"));

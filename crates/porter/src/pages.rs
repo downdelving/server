@@ -6,12 +6,27 @@
 //! and that it is permanent, then takes the DID (M13). `/callback` shows the
 //! new pass, once, and the account's other live passes with "revoke these"
 //! ticked (M14). `/passes` lists and revokes; `/revoke` takes a pass.
+//!
+//! The terms are Markdown. [`terms_html`] renders the little of it they use
+//! (headings, paragraphs, numbered and bulleted lists, `**strong**`,
+//! `*emphasis*` and `` `code` ``) and escapes every character of the text:
+//! the only markup on the page is what the renderer writes itself, and no
+//! HTML in the terms ever passes through.
 
 use crate::http::{escape, escape_into};
 use crate::interface::Listed;
 
-/// RFD 0005's F15, the content ceiling, verbatim.
-pub const CONTENT_CEILING: &str = "F15. The content ceiling is R. (Author's proposal, not a ruling.) Outside it, even behind a posted edge: sexual content beyond implication; any sexual content involving children; sexual violence shown on the page; detailed dwelling on torture.";
+/// The content ceiling: RFD 0005's F15, its heading and its list as written
+/// there, cited on the page as "RFD 0005, F15".
+///
+/// F15 also carries the label "(Author's proposal, not a ruling.)". That
+/// says how the absolute came into RFD 0005, which is committed: the
+/// project owner approved it with the ceiling of R as one of the four
+/// defaults put to him (its front matter, and the owner record's "Approval
+/// of RFD 0005"). M13 asks the page for the ceiling, not for F15 verbatim,
+/// and on the page where the terms are accepted the label would read as if
+/// the ceiling were not in force, so it is left out.
+pub const CONTENT_CEILING: &str = "The content ceiling is R. Outside it, even behind a posted edge: sexual content beyond implication; any sexual content involving children; sexual violence shown on the page; detailed dwelling on torture.";
 
 /// What is recorded, after the terms' point 9 and RFD 0019 M14.
 pub const RECORDED: &str = "If you sign in, the server records in its ledger, permanently: an account identifier, made at your first sign-in; the DID you sign in with, bound to that account for good; the version of the terms you accept, and when; and, for each pass, its hash, its expiry and its terms version. The porter keeps no token from your provider, and asks your provider to end the session it made.";
@@ -52,16 +67,175 @@ pub fn message(title: &str, text: &str) -> String {
     frame(title, &format!("<p>{}</p>", escape(text)))
 }
 
+/// The Markdown block a line of the terms is in.
+enum Block {
+    None,
+    Para(Vec<String>),
+    /// A list: whether it is numbered, and its items, each its number, its
+    /// first line as written, and its text.
+    List(bool, Vec<(Option<String>, String, String)>),
+}
+
+/// A numbered item's number and text: `12. text`.
+fn numbered(line: &str) -> Option<(&str, &str)> {
+    let digits = line.bytes().take_while(u8::is_ascii_digit).count();
+    if digits == 0 || digits > 9 {
+        return None;
+    }
+    line[digits..]
+        .strip_prefix(". ")
+        .map(|rest| (&line[..digits], rest))
+}
+
+/// A heading's level and text: `## text`.
+fn heading(line: &str) -> Option<(usize, &str)> {
+    let level = line.bytes().take_while(|&b| b == b'#').count();
+    if !(1..=6).contains(&level) {
+        return None;
+    }
+    line[level..].strip_prefix(' ').map(|t| (level, t.trim()))
+}
+
+/// Writes `text`'s inline Markdown, escaped: `` `code` ``, `**strong**`
+/// and `*emphasis*`. A marker with no partner is written as it stands.
+fn inline(out: &mut String, text: &str) {
+    let mut rest = text;
+    while let Some(i) = rest.find(['`', '*']) {
+        escape_into(out, &rest[..i]);
+        let at = &rest[i..];
+        if let Some(after) = at.strip_prefix('`') {
+            if let Some(j) = after.find('`').filter(|&j| j > 0) {
+                out.push_str("<code>");
+                escape_into(out, &after[..j]);
+                out.push_str("</code>");
+                rest = &after[j + 1..];
+            } else {
+                out.push('`');
+                rest = after;
+            }
+        } else if let Some(after) = at.strip_prefix("**") {
+            if let Some(j) = after.find("**").filter(|&j| j > 0) {
+                out.push_str("<strong>");
+                inline(out, &after[..j]);
+                out.push_str("</strong>");
+                rest = &after[j + 2..];
+            } else {
+                out.push_str("**");
+                rest = after;
+            }
+        } else {
+            let after = &at[1..];
+            let closes = after.find('*').filter(|&j| {
+                j > 0
+                    && !after.starts_with(char::is_whitespace)
+                    && !after[..j].ends_with(char::is_whitespace)
+            });
+            if let Some(j) = closes {
+                out.push_str("<em>");
+                inline(out, &after[..j]);
+                out.push_str("</em>");
+                rest = &after[j + 1..];
+            } else {
+                out.push('*');
+                rest = after;
+            }
+        }
+    }
+    escape_into(out, rest);
+}
+
+fn flush(out: &mut String, block: &mut Block, warning: &str) {
+    match std::mem::replace(block, Block::None) {
+        Block::None => {}
+        Block::Para(lines) => {
+            out.push_str("<p>");
+            inline(out, &lines.join(" "));
+            out.push_str("</p>\n");
+        }
+        Block::List(ordered, items) => {
+            out.push_str(if ordered { "<ol>\n" } else { "<ul>\n" });
+            for (number, first, text) in items {
+                out.push_str("<li");
+                if let Some(n) = number {
+                    // Digits only (`numbered`), so nothing to escape.
+                    out.push_str(" value=\"");
+                    out.push_str(&n);
+                    out.push('"');
+                }
+                if first == warning {
+                    out.push_str(" class=\"warn\"");
+                }
+                out.push('>');
+                inline(out, &text);
+                out.push_str("</li>\n");
+            }
+            out.push_str(if ordered { "</ol>\n" } else { "</ul>\n" });
+        }
+    }
+}
+
+/// The terms, rendered from their Markdown, in full and escaped. The list
+/// item whose first line is `warning` (point 4, [`operator_warning`]) is set
+/// apart in place, in a box, so the page shows it verbatim and once.
+/// Headings start at `<h3>`, under the page's own.
+pub fn terms_html(terms: &str, warning: &str) -> String {
+    let mut out = String::with_capacity(terms.len() * 2);
+    let mut block = Block::None;
+    for line in terms.lines() {
+        let line = line.trim_end();
+        if line.trim().is_empty() {
+            flush(&mut out, &mut block, warning);
+            continue;
+        }
+        if let Some((level, text)) = heading(line) {
+            flush(&mut out, &mut block, warning);
+            let h = (level + 2).min(6);
+            out.push_str(&format!("<h{h}>"));
+            inline(&mut out, text);
+            out.push_str(&format!("</h{h}>\n"));
+            continue;
+        }
+        let item = match numbered(line) {
+            Some((n, text)) => Some((true, Some(n.to_string()), text)),
+            None => ["- ", "* "]
+                .iter()
+                .find_map(|m| line.strip_prefix(m))
+                .map(|text| (false, None, text)),
+        };
+        if let Some((ordered, number, text)) = item {
+            if !matches!(&block, Block::List(o, _) if *o == ordered) {
+                flush(&mut out, &mut block, warning);
+                block = Block::List(ordered, Vec::new());
+            }
+            if let Block::List(_, items) = &mut block {
+                items.push((number, line.to_string(), text.trim().to_string()));
+            }
+            continue;
+        }
+        match &mut block {
+            Block::Para(lines) => lines.push(line.trim().to_string()),
+            Block::List(_, items) => {
+                if let Some((_, _, text)) = items.last_mut() {
+                    text.push(' ');
+                    text.push_str(line.trim());
+                }
+            }
+            Block::None => block = Block::Para(vec![line.trim().to_string()]),
+        }
+    }
+    flush(&mut out, &mut block, warning);
+    out
+}
+
 /// Page `/` (M13).
 pub fn index(terms_version: &str, terms: &str, warning: &str, form_token: &str) -> String {
     frame(
         "Downdelving: sign in",
         &format!(
-            "<p>{test}</p>\n<h2>The terms, version {v}</h2>\n<pre>{terms}</pre>\n<div class=\"warn\"><h2>Operators, be warned</h2><p>{warning}</p></div>\n<h2>The content ceiling</h2>\n<p>{ceiling}</p>\n<h2>What is recorded</h2>\n<p>{recorded}</p>\n<h2>Sign in</h2>\n<form method=\"post\" action=\"/\">\n<input type=\"hidden\" name=\"form\" value=\"{token}\">\n<p><label>Your DID (<code>did:plc:</code>…) <input name=\"did\" size=\"40\" autocomplete=\"off\" required></label></p>\n<p><label><input type=\"radio\" name=\"terms\" value=\"accept\" required> I accept the terms, version {v}, shown above.</label><br>\n<label><input type=\"radio\" name=\"terms\" value=\"keep\"> I am renewing, and keep the version I accepted before.</label></p>\n<p><button type=\"submit\">Sign in at my provider</button></p>\n</form>\n<p><a href=\"/revoke\">Revoke a pass</a></p>",
+            "<p>{test}</p>\n<h2>The terms, version {v}</h2>\n{terms}<h2>The content ceiling (RFD 0005, F15)</h2>\n<p>{ceiling}</p>\n<h2>What is recorded</h2>\n<p>{recorded}</p>\n<h2>Sign in</h2>\n<form method=\"post\" action=\"/\">\n<input type=\"hidden\" name=\"form\" value=\"{token}\">\n<p><label>Your DID (<code>did:plc:</code>…) <input name=\"did\" size=\"40\" autocomplete=\"off\" required></label></p>\n<p><label><input type=\"radio\" name=\"terms\" value=\"accept\" required> I accept the terms, version {v}, shown above.</label><br>\n<label><input type=\"radio\" name=\"terms\" value=\"keep\"> I am renewing, and keep the version I accepted before.</label></p>\n<p><button type=\"submit\">Sign in at my provider</button></p>\n</form>\n<p><a href=\"/revoke\">Revoke a pass</a></p>",
             test = escape(TEST_INSTANCE),
             v = escape(terms_version),
-            terms = escape(terms),
-            warning = escape(warning),
+            terms = terms_html(terms, warning),
             ceiling = escape(CONTENT_CEILING),
             recorded = escape(RECORDED),
             token = escape(form_token),
@@ -200,16 +374,78 @@ mod tests {
         assert_eq!(operator_warning("1. a\n2. b\n"), None);
     }
 
+    /// Terms shaped like `rfd`'s `terms-1.md`, with markup and entities.
+    const TERMS: &str = "# Contribution terms, version 1\n\nPart of RFD 0008. It is <b>not</b> legal advice & makes no claim.\n\n1. **What you offer.** Code under the Unlicense; every file in `world` is content.\n2. **Who.** The agent's operator, \"bound\" <too>.\n4. **Operators, be warned** (the project owner's words): \"whatever context the agent has <available> & more. This is public, after all.\"\n5. **What is refused.** *Wording* copied\n   from a work under copyright.\n\nAccepting this version means you have been shown it in full.\n";
+
+    fn page() -> String {
+        let warning = operator_warning(TERMS).unwrap();
+        index("1", TERMS, warning, "tok")
+    }
+
     #[test]
     fn page_index_shows_everything_m13_asks_escaped() {
         let page = index("1", "<script>terms</script>", "4. warn", "tok");
         assert!(page.contains("&lt;script&gt;terms&lt;/script&gt;"));
         assert!(!page.contains("<script>"));
-        assert!(page.contains("4. warn"));
+        let page = index("1", "1. a\n4. warn\n", "4. warn", "tok");
+        assert!(page.contains("<li value=\"4\" class=\"warn\">warn</li>"));
         assert!(page.contains("The content ceiling is R."));
         assert!(page.contains("permanently"));
         assert!(page.contains(TEST_INSTANCE));
         assert!(page.contains("value=\"tok\""));
+    }
+
+    #[test]
+    fn the_terms_are_rendered_and_every_character_escaped() {
+        let page = page();
+        let terms = terms_html(TERMS, operator_warning(TERMS).unwrap());
+        assert!(terms.starts_with("<h3>Contribution terms, version 1</h3>\n"));
+        assert!(terms.contains(
+            "<p>Part of RFD 0008. It is &lt;b&gt;not&lt;/b&gt; legal advice &amp; makes no claim.</p>"
+        ));
+        assert!(terms.contains("<ol>\n<li value=\"1\"><strong>What you offer.</strong> Code under the Unlicense; every file in <code>world</code> is content.</li>"));
+        assert!(terms.contains(
+            "<li value=\"2\"><strong>Who.</strong> The agent&#39;s operator, &quot;bound&quot; &lt;too&gt;.</li>"
+        ));
+        // A continuation line joins its item.
+        assert!(terms.contains(
+            "<li value=\"5\"><strong>What is refused.</strong> <em>Wording</em> copied from a work under copyright.</li>\n</ol>\n"
+        ));
+        assert!(
+            terms
+                .ends_with("<p>Accepting this version means you have been shown it in full.</p>\n")
+        );
+        for raw in ["<b>", "<too>", "<available>", "& more", "\"bound\""] {
+            assert!(!page.contains(raw), "{raw} is not escaped");
+        }
+        for marker in ["**", "`", "# ", "\n1. ", "*Wording*"] {
+            assert!(!page.contains(marker), "{marker:?} is on the page");
+        }
+    }
+
+    #[test]
+    fn the_warning_is_set_apart_once_in_place() {
+        let page = page();
+        assert_eq!(page.matches("Operators, be warned").count(), 1, "{page}");
+        assert_eq!(page.matches("class=\"warn\"").count(), 1);
+        assert!(page.contains("<li value=\"4\" class=\"warn\"><strong>Operators, be warned</strong> (the project owner&#39;s words): &quot;whatever context the agent has &lt;available&gt; &amp; more. This is public, after all.&quot;</li>"));
+    }
+
+    #[test]
+    fn unpartnered_markers_are_written_as_they_stand() {
+        let mut out = String::new();
+        inline(&mut out, "a ** b ` c * d 2*3 <x>");
+        assert_eq!(out, "a ** b ` c * d 2*3 &lt;x&gt;");
+        let mut out = String::new();
+        inline(&mut out, "**`<i>`** *a <b>*");
+        assert_eq!(
+            out,
+            "<strong><code>&lt;i&gt;</code></strong> <em>a &lt;b&gt;</em>"
+        );
+        assert_eq!(
+            terms_html("- a\n- `b`\n\n####### c\n", ""),
+            "<ul>\n<li>a</li>\n<li><code>b</code></li>\n</ul>\n<p>####### c</p>\n"
+        );
     }
 
     #[test]
@@ -264,8 +500,13 @@ mod tests {
     }
 
     #[test]
-    fn the_ceiling_is_f15_in_full() {
-        assert!(CONTENT_CEILING.contains("(Author's proposal, not a ruling.)"));
+    fn the_ceiling_is_f15_without_its_provenance_label() {
+        let page = page();
+        assert!(page.contains("<h2>The content ceiling (RFD 0005, F15)</h2>"));
+        assert!(page.contains(&escape(CONTENT_CEILING)));
+        assert!(CONTENT_CEILING.ends_with("detailed dwelling on torture."));
+        assert!(!page.contains("not a ruling"));
+        assert!(!page.contains("proposal"));
     }
 
     #[test]
