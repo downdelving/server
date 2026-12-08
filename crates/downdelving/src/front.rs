@@ -1,0 +1,965 @@
+//! The MCP front door: the listener, the switch and the pass (RFD 0012 W2,
+//! W5, W7 steps 1 to 3, W21, W22).
+//!
+//! *This module lives on the branch `front-door/mcp` only.* RFD 0011 Z6's
+//! `doors` job fails any build that prints a door with no registry entry,
+//! "so it fails any build of `main` that carries a front door ... Until then
+//! a front door is built only on a branch and run only in a test instance"
+//! (RFD 0012 W1). Nothing here may reach `main` until a `gate` RFD naming
+//! Z6 changes that.
+//!
+//! # The switch (W2)
+//!
+//! Off unless the configuration read at start says `[mcp] door = true`
+//! (`crate::config`), which anywhere but a test instance is for a gate RFD
+//! alone. It needs the ledger, the terms version and the policy, or the
+//! server does not start. When it is on, the milestone's door is not bound
+//! in that run (`crate::serve`), so a back-door session never meets a front
+//! door's on one character (W8; 0011 Z10). Any project session may turn it
+//! off, by removing the setting and restarting the server, and reports it.
+//! `doors` prints its row, [`crate::doors::MCP_FRONT_DOOR`], with the
+//! setting.
+//!
+//! # The socket (W5; RFD 0008 I14)
+//!
+//! `<data>/mcp/mcp.sock`, mode 0600, in a directory of mode 0700, bound by
+//! `crate::door::bind` from the row. At each connection the server reads the
+//! peer's user from the operating system and closes, unanswered, a
+//! connection from any user but its own or the superuser, logging it (as
+//! RFD 0011 Z8 asks of back doors and the porter's interface does). So,
+//! today, every peer is the server's own user, and all of them count as one
+//! "address" for W22's limit on wrong credentials from one address.
+//!
+//! # The pass (W5, W7 step 2; RFD 0008 I3, I4, I13; RFD 0019 M14)
+//!
+//! The connection's first line is the pass alone, `ddpass1_` and its
+//! base32, ended by `\n` (a `\r` before it is dropped). It is never JSON, so
+//! nothing parses it, and it is never logged, echoed, put in an error, an
+//! argument, an environment variable or a result: it is read byte by byte
+//! from the socket into one buffer, so no buffered reader holds it, hashed
+//! with SHA-256 as the porter hashes it (`downdelving_store::passes::
+//! pass_hash`), and the buffer is zeroed. Only the hash is kept, for the
+//! session's life, to re-check the pass. The zeroing is best effort: the
+//! hash function's own state and the kernel's socket buffer are not this
+//! module's, and `zeroize` is no dependency of this crate.
+//!
+//! The hash is looked up in the run's one live-pass table,
+//! [`crate::interface::SharedEnrolment`], the table the porter's interface
+//! admits to and revokes from (M14), so a revocation through the interface
+//! is seen at the next lookup. That table's lock is a `std` mutex the
+//! interface holds across the ledger's fsyncs, so every lookup here runs in
+//! `spawn_blocking`, never on the runtime's one thread (obligation from the
+//! review of server #39).
+//!
+//! *Every failure is answered alike* (I13; W7 step 2): unknown, expired,
+//! revoked, a line too long to be a pass, a line that is not UTF-8. Each
+//! gets the same bytes, [`REFUSED`], sent [`FAILURE_DELAY`] after the line
+//! was read, whatever the lookup took (up to that delay: a lookup stalled
+//! longer than it, behind a ledger write, shows). The class is logged for
+//! the operator (`downdelving_store::passes`: "The refusal's class is for
+//! the operator's log"); the line never is. A wrong line may be followed by
+//! another on the same connection; the third closes it (W22). One case
+//! differs, by necessity: a line longer than any pass closes the connection
+//! after its answer, since the rest of it is never read, and that says
+//! nothing about any pass.
+//!
+//! A right pass is answered with nothing: the client goes on to
+//! `initialize`. Past ten wrong lines in an hour, from any peer, every
+//! answer to the pass line waits [`SLOWED_DELAY`], a right one's included
+//! (W22).
+//!
+//! # Opening (W7 step 3) and the session
+//!
+//! A proved account asks the world loop to open a session for it
+//! (`WorldHandle::open_for`). Past capacity, or past the account's own four
+//! (W22, 0013's handoff; `downdelving_core::session`), the loop refuses and
+//! changes nothing, and the door sends its refusal and closes (F5). The
+//! session opens unattached. What W7 step 4 shows it, and the tools made
+//! from `core`'s table (W10, W15), come in the next step; this door answers
+//! the protocol's fixed methods only (`initialize`, `ping`, `tools/list`,
+//! which lists nothing yet, and MCP's notifications).
+//!
+//! Requests are taken *one at a time* (W5, W16): a request is read only once
+//! the previous one is answered, which `WorldHandle::request` and `wait`
+//! rely on (a concurrent wait and request on one session could duplicate
+//! events; obligation from the review of server #38).
+//!
+//! *Every request re-checks the pass* (RFD 0008 I4: "Expiry and revocation
+//! end sessions and take nothing else"), and so does a watch every
+//! [`RECHECK`] while the connection is idle. A pass no longer live ends the
+//! session: the door says so in words that do not say why (expired and
+//! revoked alike), closes the session in the world, where the character is
+//! away and still held (F5; 0006 P33), and closes the connection.
+//!
+//! # Limits (W22)
+//!
+//! Before anything is read (W7 step 1): at most [`MAX_UNPROVED`]
+//! connections that have not proved an account; a further one is told so,
+//! and closed. Then [`PRESENT_TIME`] to present a pass; [`WRONG_PER_CONNECTION`]
+//! wrong lines and the connection is closed; past [`WRONG_PER_ADDRESS`] in
+//! [`ADDRESS_WINDOW`], each answer to the pass line waits [`SLOWED_DELAY`].
+//! Once open: a message is at most [`MAX_MESSAGE`] bytes, and a longer one
+//! is refused and the connection closed; at most [`PER_SECOND`] requests in
+//! any second and [`PER_MINUTE`] in any minute, each further one refused,
+//! having done nothing. Reaching a limit refuses or delays, and takes
+//! nothing (F5).
+//!
+//! # The log (W21; RFD 0011 Z11)
+//!
+//! `<data>/door.log`, mode 0600, apart from the use log, never published,
+//! kept [`LOG_KEPT`]: older lines are dropped when the log is opened, and
+//! again whenever its oldest line is a day past that. One JSON object a
+//! line. Logged: each connection, with the door and the time; each failed
+//! attempt, with its class; each session's opening and close, with the
+//! account identifier; each request's method, if it is one this door
+//! answers, or `unmatched`, and its outcome; each limit reached. Never
+//! logged: a pass, or any line read where a pass was asked for; a request's
+//! line, words or arguments; a DID or a handle; an address (none exists on
+//! a Unix socket). A line that cannot be written is said on standard error
+//! and the connection goes on, as with the porter's interface; RFD 0011's
+//! use log and its K3 bind back doors, and this is not one.
+
+use std::collections::VecDeque;
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufRead, Write};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+use std::pin::pin;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use downdelving_content::nofollow;
+use downdelving_core::WorldHandle;
+use downdelving_core::event::render;
+use downdelving_core::session::Opening;
+use downdelving_store::enrolment::Enrolment;
+use downdelving_store::passes::{Lookup, Refusal, pass_hash};
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::UnixStream;
+use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::sync::watch;
+use tokio::time::Instant;
+
+use crate::door::stopping;
+use crate::doors::{Door, MCP_FRONT_DOOR};
+use crate::mcp::{self, Incoming, Method};
+use crate::uselog::{sync_dir, utc_timestamp};
+
+/// The door's log's name in the data directory (W21).
+pub const DOOR_LOG: &str = "door.log";
+
+/// How long the log keeps a line: 30 days (W21).
+pub const LOG_KEPT: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+
+/// The longest message once a session is open: 64 KiB (W22), above the
+/// longest command.
+pub const MAX_MESSAGE: usize = 64 * 1024;
+
+/// The longest pass line, its `\n` included: a pass is 60 bytes (M14), so
+/// this is room and no more. A longer line is no pass.
+pub const MAX_PASS_LINE: usize = 128;
+
+/// Time to present a pass, from the connection's acceptance (W22).
+pub const PRESENT_TIME: Duration = Duration::from_secs(60);
+
+/// Wrong pass lines on one connection before it is closed (W22).
+pub const WRONG_PER_CONNECTION: usize = 3;
+
+/// Wrong pass lines from one address after which every answer to it waits
+/// [`SLOWED_DELAY`] (W22).
+pub const WRONG_PER_ADDRESS: usize = 10;
+
+/// The window [`WRONG_PER_ADDRESS`] is counted over (W22: "in an hour").
+pub const ADDRESS_WINDOW: Duration = Duration::from_secs(60 * 60);
+
+/// The one delay before every failure's answer: 1 second, a guess (plan B1).
+pub const FAILURE_DELAY: Duration = Duration::from_secs(1);
+
+/// The delay before every answer to a slowed address (W22).
+pub const SLOWED_DELAY: Duration = Duration::from_secs(5);
+
+/// Connections that have not yet proved an account (W22: 32 for each door).
+pub const MAX_UNPROVED: usize = 32;
+
+/// Requests from one session in any second, and in any minute, `wait`
+/// included (W22).
+pub const PER_SECOND: usize = 5;
+pub const PER_MINUTE: usize = 60;
+
+/// How often an idle session's pass is re-checked: 60 seconds, a guess.
+pub const RECHECK: Duration = Duration::from_secs(60);
+
+/// The JSON-RPC error code of every refusal this door sends.
+pub const REFUSAL_CODE: i64 = -32001;
+
+/// The answer to every failed pass line, whatever failed (I13): fixed
+/// bytes, ending in `\n`, holding nothing of the line.
+pub const REFUSED: &str = concat!(
+    r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32001,"message":"#,
+    r#""That was not a live pass, and nothing was done. Send a live pass alone on the first line; a new pass comes only from a new sign-in.""#,
+    "}}\n"
+);
+
+/// What a connection is told past [`MAX_UNPROVED`] (W7 step 1).
+pub const BUSY: &str = "Too many connections are waiting to present a pass, and nothing was done. Connect again in a moment.";
+
+/// What a session is told when its pass is no longer live (I4). The words
+/// do not say whether it expired or was revoked (I13).
+pub const ENDED: &str = "This session has ended, because its pass is no longer live. Nothing else changed: its character, if any, is away and still held. A new pass comes only from a new sign-in.";
+
+/// What a request past [`PER_SECOND`] or [`PER_MINUTE`] is told (W22).
+pub const TOO_MANY: &str = "Too many requests: at most 5 in any second and 60 in any minute. Nothing was done; send it again in a moment.";
+
+/// What a message past [`MAX_MESSAGE`] is told, before the connection
+/// closes (W22).
+pub const TOO_LONG: &str =
+    "A message may be at most 65536 bytes, and nothing was done. The connection is closing.";
+
+/// What a request for a method this door does not answer is told. It does
+/// not repeat the method (W12, W21: a line's words go nowhere).
+pub const UNMATCHED: &str =
+    "This door answers initialize, ping and tools/list only, and nothing was done.";
+
+/// What a line that is not one JSON-RPC message is told.
+pub const NOT_A_MESSAGE: &str =
+    "That line is not one JSON-RPC request, and nothing was done. Send one JSON object a line.";
+
+/// What a session is told when the world cannot open it.
+pub const NOT_OPENED: &str =
+    "The world could not open a session, and nothing changed. Connect again later.";
+
+/// The door's limits and delays: the constants above, and in tests shorter
+/// delays, so that no test waits a real second for each failure.
+#[derive(Debug, Clone)]
+pub struct Limits {
+    pub present: Duration,
+    pub failure_delay: Duration,
+    pub slowed_delay: Duration,
+    pub recheck: Duration,
+    pub max_unproved: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Limits {
+        Limits {
+            present: PRESENT_TIME,
+            failure_delay: FAILURE_DELAY,
+            slowed_delay: SLOWED_DELAY,
+            recheck: RECHECK,
+            max_unproved: MAX_UNPROVED,
+        }
+    }
+}
+
+/// A live pass, as the door holds it for a session: the account it proves.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Proved {
+    pub account: String,
+}
+
+/// What the door needs of the live-pass table: one lookup by hash, answered
+/// with the account, or the refusal's class for the log. The run's
+/// [`crate::interface::SharedEnrolment`] is the only implementation outside
+/// tests. Called only from `spawn_blocking` (see the module's
+/// documentation).
+pub trait Passes: Send + Sync + 'static {
+    fn live(&self, hash: &str, now: u64) -> Result<Proved, &'static str>;
+}
+
+impl Passes for Mutex<Enrolment> {
+    /// A poisoned lock refuses every pass (as `SharedEnrolment` says a door
+    /// must): it fails closed rather than read a table another holder left
+    /// half-changed.
+    fn live(&self, hash: &str, now: u64) -> Result<Proved, &'static str> {
+        let Ok(table) = self.lock() else {
+            return Err("unavailable");
+        };
+        classify(table.lookup_hash(hash, now))
+    }
+}
+
+/// A lookup, as the door answers it.
+pub fn classify(lookup: Lookup) -> Result<Proved, &'static str> {
+    match lookup {
+        Lookup::Live(p) => Ok(Proved { account: p.account }),
+        Lookup::Refused(Refusal::Unknown) => Err("unknown"),
+        Lookup::Refused(Refusal::Expired) => Err("expired"),
+        Lookup::Refused(Refusal::Revoked) => Err("revoked"),
+    }
+}
+
+/// Seconds since the Unix epoch, by the server's clock (RFD 0006 P22),
+/// against which a pass's expiry is read.
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// Wrong pass lines from the one address (all peers, see the module's
+/// documentation), within [`ADDRESS_WINDOW`].
+#[derive(Debug, Default)]
+pub struct Strikes {
+    at: VecDeque<Instant>,
+}
+
+impl Strikes {
+    fn forget_before(&mut self, now: Instant) {
+        while self
+            .at
+            .front()
+            .is_some_and(|t| now.saturating_duration_since(*t) >= ADDRESS_WINDOW)
+        {
+            self.at.pop_front();
+        }
+    }
+
+    /// Whether answers to the address are slowed at `now`: it has given
+    /// [`WRONG_PER_ADDRESS`] wrong lines within the window.
+    pub fn slowed(&mut self, now: Instant) -> bool {
+        self.forget_before(now);
+        self.at.len() >= WRONG_PER_ADDRESS
+    }
+
+    /// Counts a wrong line at `now`.
+    pub fn strike(&mut self, now: Instant) {
+        self.forget_before(now);
+        self.at.push_back(now);
+    }
+}
+
+/// One session's requests within the last minute (W22).
+#[derive(Debug, Default)]
+pub struct Rate {
+    at: VecDeque<Instant>,
+}
+
+impl Rate {
+    /// Counts a request at `now` and says yes, or says no and counts
+    /// nothing: at most [`PER_SECOND`] in any second and [`PER_MINUTE`] in
+    /// any minute.
+    pub fn admit(&mut self, now: Instant) -> bool {
+        let minute = Duration::from_secs(60);
+        let second = Duration::from_secs(1);
+        while self
+            .at
+            .front()
+            .is_some_and(|t| now.saturating_duration_since(*t) >= minute)
+        {
+            self.at.pop_front();
+        }
+        let in_second = self
+            .at
+            .iter()
+            .rev()
+            .take_while(|t| now.saturating_duration_since(**t) < second)
+            .count();
+        if self.at.len() >= PER_MINUTE || in_second >= PER_SECOND {
+            return false;
+        }
+        self.at.push_back(now);
+        true
+    }
+}
+
+/// The door's log (W21): `<data>/door.log`.
+pub struct DoorLog {
+    path: PathBuf,
+    inner: Mutex<LogFile>,
+}
+
+struct LogFile {
+    file: File,
+    /// The oldest line's time, seconds since the Unix epoch, if any.
+    oldest: Option<u64>,
+}
+
+/// Opens `path` for appending, owner-only, without following a link, and
+/// refuses anything but a regular file (as the use log and the interface's
+/// log do).
+fn open_append(path: &Path) -> Result<File, String> {
+    let shown = path.display();
+    let file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .custom_flags(nofollow::NOFOLLOW | nofollow::NONBLOCK)
+        .open(path)
+        .map_err(|e| format!("cannot open {shown} (a link there is refused): {e}"))?;
+    let m = file
+        .metadata()
+        .map_err(|e| format!("cannot inspect {shown}: {e}"))?;
+    if !m.is_file() {
+        return Err(format!(
+            "{shown} exists and is not a regular file; move it aside and start again"
+        ));
+    }
+    file.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600))
+        .map_err(|e| format!("cannot set the mode of {shown}: {e}"))?;
+    Ok(file)
+}
+
+/// A line's time, if it is a line this log wrote.
+fn line_time(line: &str) -> Option<u64> {
+    serde_json::from_str::<Value>(line)
+        .ok()?
+        .get("at")?
+        .as_u64()
+}
+
+impl DoorLog {
+    /// Opens the log in the data directory, dropping lines older than
+    /// [`LOG_KEPT`].
+    pub fn open(data: &Path) -> Result<DoorLog, String> {
+        DoorLog::open_at(data, unix_now())
+    }
+
+    fn open_at(data: &Path, now: u64) -> Result<DoorLog, String> {
+        let path = data.join(DOOR_LOG);
+        let file = open_append(&path)?;
+        let log = DoorLog {
+            path,
+            inner: Mutex::new(LogFile { file, oldest: None }),
+        };
+        {
+            let mut inner = log.inner.lock().map_err(|_| "poisoned".to_string())?;
+            log.prune(&mut inner, now)?;
+        }
+        Ok(log)
+    }
+
+    /// Rewrites the log without its lines older than [`LOG_KEPT`] at `now`,
+    /// then reopens it. A line it cannot read a time from is dropped with
+    /// them: only a line torn by a crash is such a line. The new file is
+    /// written beside the old, synced, and renamed over it, so a crash
+    /// leaves one or the other.
+    fn prune(&self, inner: &mut LogFile, now: u64) -> Result<(), String> {
+        let shown = self.path.display();
+        let cut = now.saturating_sub(LOG_KEPT.as_secs());
+        let file = File::open(&self.path).map_err(|e| format!("cannot read {shown}: {e}"))?;
+        let mut kept = String::new();
+        let mut oldest = None;
+        let mut dropped = false;
+        for line in std::io::BufReader::new(file).lines() {
+            let line = line.map_err(|e| format!("cannot read {shown}: {e}"))?;
+            match line_time(&line) {
+                Some(t) if t >= cut => {
+                    oldest = Some(oldest.map_or(t, |o: u64| o.min(t)));
+                    kept.push_str(&line);
+                    kept.push('\n');
+                }
+                _ => dropped = true,
+            }
+        }
+        if dropped {
+            let new = self.path.with_extension("log.new");
+            let _ = fs::remove_file(&new);
+            let mut f = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .custom_flags(nofollow::NOFOLLOW)
+                .open(&new)
+                .map_err(|e| format!("cannot write {}: {e}", new.display()))?;
+            f.write_all(kept.as_bytes())
+                .and_then(|()| f.sync_all())
+                .map_err(|e| format!("cannot write {}: {e}", new.display()))?;
+            fs::rename(&new, &self.path).map_err(|e| format!("cannot replace {shown}: {e}"))?;
+            if let Some(dir) = self.path.parent() {
+                let _ = sync_dir(dir);
+            }
+            inner.file = open_append(&self.path)?;
+        }
+        inner.oldest = oldest;
+        Ok(())
+    }
+
+    /// Appends `record` with the time. A failure is said on standard error.
+    pub fn write(&self, record: Value) {
+        self.write_at(record, unix_now());
+    }
+
+    fn write_at(&self, mut record: Value, now: u64) {
+        record["at"] = json!(now);
+        record["time"] = json!(utc_timestamp(UNIX_EPOCH + Duration::from_secs(now)));
+        let mut line = record.to_string();
+        line.push('\n');
+        let written = match self.inner.lock() {
+            Ok(mut inner) => {
+                let due = inner
+                    .oldest
+                    .is_some_and(|o| now.saturating_sub(o) > LOG_KEPT.as_secs() + 86_400);
+                let pruned = if due {
+                    self.prune(&mut inner, now)
+                } else {
+                    Ok(())
+                };
+                if inner.oldest.is_none() {
+                    inner.oldest = Some(now);
+                }
+                pruned.and(
+                    inner
+                        .file
+                        .write_all(line.as_bytes())
+                        .map_err(|e| e.to_string()),
+                )
+            }
+            Err(_) => Err("the log's lock is poisoned".to_string()),
+        };
+        if let Err(e) = written {
+            eprintln!("downdelving: the front door's log could not be written: {e}");
+        }
+    }
+}
+
+/// What every connection to the front door shares.
+pub struct Front {
+    pub door: &'static Door,
+    pub passes: Arc<dyn Passes>,
+    pub log: DoorLog,
+    pub limits: Limits,
+    /// The server's own user, read from the socket it bound.
+    pub own_uid: u32,
+    /// The terms version in force (RFD 0019 M13), for W7 step 4, which the
+    /// next step builds.
+    pub terms: String,
+    unproved: AtomicUsize,
+    strikes: Mutex<Strikes>,
+    connections: AtomicU64,
+}
+
+impl Front {
+    pub fn new(
+        passes: Arc<dyn Passes>,
+        log: DoorLog,
+        own_uid: u32,
+        terms: &str,
+        limits: Limits,
+    ) -> Front {
+        Front {
+            door: &MCP_FRONT_DOOR,
+            passes,
+            log,
+            limits,
+            own_uid,
+            terms: terms.to_string(),
+            unproved: AtomicUsize::new(0),
+            strikes: Mutex::new(Strikes::default()),
+            connections: AtomicU64::new(0),
+        }
+    }
+
+    fn record(&self, connection: u64, event: &str, mut fields: Value) {
+        fields["event"] = json!(event);
+        fields["door"] = json!(self.door.id);
+        fields["connection"] = json!(connection);
+        self.log.write(fields);
+    }
+
+    /// Whether answers are slowed now; a poisoned count slows them (fails
+    /// closed).
+    fn slowed(&self, now: Instant) -> bool {
+        self.strikes.lock().map_or(true, |mut s| s.slowed(now))
+    }
+
+    fn strike(&self, now: Instant) {
+        if let Ok(mut s) = self.strikes.lock() {
+            s.strike(now);
+        }
+    }
+
+    /// Looks `hash` up, off the runtime's thread.
+    async fn lookup(&self, hash: String) -> Result<Proved, &'static str> {
+        let passes = self.passes.clone();
+        tokio::task::spawn_blocking(move || passes.live(&hash, unix_now()))
+            .await
+            .unwrap_or(Err("unavailable"))
+    }
+}
+
+/// Counts a connection as unproved while it lives, or until it is proved.
+struct Unproved<'a>(&'a AtomicUsize);
+
+impl Drop for Unproved<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// A JSON-RPC error line from this door.
+fn refusal_line(id: Value, message: &str) -> String {
+    let mut line = mcp::error(id, REFUSAL_CODE, message).to_string();
+    line.push('\n');
+    line
+}
+
+/// Zeroes a buffer that held a pass line (best effort, see the module's
+/// documentation).
+fn wipe(buf: &mut [u8]) {
+    buf.fill(0);
+    std::hint::black_box(&*buf);
+}
+
+/// Sleeps until `until`, or returns false at once if the server stops.
+async fn pause(until: Instant, stop: &mut watch::Receiver<bool>) -> bool {
+    tokio::select! {
+        biased;
+        () = stopping(stop) => false,
+        () = tokio::time::sleep_until(until) => true,
+    }
+}
+
+/// How reading a pass line ended.
+enum PassLine {
+    /// A line, at most [`MAX_PASS_LINE`] bytes with its `\n`, which is
+    /// dropped (and a `\r` before it).
+    Line,
+    /// Longer than any pass: the rest is not read.
+    TooLong,
+    /// The connection closed, or failed, before a line.
+    Closed,
+}
+
+/// Reads one pass line into `buf`, byte by byte from the socket, so that no
+/// buffered reader holds the pass or reads past it.
+async fn read_pass_line(read: &mut OwnedReadHalf, buf: &mut Vec<u8>) -> PassLine {
+    let mut byte = [0u8; 1];
+    let line = loop {
+        match read.read(&mut byte).await {
+            Ok(0) | Err(_) if buf.is_empty() => break PassLine::Closed,
+            // A last line without its `\n` is still a line.
+            Ok(0) | Err(_) => break PassLine::Line,
+            Ok(_) if byte[0] == b'\n' => {
+                if buf.last() == Some(&b'\r') {
+                    buf.pop();
+                }
+                break PassLine::Line;
+            }
+            Ok(_) => {
+                buf.push(byte[0]);
+                if buf.len() >= MAX_PASS_LINE {
+                    break PassLine::TooLong;
+                }
+            }
+        }
+    };
+    wipe(&mut byte);
+    line
+}
+
+/// Serves one connection to the front door: W7's steps 1 to 3, then the
+/// session's requests, one at a time, until the client closes it, its pass
+/// is no longer live, or the server stops.
+pub async fn serve_connection(
+    stream: UnixStream,
+    front: Arc<Front>,
+    world: WorldHandle,
+    mut stop: watch::Receiver<bool>,
+) {
+    let n = front.connections.fetch_add(1, Ordering::SeqCst) + 1;
+    front.record(n, "connection", json!({}));
+    // Only the server's own user, or the superuser (RFD 0011 Z8, as the
+    // porter's interface does).
+    match stream.peer_cred() {
+        Ok(cred) if cred.uid() == front.own_uid || cred.uid() == 0 => {}
+        Ok(cred) => {
+            front.record(n, "refused-peer", json!({ "uid": cred.uid() }));
+            return;
+        }
+        Err(_) => {
+            front.record(n, "refused-peer", json!({ "uid": null }));
+            return;
+        }
+    }
+    let (mut read, mut write) = stream.into_split();
+
+    // W7 step 1: over the limit, refused before anything is read.
+    if front.unproved.fetch_add(1, Ordering::SeqCst) >= front.limits.max_unproved {
+        front.unproved.fetch_sub(1, Ordering::SeqCst);
+        front.record(n, "limit", json!({ "limit": "unproved-connections" }));
+        let _ = write
+            .write_all(refusal_line(Value::Null, BUSY).as_bytes())
+            .await;
+        return;
+    }
+    let unproved = Unproved(&front.unproved);
+
+    // W7 step 2.
+    let Some(proved) = prove(n, &front, &mut read, &mut write, &mut stop).await else {
+        return;
+    };
+    drop(unproved);
+
+    // W7 step 3.
+    let session = match world.open_for(&proved.proved.account).await {
+        Ok(Opening::Opened(s)) => s,
+        Ok(Opening::Refused(event)) => {
+            front.record(
+                n,
+                "refused-opening",
+                json!({ "account": proved.proved.account }),
+            );
+            let _ = write
+                .write_all(refusal_line(Value::Null, &render(&[event])).as_bytes())
+                .await;
+            return;
+        }
+        Err(_) => {
+            front.record(
+                n,
+                "failed-opening",
+                json!({ "account": proved.proved.account }),
+            );
+            let _ = write
+                .write_all(refusal_line(Value::Null, NOT_OPENED).as_bytes())
+                .await;
+            return;
+        }
+    };
+    front.record(n, "opened", json!({ "account": proved.proved.account }));
+    let why = serve_session(n, &front, read, &mut write, &proved, &mut stop).await;
+    world.close(session).await;
+    front.record(
+        n,
+        "closed",
+        json!({ "account": proved.proved.account, "why": why }),
+    );
+}
+
+/// A proved connection: the account, and the pass's hash, kept to re-check
+/// it (I4).
+struct Session {
+    proved: Proved,
+    hash: String,
+}
+
+/// W7 step 2: reads pass lines until one is live, the connection's wrong
+/// lines or time run out, or it closes. Every failure is answered alike.
+async fn prove(
+    n: u64,
+    front: &Front,
+    read: &mut OwnedReadHalf,
+    write: &mut OwnedWriteHalf,
+    stop: &mut watch::Receiver<bool>,
+) -> Option<Session> {
+    let deadline = Instant::now() + front.limits.present;
+    let mut wrong = 0;
+    loop {
+        let mut buf = Vec::with_capacity(MAX_PASS_LINE);
+        let read = tokio::select! {
+            biased;
+            () = stopping(stop) => None,
+            read = tokio::time::timeout_at(deadline, read_pass_line(read, &mut buf)) => Some(read),
+        };
+        let received = Instant::now();
+        let ended = match read {
+            None => true,
+            Some(Err(_)) => {
+                wipe(&mut buf);
+                front.record(n, "limit", json!({ "limit": "present-time" }));
+                let _ = write.write_all(REFUSED.as_bytes()).await;
+                return None;
+            }
+            Some(Ok(PassLine::Closed)) => true,
+            Some(Ok(_)) => false,
+        };
+        if ended {
+            wipe(&mut buf);
+            front.record(n, "closed-unproved", json!({}));
+            return None;
+        }
+        let too_long = buf.len() >= MAX_PASS_LINE;
+        let hash = match std::str::from_utf8(&buf) {
+            Ok(line) if !too_long => Some(pass_hash(line)),
+            _ => None,
+        };
+        wipe(&mut buf);
+        drop(buf);
+        let slowed = front.slowed(received);
+        let looked = match hash {
+            Some(h) => front.lookup(h.clone()).await.map(|p| (p, h)),
+            None => Err("malformed"),
+        };
+        match looked {
+            Ok((proved, hash)) => {
+                if slowed && !pause(received + front.limits.slowed_delay, stop).await {
+                    return None;
+                }
+                return Some(Session { proved, hash });
+            }
+            Err(class) => {
+                front.strike(received);
+                wrong += 1;
+                front.record(n, "failed", json!({ "class": class, "attempt": wrong }));
+                let delay = if slowed {
+                    front.limits.slowed_delay
+                } else {
+                    front.limits.failure_delay
+                };
+                if slowed {
+                    front.record(n, "limit", json!({ "limit": "slowed" }));
+                }
+                if !pause(received + delay, stop).await {
+                    return None;
+                }
+                if write.write_all(REFUSED.as_bytes()).await.is_err() {
+                    return None;
+                }
+                if wrong >= WRONG_PER_CONNECTION {
+                    front.record(n, "limit", json!({ "limit": "wrong-on-connection" }));
+                    return None;
+                }
+                if too_long {
+                    return None;
+                }
+            }
+        }
+    }
+}
+
+/// Resolves once the session's pass is no longer live, checking every
+/// `every`.
+async fn pass_lapses(front: &Front, hash: &str, account: &str, every: Duration) {
+    loop {
+        tokio::time::sleep(every).await;
+        if !still_live(front, hash, account).await {
+            return;
+        }
+    }
+}
+
+/// Whether the pass `hash` is live and still proves `account`.
+async fn still_live(front: &Front, hash: &str, account: &str) -> bool {
+    front
+        .lookup(hash.to_string())
+        .await
+        .is_ok_and(|p| p.account == account)
+}
+
+/// Serves an open session's requests, one at a time. Returns why it ended,
+/// for the log.
+async fn serve_session(
+    n: u64,
+    front: &Front,
+    read: OwnedReadHalf,
+    write: &mut OwnedWriteHalf,
+    session: &Session,
+    stop: &mut watch::Receiver<bool>,
+) -> &'static str {
+    let account = session.proved.account.as_str();
+    let mut reader = BufReader::new(read);
+    let mut rate = Rate::default();
+    let mut lapsed = pin!(pass_lapses(
+        front,
+        &session.hash,
+        account,
+        front.limits.recheck
+    ));
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        let mut limited = (&mut reader).take(MAX_MESSAGE as u64 + 1);
+        let read = tokio::select! {
+            biased;
+            () = stopping(stop) => return "stopping",
+            () = &mut lapsed => {
+                front.record(n, "ended", json!({ "account": account }));
+                let _ = write.write_all(refusal_line(Value::Null, ENDED).as_bytes()).await;
+                return "pass-not-live";
+            }
+            read = limited.read_until(b'\n', &mut buf) => read,
+        };
+        match read {
+            Ok(0) | Err(_) => return "client",
+            Ok(_) => {}
+        }
+        if buf.len() > MAX_MESSAGE {
+            front.record(n, "limit", json!({ "limit": "message-size" }));
+            let _ = write
+                .write_all(refusal_line(Value::Null, TOO_LONG).as_bytes())
+                .await;
+            return "message-size";
+        }
+        let incoming = match std::str::from_utf8(&buf) {
+            Ok(line) => mcp::classify(line.trim_end_matches('\n')),
+            Err(_) => Incoming::Invalid {
+                id: Value::Null,
+                code: mcp::PARSE_ERROR,
+                message: String::new(),
+            },
+        };
+        if !incoming.expects_reply() {
+            // Blank lines, responses and notifications: no reply, nothing
+            // done. MCP's notifications are accepted; any other is not acted
+            // on either.
+            continue;
+        }
+        let id = incoming.reply_id();
+        if !rate.admit(Instant::now()) {
+            front.record(n, "limit", json!({ "limit": "requests" }));
+            if write
+                .write_all(refusal_line(id, TOO_MANY).as_bytes())
+                .await
+                .is_err()
+            {
+                return "client";
+            }
+            continue;
+        }
+        // RFD 0008 I4: expiry and revocation end sessions.
+        if !still_live(front, &session.hash, account).await {
+            front.record(n, "ended", json!({ "account": account }));
+            let _ = write.write_all(refusal_line(id, ENDED).as_bytes()).await;
+            return "pass-not-live";
+        }
+        let (method, outcome, reply) = respond(front.door, incoming);
+        front.record(
+            n,
+            "request",
+            json!({ "method": method, "outcome": outcome }),
+        );
+        let mut line = reply.to_string();
+        line.push('\n');
+        if write.write_all(line.as_bytes()).await.is_err() {
+            return "client";
+        }
+    }
+}
+
+/// The reply to one request to `door`: the method's name for the log, or
+/// `unmatched`, the outcome, and the reply. No reply repeats the request.
+fn respond(door: &Door, incoming: Incoming) -> (&'static str, &'static str, Value) {
+    let (id, method, params) = match incoming {
+        Incoming::Request { id, method, params } => (id, method, params),
+        other => {
+            return (
+                "unmatched",
+                "refused",
+                mcp::error(other.reply_id(), mcp::INVALID_REQUEST, NOT_A_MESSAGE),
+            );
+        }
+    };
+    match door.methods.iter().find(|m| m.is_request(&method)) {
+        Some(Method::Initialize) => (
+            "initialize",
+            "done",
+            mcp::result(id, mcp::initialize_result(&params, door.instructions)),
+        ),
+        Some(Method::Ping) => ("ping", "done", mcp::result(id, json!({}))),
+        Some(Method::ToolsList) => (
+            "tools/list",
+            "done",
+            mcp::result(id, json!({ "tools": mcp::tool_definitions(door.tools) })),
+        ),
+        _ => (
+            "unmatched",
+            "refused",
+            mcp::error(id, mcp::METHOD_NOT_FOUND, UNMATCHED),
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -20,6 +20,15 @@
 //! the `stop` record. If the world loop stops on its own (a panic), the
 //! server does the same and exits non-zero.
 //!
+//! *The front door* (RFD 0012 W2, W5; `crate::front`), on the branch that
+//! carries it, is bound only when the configuration says `[mcp] door =
+//! true`, and then the milestone's door is not: one run serves one door,
+//! so a back-door session never plays a character a front-door session
+//! holds (W8; RFD 0011 Z10; plan section 3). Its socket is `mcp/mcp.sock`
+//! and its log `door.log`. The policy the configuration names (RFD 0009
+//! Y1) is read before anything listens, and one that cannot be read keeps
+//! the server shut.
+//!
 //! *The ledger* is opened and replayed at start when the configuration names
 //! its second copy, after the store's lock and before anything listens. If
 //! it cannot be shown whole, or its records cannot be read with certainty,
@@ -41,6 +50,7 @@ use std::time::{Duration, SystemTime};
 
 use downdelving_content::{Problem, World};
 use downdelving_core::WorldHandle;
+use downdelving_core::policy::Policy;
 use downdelving_store::SqliteStore;
 use downdelving_store::enrolment::Enrolment;
 use downdelving_store::ledger;
@@ -50,7 +60,8 @@ use tokio::task::JoinSet;
 
 use crate::config::Config;
 use crate::door;
-use crate::doors::{DOORS, PORTER_INTERFACE};
+use crate::doors::{MCP_FRONT_DOOR, MILESTONE_SOCKET_DOOR, PORTER_INTERFACE};
+use crate::front::{self, DoorLog, Front};
 use crate::interface::{self, Handler, InterfaceLog, Shared, SharedEnrolment};
 use crate::uselog::{UseLog, sync_dir, utc_timestamp};
 
@@ -63,6 +74,13 @@ pub const LEDGER_FILE: &str = "ledger";
 /// The porter's interface, ready to bind: the replayed ledger, shared, and
 /// the terms version in force.
 struct PorterInterface {
+    enrolment: SharedEnrolment,
+    terms: String,
+}
+
+/// The front door, ready to bind: the shared live-pass table and the terms
+/// version in force.
+struct FrontDoor {
     enrolment: SharedEnrolment,
     terms: String,
 }
@@ -92,6 +110,17 @@ pub fn run(world_dir: PathBuf, data_dir: PathBuf, config: Config) -> Result<(), 
     })?;
     say_problems("finding", &findings);
 
+    // The policy (RFD 0009 Y1), read once, before anything is opened or
+    // listens: one that cannot be read would allow nothing (Y17 item 4), so
+    // the server stays shut.
+    let policy = match &config.policy {
+        None => None,
+        Some(path) => Some(
+            Policy::load(path)
+                .map_err(|e| format!("{e}; the server stays shut (RFD 0009 Y1, Y17)"))?,
+        ),
+    };
+
     prepare_data_dir(&data_dir)?;
 
     // The store's lock comes first, so a second server on this data directory
@@ -119,17 +148,28 @@ pub fn run(world_dir: PathBuf, data_dir: PathBuf, config: Config) -> Result<(), 
             Some(enrolment)
         }
     };
-    let porter = match (config.porter, enrolment) {
+    // One table, for the interface and the front door alike (M14).
+    let enrolment = enrolment.map(interface::share);
+    let porter = match (config.porter, &enrolment) {
         (Some(p), Some(enrolment)) => Some(PorterInterface {
-            enrolment: interface::share(enrolment),
+            enrolment: enrolment.clone(),
             terms: p.terms,
         }),
         // The configuration refuses the interface without the ledger.
         (Some(_), None) => return Err("the porter's interface needs the ledger".into()),
         (None, _) => None,
     };
+    let front = match (config.mcp, enrolment) {
+        (Some(m), Some(enrolment)) => Some(FrontDoor {
+            enrolment,
+            terms: m.terms,
+        }),
+        // The configuration refuses the front door without the ledger.
+        (Some(_), None) => return Err("the MCP front door needs the ledger".into()),
+        (None, _) => None,
+    };
     let (handle, world_loop, notes) =
-        downdelving_core::start(world, store).map_err(|e| e.to_string())?;
+        downdelving_core::start_with_policy(world, store, policy).map_err(|e| e.to_string())?;
     for note in notes {
         say(note);
     }
@@ -147,7 +187,14 @@ pub fn run(world_dir: PathBuf, data_dir: PathBuf, config: Config) -> Result<(), 
         .enable_all()
         .build()
         .map_err(|e| format!("cannot start the runtime: {e}"))?;
-    let result = runtime.block_on(listen(&world_dir, &data_dir, handle, log.clone(), porter));
+    let result = runtime.block_on(listen(
+        &world_dir,
+        &data_dir,
+        handle,
+        log.clone(),
+        porter,
+        front,
+    ));
     // Connections have finished, or been given up on after DRAIN. Dropping
     // the runtime's tasks drops every world handle, so the world loop
     // finishes any command still queued (each logged before it was queued),
@@ -201,6 +248,7 @@ async fn listen(
     world: WorldHandle,
     log: Arc<UseLog>,
     porter: Option<PorterInterface>,
+    front: Option<FrontDoor>,
 ) -> Result<(), String> {
     // Signal handlers go in before the socket exists, so that nobody who can
     // reach the door can see a server that SIGHUP would kill.
@@ -239,18 +287,45 @@ async fn listen(
         }
     };
 
-    // The row is taken from the table `doors` prints. Serving more than one
-    // door would need a listener and an accept loop for each.
-    let &[row] = DOORS else {
-        return Err("this server serves exactly one door".to_string());
+    // Each door is bound from its row in the table `doors` prints. One run
+    // binds the milestone's door or the front door, never both (RFD 0012
+    // W2; plan section 3): the milestone's door is not bound in a run that
+    // turns the front door on.
+    let (milestone, front) = match front {
+        None => {
+            let row = &MILESTONE_SOCKET_DOOR;
+            let listener = door::bind(data_dir, row)?;
+            let socket = row.socket_path(data_dir);
+            say(format!(
+                "serving {} on {}",
+                world_dir.display(),
+                socket.display()
+            ));
+            (Some((listener, socket)), None)
+        }
+        Some(f) => {
+            let row = &MCP_FRONT_DOOR;
+            let listener = door::bind(data_dir, row)?;
+            let socket = row.socket_path(data_dir);
+            let own_uid = fs::metadata(&socket)
+                .map(|m| std::os::unix::fs::MetadataExt::uid(&m))
+                .map_err(|e| format!("cannot inspect {}: {e}", socket.display()))?;
+            let shared = Arc::new(Front::new(
+                f.enrolment,
+                DoorLog::open(data_dir)?,
+                own_uid,
+                &f.terms,
+                front::Limits::default(),
+            ));
+            say(format!(
+                "serving {} on {}, the MCP front door, for a test instance, terms version {}; the milestone's door is not bound in this run",
+                world_dir.display(),
+                socket.display(),
+                shared.terms
+            ));
+            (None, Some((listener, shared, socket)))
+        }
     };
-    let listener = door::bind(data_dir, row)?;
-    let socket = row.socket_path(data_dir);
-    say(format!(
-        "serving {} on {}",
-        world_dir.display(),
-        socket.display()
-    ));
 
     // Reloads run one at a time in their own task, so the door keeps
     // accepting while a new snapshot is built. Signals that arrive during a
@@ -269,10 +344,15 @@ async fn listen(
     let mut connections = JoinSet::new();
     let died = loop {
         tokio::select! {
-            accepted = listener.accept() => match accepted {
+            accepted = async {
+                match &milestone {
+                    Some((l, _)) => l.accept().await,
+                    None => std::future::pending().await,
+                }
+            } => match accepted {
                 Ok((stream, _)) => {
                     connections.spawn(door::serve_connection(
-                        row,
+                        &MILESTONE_SOCKET_DOOR,
                         stream,
                         world.clone(),
                         log.clone(),
@@ -280,6 +360,23 @@ async fn listen(
                     ));
                 }
                 Err(e) => say(format!("accept failed: {e}")),
+            },
+            accepted = async {
+                match &front {
+                    Some((l, _, _)) => l.accept().await,
+                    None => std::future::pending().await,
+                }
+            } => match (accepted, &front) {
+                (Ok((stream, _)), Some((_, shared, _))) => {
+                    connections.spawn(front::serve_connection(
+                        stream,
+                        shared.clone(),
+                        world.clone(),
+                        stopping.clone(),
+                    ));
+                }
+                (Err(e), _) => say(format!("the front door: accept failed: {e}")),
+                (Ok(_), None) => {}
             },
             accepted = async {
                 match &porter {
@@ -307,8 +404,14 @@ async fn listen(
         }
     };
     reloader.abort();
-    drop(listener);
-    let _ = fs::remove_file(&socket);
+    if let Some((l, socket)) = milestone {
+        drop(l);
+        let _ = fs::remove_file(socket);
+    }
+    if let Some((l, _, socket)) = front {
+        drop(l);
+        let _ = fs::remove_file(socket);
+    }
     if let Some((l, _, path)) = porter {
         drop(l);
         let _ = fs::remove_file(path);

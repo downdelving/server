@@ -11,13 +11,15 @@
 //! What stays out of this process (P3): git and GitHub, model calls and
 //! anything that spends money, identity providers. It makes no network
 //! connection of any kind. The configuration file (`crate::config`) is read
-//! once at start; without it, the ledger and the porter's interface are off.
+//! once at start; without it, the ledger, the porter's interface and, on the
+//! branch that carries it, the MCP front door (RFD 0012 W2) are off.
 
 mod allowlist;
 mod config;
 mod connect;
 mod door;
 mod doors;
+mod front;
 mod interface;
 mod mcp;
 mod serve;

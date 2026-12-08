@@ -9,8 +9,10 @@
 //! from the data directory (RFD 0006 P32), and `serve` refuses otherwise, on
 //! a test instance too (M17). Tests that open the ledger therefore need a
 //! directory on another device: `$DD_TEST_SECOND_DEVICE` if set, else
-//! `/dev/shm`, a tmpfs on Linux, so on CI. Where there is none (macOS, by
-//! default) they print that they were skipped and pass; what they check
+//! `/dev/shm`, a tmpfs on Linux, so on CI (`common::second_device`). Where
+//! there is none (macOS, by default) they print that they were skipped and
+//! pass, except in CI (`$CI` set), where they fail, so that a test that
+//! never ran is not taken for one that passed; what they check
 //! below the socket is also tested on one device in `downdelving_store`'s
 //! and the interface's unit tests. That a refused ledger write gives no pass
 //! is tested there, since a real device cannot be made to fail here.
@@ -19,18 +21,17 @@ mod common;
 
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use common::{Scratch, Server, wait_exit};
+use common::{Scratch, Second, Server, second_device, snapshot, wait_exit};
 use downdelving_store::passes::pass_hash;
 use serde_json::{Value, json};
 
 const DID: &str = "did:plc:abcdefghijklmnopqrstuvwx";
 const OTHER: &str = "did:plc:zyxwvutsrqponmlkjihgfedc";
-const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
 
 fn now() -> u64 {
     SystemTime::now()
@@ -41,44 +42,6 @@ fn now() -> u64 {
 
 fn pass(n: u32) -> String {
     format!("ddpass1_{n:052}")
-}
-
-/// A fresh directory on a device other than the scratch directory's, or
-/// `None` (see the module's documentation).
-fn second_device(tag: &str) -> Option<PathBuf> {
-    let base = std::env::var_os("DD_TEST_SECOND_DEVICE")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/dev/shm"));
-    let here = fs::metadata(std::env::temp_dir()).ok()?.dev();
-    if fs::metadata(&base).ok()?.dev() == here {
-        return None;
-    }
-    let dir = base.join(format!("dd-second-{tag}-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).ok()?;
-    Some(dir)
-}
-
-macro_rules! second_device_or_skip {
-    ($tag:expr) => {
-        match second_device($tag) {
-            Some(d) => Second(d),
-            None => {
-                eprintln!(
-                    "skipped: no directory on a second device (set DD_TEST_SECOND_DEVICE, or run on Linux with /dev/shm)"
-                );
-                return;
-            }
-        }
-    };
-}
-
-struct Second(PathBuf);
-
-impl Drop for Second {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
 }
 
 /// Writes `text` as the configuration file in the scratch root.
@@ -100,31 +63,6 @@ fn config_on(s: &Scratch, second: &Second) -> PathBuf {
 
 fn porter_socket(s: &Scratch) -> PathBuf {
     s.data().join("porter/porter.sock")
-}
-
-/// Writes an allowlist snapshot listing `did`, fetched at `fetched`, in the
-/// form `crate::allowlist` defines, as the step 4 script will.
-fn snapshot(s: &Scratch, name: &str, did: &str, fetched: u64) {
-    let dir = s.data().join("allowlist");
-    let snap = dir.join(name);
-    fs::create_dir_all(&snap).unwrap();
-    let list = format!(
-        "[[entry]]\ndid = \"{did}\"\nquote = \"This is my DID.\"\nwhere = \"owner record\"\nwhen = 2026-12-07\n"
-    );
-    let terms = "The terms, version 1.\n";
-    let mut manifest = format!("format = 1\ncommit = \"{COMMIT}\"\nfetched = {fetched}\n");
-    for (file, text) in [("allowlist.toml", list.as_str()), ("terms-1.md", terms)] {
-        fs::write(snap.join(file), text).unwrap();
-        manifest.push_str(&format!(
-            "\n[[file]]\nname = \"{file}\"\ncommit = \"{COMMIT}\"\nsha256 = \"{}\"\n",
-            pass_hash(text)
-        ));
-    }
-    fs::write(snap.join("snapshot.toml"), manifest).unwrap();
-    let link = dir.join(".next");
-    let _ = fs::remove_file(&link);
-    symlink(name, &link).unwrap();
-    fs::rename(&link, dir.join("current")).unwrap();
 }
 
 /// A connection to the porter's interface, as the porter makes one.
@@ -211,7 +149,9 @@ fn an_unknown_setting_keeps_serve_shut() {
 
 #[test]
 fn each_operation_over_the_socket() {
-    let second = second_device_or_skip!("ops");
+    let Some(second) = second_device("ops") else {
+        return;
+    };
     let s = Scratch::new("iface-ops");
     let path = config_on(&s, &second);
     snapshot(&s, "a", DID, now() - 60);
@@ -352,7 +292,9 @@ fn stays_shut(s: &Scratch, path: &Path, why: &str) {
 
 #[test]
 fn a_gap_in_the_ledger_keeps_serve_shut() {
-    let second = second_device_or_skip!("gap");
+    let Some(second) = second_device("gap") else {
+        return;
+    };
     let s = Scratch::new("iface-gap");
     let path = config_on(&s, &second);
     enrol_once(&s, &path, DID, 1);
@@ -367,7 +309,9 @@ fn a_gap_in_the_ledger_keeps_serve_shut() {
 
 #[test]
 fn copies_that_disagree_keep_serve_shut() {
-    let second = second_device_or_skip!("disagree");
+    let Some(second) = second_device("disagree") else {
+        return;
+    };
     let s = Scratch::new("iface-disagree");
     let path = config_on(&s, &second);
     enrol_once(&s, &path, DID, 1);
@@ -381,7 +325,9 @@ fn copies_that_disagree_keep_serve_shut() {
 
 #[test]
 fn a_missing_second_copy_keeps_serve_shut() {
-    let second = second_device_or_skip!("missing");
+    let Some(second) = second_device("missing") else {
+        return;
+    };
     let s = Scratch::new("iface-missing");
     let path = config_on(&s, &second);
     enrol_once(&s, &path, DID, 1);

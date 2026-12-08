@@ -6,7 +6,7 @@
 
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, symlink};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
@@ -14,6 +14,7 @@ use std::sync::mpsc::{Receiver, channel};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use downdelving_store::passes::pass_hash;
 use serde_json::{Value, json};
 
 pub const TIMEOUT: Duration = Duration::from_secs(15);
@@ -330,4 +331,76 @@ impl Drop for Client {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
+}
+
+/// A fresh directory on a device other than the scratch directory's, for
+/// the ledger's second copy (RFD 0006 P32): `$DD_TEST_SECOND_DEVICE` if set,
+/// else `/dev/shm`, a tmpfs on Linux. Where there is none (macOS, by
+/// default) it says the test is skipped and gives `None`; in CI (`$CI` set,
+/// as GitHub's runners set it) it panics instead, so that a skipped test is
+/// never taken for a passing one.
+pub fn second_device(tag: &str) -> Option<Second> {
+    let found = || -> Option<PathBuf> {
+        let base = std::env::var_os("DD_TEST_SECOND_DEVICE")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/dev/shm"));
+        let here = fs::metadata(std::env::temp_dir()).ok()?.dev();
+        if fs::metadata(&base).ok()?.dev() == here {
+            return None;
+        }
+        let dir = base.join(format!("dd-second-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).ok()?;
+        Some(dir)
+    };
+    match found() {
+        Some(dir) => Some(Second(dir)),
+        None => {
+            assert!(
+                std::env::var_os("CI").is_none(),
+                "no directory on a second device in CI; this test must run there"
+            );
+            eprintln!(
+                "skipped: no directory on a second device (set DD_TEST_SECOND_DEVICE, or run on Linux with /dev/shm)"
+            );
+            None
+        }
+    }
+}
+
+/// A directory on a second device, removed on drop.
+pub struct Second(pub PathBuf);
+
+impl Drop for Second {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// The commit an allowlist snapshot names in tests.
+pub const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
+
+/// Writes an allowlist snapshot listing `did`, fetched at `fetched`, in the
+/// form `crate::allowlist` defines, as the step 4 script will.
+pub fn snapshot(s: &Scratch, name: &str, did: &str, fetched: u64) {
+    let dir = s.data().join("allowlist");
+    let snap = dir.join(name);
+    fs::create_dir_all(&snap).unwrap();
+    let list = format!(
+        "[[entry]]\ndid = \"{did}\"\nquote = \"This is my DID.\"\nwhere = \"owner record\"\nwhen = 2026-12-07\n"
+    );
+    let terms = "The terms, version 1.\n";
+    let mut manifest = format!("format = 1\ncommit = \"{COMMIT}\"\nfetched = {fetched}\n");
+    for (file, text) in [("allowlist.toml", list.as_str()), ("terms-1.md", terms)] {
+        fs::write(snap.join(file), text).unwrap();
+        manifest.push_str(&format!(
+            "\n[[file]]\nname = \"{file}\"\ncommit = \"{COMMIT}\"\nsha256 = \"{}\"\n",
+            pass_hash(text)
+        ));
+    }
+    fs::write(snap.join("snapshot.toml"), manifest).unwrap();
+    let link = dir.join(".next");
+    let _ = fs::remove_file(&link);
+    symlink(name, &link).unwrap();
+    fs::rename(&link, dir.join("current")).unwrap();
 }

@@ -623,6 +623,12 @@ fn a_poisoned_table_refuses() {
 fn a_revocation_through_the_interface_is_seen_by_a_second_holder() {
     let d = data("shared-real");
     let Some(second) = second_device("shared-real") else {
+        // CI runs on Linux, which has /dev/shm: a skip there would hide a
+        // test that never ran, so it fails instead.
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "no directory on a second device in CI; this test must run there"
+        );
         eprintln!(
             "skipped: no directory on a second device (set DD_TEST_SECOND_DEVICE, or run on Linux with /dev/shm)"
         );
@@ -660,6 +666,14 @@ fn a_revocation_through_the_interface_is_seen_by_a_second_holder() {
     );
     assert!(matches!(held.lookup_hash(&hash(1), NOW), Lookup::Live(_)));
     drop(held);
+    // The front door reads the same table through its own lookup (RFD 0012
+    // W7 step 2): revoked, and live, as the interface left them.
+    use crate::front::Passes;
+    assert_eq!(door.live(&hash(0), NOW), Err("revoked"));
+    assert_eq!(
+        door.live(&hash(1), NOW).map(|p| p.account),
+        Ok(account.clone())
+    );
 
     // The other way: the second holder revokes, the interface lists none.
     door.lock().unwrap().revoke_pass(NOW, &hash(1)).unwrap();
