@@ -59,6 +59,8 @@ fn world(second_description: &str) -> World {
 struct SharedStore {
     state: Arc<Mutex<LiveState>>,
     fail: Arc<AtomicBool>,
+    /// Every change committed, in order.
+    log: Arc<Mutex<Vec<Change>>>,
 }
 
 impl Store for SharedStore {
@@ -75,6 +77,13 @@ impl Store for SharedStore {
         for (c, p) in &change.positions {
             s.positions.insert(c.clone(), p.clone());
         }
+        for (c, h) in &change.holds {
+            match h {
+                Some(h) => s.holds.insert(c.clone(), h.clone()),
+                None => s.holds.remove(c),
+            };
+        }
+        self.log.lock().unwrap().push(change.clone());
         Ok(())
     }
 }
@@ -201,11 +210,18 @@ async fn two_sessions_share_the_character() {
 
 #[test]
 fn clock_rescale_keeps_time_passed() {
-    let mut c = Clock::new(50, 1);
+    let ticks = Ticks::Manual(Arc::default());
+    let mut c = Clock::new(50, 1, ticks.clone());
+    ticks.advance(std::time::Duration::from_secs(3));
     c.rescale(10);
-    assert_eq!(c.base, 50);
-    assert_eq!(c.scale, 10);
-    assert!(c.now() >= 50);
+    assert_eq!(c.now(), 53);
+    assert_eq!(c.scale(), 10);
+    ticks.advance(std::time::Duration::from_secs(2));
+    assert_eq!(c.now(), 73);
+    // Earlier ticks read at the scale of their own segment.
+    assert_eq!(c.at(std::time::Duration::from_secs(1)), 51);
+    c.unscale();
+    assert_eq!(c.now(), 55);
 }
 
 #[test]
@@ -241,3 +257,5 @@ async fn closed_resolves_when_the_loop_dies() {
     w.closed().await;
     assert!(thread.join().is_err());
 }
+
+mod accounts;

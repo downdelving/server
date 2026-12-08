@@ -9,9 +9,10 @@
 //! line with a mark: the voice and tag as fixed words on an event's first
 //! line, [`CONTINUATION`] on its others, and [`QUOTED`] after that on each
 //! line of a quoted part. A name comes after the mark. Control characters are
-//! removed from everything, and so are bidirectional controls. So no line a door sends begins with words a
-//! resident, a script or content chose (W13), and the voice comes first, so a
-//! screen reader says it before the words (W14).
+//! removed from everything, and so are bidirectional controls. So no line a
+//! door sends begins with words a resident, a script or content chose (W13),
+//! and the voice comes first, so a screen reader says it before the words
+//! (W14).
 //!
 //! Nothing makes events yet: the milestone door still sends its own text.
 
@@ -40,6 +41,22 @@ fn is_bidi_control(c: char) -> bool {
     matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
 }
 
+/// Whether `c` is a zero-width format character: zero width space, non-joiner
+/// and joiner (U+200B to U+200D), word joiner (U+2060) and the byte order
+/// mark (U+FEFF). They show nothing, so a name of them alone would look
+/// blank. Text keeps them, as W12 leaves invisible characters in content to
+/// 0006 P5's `engine` RFD.
+fn is_zero_width(c: char) -> bool {
+    matches!(c, '\u{200b}'..='\u{200d}' | '\u{2060}' | '\u{feff}')
+}
+
+/// Whether a name drops `c`: the zero-width characters with no work to do
+/// in a name. The non-joiner and joiner (U+200C, U+200D) are kept, since
+/// Persian and Indic names need the one and emoji sequences the other.
+fn is_dropped_from_name(c: char) -> bool {
+    is_zero_width(c) && !matches!(c, '\u{200c}' | '\u{200d}')
+}
+
 /// Whether `c` ends a line: `\n`, and Unicode's line and paragraph
 /// separators (U+2028, U+2029). The renderer reads each as the start of a
 /// new, marked line, and never sends it as it came.
@@ -48,8 +65,9 @@ fn is_line_break(c: char) -> bool {
 }
 
 /// A character's name as a voice shows it (W13). Never blank: no control,
-/// bidirectional control or line break, and runs of whitespace folded to one
-/// space, with at least one other character left.
+/// bidirectional control, line break, zero width space, word joiner or byte
+/// order mark, and runs of whitespace folded to one space, with at least one
+/// character left that is neither whitespace nor zero-width.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Name(String);
 
@@ -58,10 +76,18 @@ impl Name {
     pub fn new(name: &str) -> Option<Name> {
         let kept: String = name
             .chars()
-            .filter(|c| !c.is_control() && !is_bidi_control(*c) && !is_line_break(*c))
+            .filter(|c| {
+                !c.is_control()
+                    && !is_bidi_control(*c)
+                    && !is_dropped_from_name(*c)
+                    && !is_line_break(*c)
+            })
             .collect();
         let folded = kept.split_whitespace().collect::<Vec<_>>().join(" ");
-        (!folded.is_empty()).then_some(Name(folded))
+        folded
+            .chars()
+            .any(|c| !is_zero_width(c) && !c.is_whitespace())
+            .then_some(Name(folded))
     }
 
     pub fn as_str(&self) -> &str {
@@ -637,6 +663,11 @@ mod tests {
             "\u{2028}",
             "\u{202e}",
             "\u{a0}\u{3000}",
+            "\u{200b}",
+            "\u{200b}\u{200c}\u{200d}\u{2060}\u{feff}",
+            " \u{200b} \u{feff} ",
+            "\u{200c}\u{200d}",
+            " \u{200c} \u{200d} ",
         ] {
             assert_eq!(Name::new(blank), None, "{blank:?}");
         }
@@ -644,6 +675,17 @@ mod tests {
             Name::new("  Old   Walker\t ").unwrap().as_str(),
             "Old Walker"
         );
+        assert_eq!(
+            Name::new("Wal\u{200b}ker\u{feff}").unwrap().as_str(),
+            "Walker"
+        );
+        // The non-joiner and joiner do work inside a name, and are kept.
+        for kept in [
+            "\u{645}\u{6cc}\u{200c}\u{646}\u{627}",
+            "\u{1f469}\u{200d}\u{1f52c}",
+        ] {
+            assert_eq!(Name::new(kept).unwrap().as_str(), kept);
+        }
         let e = Event::new(
             Kind::Notice,
             Tag::In,
