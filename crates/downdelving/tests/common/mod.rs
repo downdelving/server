@@ -430,3 +430,15 @@ pub fn snapshot_of(s: &Scratch, name: &str, dids: &[&str], fetched: u64) {
     symlink(name, &link).unwrap();
     fs::rename(&link, dir.join("current")).unwrap();
 }
+
+/// Returns a [`Second`] from the enclosing test, or returns from it, as
+/// [`second_device`] says (it panics in CI instead).
+#[macro_export]
+macro_rules! second_device_or_skip {
+    ($tag:expr) => {
+        match common::second_device($tag) {
+            Some(d) => d,
+            None => return,
+        }
+    };
+}
