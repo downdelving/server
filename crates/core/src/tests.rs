@@ -59,6 +59,8 @@ fn world(second_description: &str) -> World {
 struct SharedStore {
     state: Arc<Mutex<LiveState>>,
     fail: Arc<AtomicBool>,
+    /// Every change committed, in order.
+    log: Arc<Mutex<Vec<Change>>>,
 }
 
 impl Store for SharedStore {
@@ -75,6 +77,13 @@ impl Store for SharedStore {
         for (c, p) in &change.positions {
             s.positions.insert(c.clone(), p.clone());
         }
+        for (c, h) in &change.holds {
+            match h {
+                Some(h) => s.holds.insert(c.clone(), h.clone()),
+                None => s.holds.remove(c),
+            };
+        }
+        self.log.lock().unwrap().push(change.clone());
         Ok(())
     }
 }
@@ -241,3 +250,5 @@ async fn closed_resolves_when_the_loop_dies() {
     w.closed().await;
     assert!(thread.join().is_err());
 }
+
+mod accounts;

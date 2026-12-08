@@ -17,9 +17,13 @@
 //!
 //! For the front doors of RFD 0012, which nothing serves yet, the crate also
 //! holds the one table of commands ([`table`], W10) and the events a session
-//! is shown, with the one text renderer ([`event`], W13, W14).
+//! is shown, with the one text renderer ([`event`], W13, W14), and sessions
+//! opened for an account, which attach, hold a lease and keep a pooled
+//! character for a while ([`session`], W7 to W9). The milestone's sessions
+//! are untouched by them.
 
 pub mod event;
+pub mod session;
 pub mod table;
 
 use std::collections::BTreeMap;
@@ -28,8 +32,10 @@ use std::thread::JoinHandle;
 use std::time::Instant;
 
 use downdelving_content::{Place, World};
-use downdelving_store::{Change, LiveState, Store, StoreError};
+use downdelving_store::{Change, Hold, LiveState, Store, StoreError};
 use tokio::sync::{mpsc, oneshot};
+
+use session::{AccountSession, Answer, Limits, Opening, Request};
 
 /// Identifies a session for as long as the server runs. Sessions are passing
 /// state (P12) and are not stored.
@@ -69,8 +75,19 @@ pub enum Command {
     Open {
         reply: oneshot::Sender<SessionId>,
     },
+    /// Opens a session for an account (RFD 0012 W7, step 3).
+    OpenFor {
+        account: String,
+        reply: oneshot::Sender<Opening>,
+    },
     Close {
         session: SessionId,
+    },
+    /// A request of an account's session ([`session`]).
+    Request {
+        session: SessionId,
+        request: Request,
+        reply: oneshot::Sender<Result<Answer, Failure>>,
     },
     Look {
         session: SessionId,
@@ -117,7 +134,26 @@ impl WorldHandle {
         self.ask(|reply| Command::Open { reply }).await
     }
 
-    /// Closes a session. The character stays where it is.
+    /// Opens a session for `account`, unattached (RFD 0012 W7, steps 3 and
+    /// 4), or refuses it past capacity or past the account's own limit,
+    /// changing nothing ([`session`]).
+    pub async fn open_for(&self, account: &str) -> Result<Opening, Failure> {
+        let account = account.to_string();
+        self.ask(|reply| Command::OpenFor { account, reply }).await
+    }
+
+    /// Takes up a request of a session [`open_for`](Self::open_for) opened.
+    pub async fn request(&self, session: SessionId, request: Request) -> Result<Answer, Failure> {
+        self.ask(|reply| Command::Request {
+            session,
+            request,
+            reply,
+        })
+        .await?
+    }
+
+    /// Closes a session. The character stays where it is; one an account
+    /// played is away, and its hold runs on (0007 D19).
     pub async fn close(&self, session: SessionId) {
         let _ = self.tx.send(Command::Close { session }).await;
     }
@@ -186,9 +222,22 @@ impl Clock {
 /// with no position, or in a place that no longer exists, is put in the first
 /// start place, P28) and the result committed. The thread runs until every
 /// [`WorldHandle`] is dropped, then commits the clock once more.
+///
+/// Sessions are not stored, so every hold whose character was played when
+/// the server stopped is dated away at the stored world time, which is the
+/// world time now (P15), and the characters held are reconciled as the
+/// played one is.
 pub fn start(
     world: World,
+    store: Box<dyn Store>,
+) -> Result<(WorldHandle, JoinHandle<()>, Vec<String>), StoreError> {
+    start_with(world, store, Limits::default())
+}
+
+fn start_with(
+    world: World,
     mut store: Box<dyn Store>,
+    limits: Limits,
 ) -> Result<(WorldHandle, JoinHandle<()>, Vec<String>), StoreError> {
     let live = store.load()?;
     let clock = Clock::new(live.clock, world.clock_scale);
@@ -198,10 +247,28 @@ pub fn start(
         store,
         clock,
         sessions: BTreeMap::new(),
+        accounts: BTreeMap::new(),
         next_session: 1,
+        limits,
     };
-    let (changes, notes) = reconcile(&wl.world, &wl.live);
-    wl.commit(changes).map_err(|f| StoreError(f.0))?;
+    let (mut changes, mut notes) = reconcile(&wl.world, &wl.live);
+    let (held, held_notes) = session::reconcile_held(&wl.world, &wl.live.positions, &wl.live.holds);
+    changes.extend(held);
+    notes.extend(held_notes);
+    let away: Vec<(String, Option<Hold>)> = wl
+        .live
+        .holds
+        .iter()
+        .filter(|(_, h)| h.away_since.is_none())
+        .map(|(c, h)| {
+            let hold = Hold {
+                account: h.account.clone(),
+                away_since: Some(wl.live.clock),
+            };
+            (c.clone(), Some(hold))
+        })
+        .collect();
+    wl.commit_with(changes, away).map_err(|f| StoreError(f.0))?;
 
     let (tx, mut rx) = mpsc::channel(QUEUE_DEPTH);
     let thread = std::thread::Builder::new()
@@ -247,9 +314,13 @@ struct WorldLoop {
     live: LiveState,
     store: Box<dyn Store>,
     clock: Clock,
-    /// Session to the identifier of the character it is attached to.
+    /// The milestone's sessions, each to the identifier of the character it
+    /// is attached to.
     sessions: BTreeMap<SessionId, String>,
+    /// Sessions opened for an account ([`session`]).
+    accounts: BTreeMap<SessionId, AccountSession>,
     next_session: SessionId,
+    limits: Limits,
 }
 
 impl WorldLoop {
@@ -264,8 +335,20 @@ impl WorldLoop {
                     .insert(id, self.world.played_character().id.clone());
                 let _ = reply.send(id);
             }
+            Command::OpenFor { account, reply } => {
+                let _ = reply.send(self.open_for(account));
+            }
             Command::Close { session } => {
-                self.sessions.remove(&session);
+                if self.sessions.remove(&session).is_none() {
+                    self.close_account(session);
+                }
+            }
+            Command::Request {
+                session,
+                request,
+                reply,
+            } => {
+                let _ = reply.send(self.request(session, request));
             }
             Command::Look { session, reply } => {
                 let _ = reply.send(self.look(session));
@@ -286,15 +369,32 @@ impl WorldLoop {
     /// Commits the clock and `positions`, then applies them in memory. On
     /// failure memory is untouched.
     fn commit(&mut self, positions: Vec<(String, String)>) -> Result<(), Failure> {
+        self.commit_with(positions, Vec::new())
+    }
+
+    /// Commits the clock, `positions` and `holds` together, then applies them
+    /// in memory. On failure memory is untouched.
+    fn commit_with(
+        &mut self,
+        positions: Vec<(String, String)>,
+        holds: Vec<(String, Option<Hold>)>,
+    ) -> Result<(), Failure> {
         let change = Change {
             clock: self.clock.now(),
             positions,
+            holds,
         };
         self.store
             .commit(&change)
             .map_err(|e| Failure(format!("the world could not be saved: {e}")))?;
         self.live.clock = change.clock;
         self.live.positions.extend(change.positions);
+        for (character, hold) in change.holds {
+            match hold {
+                Some(hold) => self.live.holds.insert(character, hold),
+                None => self.live.holds.remove(&character),
+            };
+        }
         Ok(())
     }
 
@@ -307,7 +407,8 @@ impl WorldLoop {
 
     fn here(&self, character: &str) -> &Place {
         // Reconciliation keeps the played character's position valid in the
-        // current snapshot, and sessions attach only to the played character.
+        // current snapshot, and that of every character an account holds;
+        // an account's session attaches only to a placed character.
         let place = &self.live.positions[character];
         &self.world.places[place]
     }
@@ -342,7 +443,11 @@ impl WorldLoop {
     }
 
     fn swap(&mut self, world: World) -> Result<Vec<String>, Failure> {
-        let (changes, notes) = reconcile(&world, &self.live);
+        let (mut changes, mut notes) = reconcile(&world, &self.live);
+        let (held, held_notes) =
+            session::reconcile_held(&world, &self.live.positions, &self.live.holds);
+        changes.extend(held);
+        notes.extend(held_notes);
         let old_scale = self.clock.scale;
         self.clock.rescale(world.clock_scale);
         if let Err(f) = self.commit(changes) {
@@ -356,6 +461,7 @@ impl WorldLoop {
             character.clone_from(&played);
         }
         self.world = world;
+        self.unattach_missing();
         Ok(notes)
     }
 }

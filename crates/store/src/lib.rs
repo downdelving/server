@@ -3,7 +3,9 @@
 //! Live state is what play changes; content is what authors write, and the two
 //! are kept apart (A2): live state names content by identifier and never holds
 //! its text. At the milestone live state is two things, both *durable* in P12's
-//! sense: where each played character is, and the world clock.
+//! sense: where each played character is, and the world clock. A third waits
+//! for the front doors (RFD 0012): which account holds which pooled character
+//! (0007 D19), so that a restart does not hand a character on.
 //!
 //! The world loop is the only caller. It holds live state in memory and hands
 //! every change to [`Store::commit`] before it replies, so a killed process
@@ -30,6 +32,21 @@ pub struct LiveState {
     pub clock: u64,
     /// Character identifier to the identifier of the place it is in.
     pub positions: BTreeMap<String, String>,
+    /// Character identifier to the account that holds it (0007 D19).
+    pub holds: BTreeMap<String, Hold>,
+}
+
+/// An account's hold on a pooled character (RFD 0007, D19): "it stays that
+/// account's to re-attach to for a day of world time after its session went
+/// away". Live state, not a binding: a binding of a personal character is
+/// permanent and kept in the ledger (0006 P12, 0007 D16), and a hold ends.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Hold {
+    /// The account identifier, never a DID (0008 I1).
+    pub account: String,
+    /// The world time (P15) at which the character went away (0006 P33), or
+    /// `None` while a session of the account is attached and its lease runs.
+    pub away_since: Option<u64>,
 }
 
 /// One command's changes, committed together or not at all.
@@ -39,6 +56,9 @@ pub struct Change {
     pub clock: u64,
     /// New positions: `(character, place)`.
     pub positions: Vec<(String, String)>,
+    /// Holds set, `(character, Some(hold))`, or ended, `(character, None)`,
+    /// in order.
+    pub holds: Vec<(String, Option<Hold>)>,
 }
 
 /// A failure of the store. Its text is for an operator's log.
@@ -81,6 +101,12 @@ const MIGRATIONS: &[&str] = &[
      CREATE TABLE positions (
          character TEXT PRIMARY KEY,
          place TEXT NOT NULL
+     );",
+    // 1 -> 2: holds on pooled characters (RFD 0007 D19; RFD 0012 W8, W9).
+    "CREATE TABLE holds (
+         character TEXT PRIMARY KEY,
+         account TEXT NOT NULL,
+         away_since INTEGER
      );",
 ];
 
@@ -200,7 +226,38 @@ impl Store for SqliteStore {
         let positions = stmt
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<Result<BTreeMap<String, String>, _>>()?;
-        Ok(LiveState { clock, positions })
+        let mut stmt = self
+            .conn
+            .prepare("SELECT character, account, away_since FROM holds ORDER BY character")?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<i64>>(2)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut holds = BTreeMap::new();
+        for (character, account, away_since) in rows {
+            let away_since = away_since.map(u64::try_from).transpose().map_err(|_| {
+                StoreError(format!(
+                    "store is corrupt: a hold's time away is negative ({character})"
+                ))
+            })?;
+            holds.insert(
+                character,
+                Hold {
+                    account,
+                    away_since,
+                },
+            );
+        }
+        Ok(LiveState {
+            clock,
+            positions,
+            holds,
+        })
     }
 
     fn commit(&mut self, change: &Change) -> Result<(), StoreError> {
@@ -214,6 +271,26 @@ impl Store for SqliteStore {
                  ON CONFLICT (character) DO UPDATE SET place = excluded.place",
                 [character, place],
             )?;
+        }
+        for (character, hold) in &change.holds {
+            match hold {
+                Some(hold) => {
+                    let away_since = hold
+                        .away_since
+                        .map(i64::try_from)
+                        .transpose()
+                        .map_err(|_| StoreError("time away out of range".to_string()))?;
+                    tx.execute(
+                        "INSERT INTO holds (character, account, away_since) VALUES (?1, ?2, ?3)
+                         ON CONFLICT (character) DO UPDATE
+                         SET account = excluded.account, away_since = excluded.away_since",
+                        rusqlite::params![character, hold.account, away_since],
+                    )?;
+                }
+                None => {
+                    tx.execute("DELETE FROM holds WHERE character = ?1", [character])?;
+                }
+            }
         }
         tx.commit()?;
         Ok(())
@@ -259,12 +336,14 @@ mod tests {
                 .commit(&Change {
                     clock: 5,
                     positions: vec![("characters/w".into(), "areas/a/places/one".into())],
+                    ..Change::default()
                 })
                 .unwrap();
             store
                 .commit(&Change {
                     clock: 9,
                     positions: vec![("characters/w".into(), "areas/a/places/two".into())],
+                    ..Change::default()
                 })
                 .unwrap();
         }
@@ -298,6 +377,88 @@ mod tests {
         let conn = Connection::open(&path).unwrap();
         conn.execute("UPDATE clock SET seconds = -5 WHERE id = 1", [])
             .unwrap();
+        drop(conn);
+        let err = SqliteStore::open(&path).unwrap().load().unwrap_err();
+        assert!(err.0.contains("negative"), "{err}");
+    }
+
+    #[test]
+    fn holds_are_set_ended_and_survive_reopening() {
+        let dir = TempDir::new("holds");
+        let path = dir.0.join("live.sqlite");
+        let held = |account: &str, away_since| {
+            Some(Hold {
+                account: account.to_string(),
+                away_since,
+            })
+        };
+        {
+            let mut store = SqliteStore::open(&path).unwrap();
+            store
+                .commit(&Change {
+                    clock: 3,
+                    holds: vec![
+                        ("characters/w".into(), held("acct-a", None)),
+                        ("characters/r".into(), held("acct-b", Some(2))),
+                        ("characters/x".into(), held("acct-c", None)),
+                    ],
+                    ..Change::default()
+                })
+                .unwrap();
+            store
+                .commit(&Change {
+                    clock: 4,
+                    holds: vec![
+                        ("characters/w".into(), held("acct-a", Some(4))),
+                        ("characters/x".into(), None),
+                    ],
+                    ..Change::default()
+                })
+                .unwrap();
+        }
+        let state = SqliteStore::open(&path).unwrap().load().unwrap();
+        assert_eq!(state.holds.len(), 2);
+        assert_eq!(
+            state.holds["characters/w"],
+            held("acct-a", Some(4)).unwrap()
+        );
+        assert_eq!(
+            state.holds["characters/r"],
+            held("acct-b", Some(2)).unwrap()
+        );
+    }
+
+    #[test]
+    fn a_store_of_version_1_gains_holds() {
+        let dir = TempDir::new("migrate");
+        let path = dir.0.join("live.sqlite");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(MIGRATIONS[0]).unwrap();
+            conn.execute(
+                "INSERT INTO positions (character, place) VALUES ('characters/w', 'areas/a/places/one')",
+                [],
+            )
+            .unwrap();
+            conn.pragma_update(None, "user_version", 1).unwrap();
+        }
+        let mut store = SqliteStore::open(&path).unwrap();
+        let state = store.load().unwrap();
+        assert_eq!(state.positions["characters/w"], "areas/a/places/one");
+        assert!(state.holds.is_empty());
+    }
+
+    #[test]
+    fn a_negative_time_away_is_corruption() {
+        let dir = TempDir::new("negative-hold");
+        let path = dir.0.join("live.sqlite");
+        drop(SqliteStore::open(&path).unwrap());
+        let conn = Connection::open(&path).unwrap();
+        conn.execute(
+            "INSERT INTO holds (character, account, away_since) VALUES ('characters/w', 'acct-a', -1)",
+            [],
+        )
+        .unwrap();
         drop(conn);
         let err = SqliteStore::open(&path).unwrap().load().unwrap_err();
         assert!(err.0.contains("negative"), "{err}");
