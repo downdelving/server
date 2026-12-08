@@ -10,6 +10,13 @@
 //! and revoked to be told of at their next opening (RFD 0008 G4; RFD 0012
 //! W7 step 4, W12; RFD 0019 M14).
 //!
+//! A scratch test instance's store also holds its *instance mark* (RFD
+//! 0023 U2): the instance identifier of its ledger's genesis record, set
+//! once at the instance's first start by [`SqliteStore::mark_instance`], so
+//! that `serve` can refuse a store from another ledger, or an unmarked one,
+//! beside a marked ledger, and refuse a marked store without
+//! `--test-instance` even when no ledger is configured.
+//!
 //! The world loop is the only caller. It holds live state in memory and hands
 //! every change to [`Store::commit`] before it replies, so a killed process
 //! never leaves a half-applied command (P20 a). [`Store`] is the whole
@@ -131,6 +138,16 @@ const MIGRATIONS: &[&str] = &[
          account TEXT PRIMARY KEY,
          generation INTEGER NOT NULL
      );",
+    // 3 -> 4: a scratch test instance's mark, its ledger's genesis
+    // identifier (RFD 0023 U2). One row at most, set once. On the branch
+    // `front-door/agent-passes` only: if `main` takes another migration 3
+    // or 4 first, this one is renumbered after it by the rule above, and a
+    // test instance's store at this version is discarded with its
+    // instance.
+    "CREATE TABLE instance (
+         id INTEGER PRIMARY KEY CHECK (id = 1),
+         genesis TEXT NOT NULL
+     );",
 ];
 
 /// The SQLite store: one file in the data directory, opened by one process.
@@ -246,6 +263,47 @@ impl SqliteStore {
             }
         }
         Ok(SqliteStore { conn })
+    }
+}
+
+impl SqliteStore {
+    /// The instance mark: the genesis identifier of the test instance whose
+    /// store this is, or `None` for a store not marked (RFD 0023 U2).
+    pub fn instance(&self) -> Result<Option<String>, StoreError> {
+        Ok(self
+            .conn
+            .query_row("SELECT genesis FROM instance WHERE id = 1", [], |r| {
+                r.get(0)
+            })
+            .optional()?)
+    }
+
+    /// Marks the store as the test instance's whose genesis identifier is
+    /// `genesis`, durably, at the instance's first start. Refused on a store
+    /// already marked, whatever the mark, and for an identifier not in its
+    /// form. Errors hold no identifier.
+    pub fn mark_instance(&mut self, genesis: &str) -> Result<(), StoreError> {
+        if !enrolment::is_instance_id(genesis) {
+            return Err(StoreError(
+                "store: an instance mark not in its form is refused".into(),
+            ));
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Exclusive)?;
+        let marked: bool = tx.query_row("SELECT count(*) > 0 FROM instance", [], |r| r.get(0))?;
+        if marked {
+            return Err(StoreError(
+                "store: the store is already marked as a test instance's; a mark is set once"
+                    .into(),
+            ));
+        }
+        tx.execute(
+            "INSERT INTO instance (id, genesis) VALUES (1, ?1)",
+            [genesis],
+        )?;
+        tx.commit()?;
+        Ok(())
     }
 }
 
@@ -779,6 +837,118 @@ mod tests {
         drop(conn);
         let err = SqliteStore::open(&path).unwrap().load().unwrap_err();
         assert!(err.0.contains("negative"), "{err}");
+    }
+
+    // --- RFD 0023: the store's instance mark --------------------------------
+
+    const INSTANCE: &str = "inst-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const OTHER: &str = "inst-zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz";
+
+    #[test]
+    fn a_new_store_has_no_instance_mark() {
+        let dir = TempDir::new("no-mark");
+        let store = SqliteStore::open(&dir.0.join("live.sqlite")).unwrap();
+        assert_eq!(store.instance().unwrap(), None);
+    }
+
+    #[test]
+    fn an_instance_mark_survives_reopening() {
+        let dir = TempDir::new("mark");
+        let path = dir.0.join("live.sqlite");
+        {
+            let mut store = SqliteStore::open(&path).unwrap();
+            store.mark_instance(INSTANCE).unwrap();
+            assert_eq!(store.instance().unwrap().as_deref(), Some(INSTANCE));
+        }
+        let store = SqliteStore::open(&path).unwrap();
+        assert_eq!(store.instance().unwrap().as_deref(), Some(INSTANCE));
+    }
+
+    #[test]
+    fn a_second_instance_mark_is_refused() {
+        let dir = TempDir::new("mark-twice");
+        let path = dir.0.join("live.sqlite");
+        let mut store = SqliteStore::open(&path).unwrap();
+        store.mark_instance(INSTANCE).unwrap();
+        for genesis in [INSTANCE, OTHER] {
+            let err = store.mark_instance(genesis).unwrap_err();
+            assert!(err.0.contains("already marked"), "{err}");
+            assert!(!err.0.contains(INSTANCE) && !err.0.contains(OTHER), "{err}");
+        }
+        drop(store);
+        let store = SqliteStore::open(&path).unwrap();
+        assert_eq!(store.instance().unwrap().as_deref(), Some(INSTANCE));
+    }
+
+    #[test]
+    fn an_instance_mark_not_in_its_form_is_refused() {
+        let dir = TempDir::new("mark-form");
+        let mut store = SqliteStore::open(&dir.0.join("live.sqlite")).unwrap();
+        for bad in ["", "inst-1", "acct-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"] {
+            let err = store.mark_instance(bad).unwrap_err();
+            assert!(err.0.contains("not in its form"), "{err}");
+        }
+        assert_eq!(store.instance().unwrap(), None);
+    }
+
+    #[test]
+    fn a_version_3_store_migrates_with_no_mark() {
+        let dir = TempDir::new("migrate-3");
+        let path = dir.0.join("live.sqlite");
+        {
+            let conn = Connection::open(&path).unwrap();
+            for sql in &MIGRATIONS[..3] {
+                conn.execute_batch(sql).unwrap();
+            }
+            conn.execute(
+                "INSERT INTO found (account, generation) VALUES ('acct-a', 1)",
+                [],
+            )
+            .unwrap();
+            conn.pragma_update(None, "user_version", 3).unwrap();
+        }
+        let mut store = SqliteStore::open(&path).unwrap();
+        assert_eq!(MIGRATIONS.len(), 4);
+        assert_eq!(store.instance().unwrap(), None);
+        assert_eq!(store.load().unwrap().found["acct-a"], 1);
+        // Its copy, kept before the migration, is version 3 and has no
+        // instance table: copied back, it opens unmarked, which `serve`
+        // refuses beside a marked ledger as a store from another ledger.
+        let old = Connection::open(snapshot_path(&path, 3)).unwrap();
+        let tables: i64 = old
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE name = 'instance'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(tables, 0);
+        // A mark can then be set, once.
+        store.mark_instance(INSTANCE).unwrap();
+        assert_eq!(store.instance().unwrap().as_deref(), Some(INSTANCE));
+    }
+
+    #[test]
+    fn the_instance_table_holds_one_row_of_the_genesis_identifier() {
+        let dir = TempDir::new("mark-table");
+        let path = dir.0.join("live.sqlite");
+        let mut store = SqliteStore::open(&path).unwrap();
+        store.mark_instance(INSTANCE).unwrap();
+        drop(store);
+        let conn = Connection::open(&path).unwrap();
+        let columns: Vec<String> = conn
+            .prepare("SELECT name FROM pragma_table_info('instance') ORDER BY cid")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(columns, ["id", "genesis"]);
+        // The schema itself refuses a second row.
+        assert!(
+            conn.execute("INSERT INTO instance (id, genesis) VALUES (2, ?1)", [OTHER])
+                .is_err()
+        );
     }
 
     #[test]
