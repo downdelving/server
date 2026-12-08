@@ -432,6 +432,12 @@ impl Enrolment {
         self.accounts.get(did).map(String::as_str)
     }
 
+    /// The account of the pass record whose hash is `hash`, whatever its
+    /// state (see [`PassTable::account_of`]).
+    pub fn account_of_hash(&self, hash: &str) -> Option<&str> {
+        self.passes.account_of(hash)
+    }
+
     /// Looks up a presented pass at `now` (see [`PassTable::lookup`]).
     pub fn lookup(&self, pass: &str, now: u64) -> Lookup {
         self.passes.lookup(pass, now)
