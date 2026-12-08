@@ -31,6 +31,9 @@ struct Fake {
     stall: Mutex<Duration>,
     /// Every hash a W12 revocation was asked for, in order.
     found: Mutex<Vec<String>>,
+    /// The account of every pass ever set live, whatever became of it, as
+    /// the table's pass records keep it.
+    issued: Mutex<HashMap<String, String>>,
 }
 
 impl Fake {
@@ -39,6 +42,12 @@ impl Fake {
     }
 
     fn set_terms(&self, pass: &str, answer: Result<&str, &'static str>, terms: &str) {
+        if let Ok(account) = answer {
+            self.issued
+                .lock()
+                .unwrap()
+                .insert(pass_hash(pass), account.to_string());
+        }
         self.answers.lock().unwrap().insert(
             pass_hash(pass),
             answer.map(|a| Proved {
@@ -69,10 +78,7 @@ impl Passes for Fake {
     fn found(&self, hash: &str, _now: u64) -> Found {
         self.found.lock().unwrap().push(hash.to_string());
         let mut answers = self.answers.lock().unwrap();
-        let account = match answers.get(hash) {
-            Some(Ok(p)) => Some(p.account.clone()),
-            _ => None,
-        };
+        let account = self.issued.lock().unwrap().get(hash).cloned();
         if answers.contains_key(hash) {
             answers.insert(hash.to_string(), Err("revoked"));
         }
@@ -1349,7 +1355,7 @@ async fn a_pass_in_a_message_is_refused_revoked_and_its_account_told() {
     // Hidden by an escape, in upper case, in a notification: no reply, and
     // revoked all the same.
     let escaped = format!(
-        r#"{{"jsonrpc":"2.0","method":"notifications/x","params":{{"p":"DDPASS1_{}"}}}}"#,
+        r#"{{"jsonrpc":"2.0","method":"notifications/x","params":{{"p":"DDPASS1\u005f{}"}}}}"#,
         &pass(3)[8..]
     );
     c.send(&escaped).await;
@@ -1371,6 +1377,9 @@ async fn a_pass_in_a_message_is_refused_revoked_and_its_account_told() {
     let added: Vec<&str> = after[logged.len()..]
         .lines()
         .filter(|l| l.contains(r#""connection":1,"#))
+        // The three count toward the rate (W22), so `look` may first be
+        // turned away by it; such a line says nothing of them.
+        .filter(|l| !l.contains(r#""limit":"requests""#))
         .collect();
     assert_eq!(added.len(), 1, "{added:?}");
     assert!(added[0].contains(r#""command":"look""#), "{added:?}");
@@ -1430,7 +1439,11 @@ fn pass_candidates_find_the_prefix_however_it_is_written() {
         p.clone(),
         format!("xx{p}yy"),
         format!(r#"{{"a":"{}"}}"#, p.to_uppercase()),
-        format!(r#"{{"a":"ddpass1_{}"}}"#, &p[8..]),
+        format!(r#"{{"a":"ddpass1\u005f{}"}}"#, &p[8..]),
+        format!(r#"{{"a":"\u0064dpass1_{}"}}"#, &p[8..]),
+        // Not JSON, and spelt with escapes all the same.
+        format!(r#"not json "ddpass1\u005f{}" {{"#, &p[8..]),
+        format!("{p}\nand a second line"),
         format!(r#"{{"{p}":1}}"#),
         format!("{p}{}", "z".repeat(10)),
     ] {
@@ -1438,6 +1451,8 @@ fn pass_candidates_find_the_prefix_however_it_is_written() {
         assert!(found.contains(&hash), "{message}");
     }
     assert!(pass_candidates(b"ddpass1_").is_some());
+    assert!(might_hold_a_pass(br"x \u0064 y"));
+    assert!(!might_hold_a_pass(b"{\"exit\":\"east\"}"));
     assert!(pass_candidates(b"ddPass1_\xff").is_some());
     for clean in [
         &b"ddpass1"[..],
@@ -1447,4 +1462,170 @@ fn pass_candidates_find_the_prefix_however_it_is_written() {
     ] {
         assert!(pass_candidates(clean).is_none(), "{clean:?}");
     }
+}
+
+// --- Round 1: a closed connection ends a wait; W12's cost, delay and reach ---
+
+/// W7 ("A connection lost after step 3 closes the session") and W16: a
+/// client gone mid-wait ends the wait and the session at once, rather than
+/// holding them to the wait's timeout.
+#[tokio::test]
+async fn a_client_gone_mid_wait_closes_the_session_at_once() {
+    let f = fixture("gone", limits());
+    f.passes.set(&pass(1), Ok(ACCOUNT));
+    let mut c = f.open(&pass(1)).await;
+    c.call(2, "wait", json!({ "timeout": 0 })).await;
+    let msg = json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+        "params": { "name": "wait", "arguments": { "timeout": 120 } } });
+    c.send(&msg.to_string()).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let started = std::time::Instant::now();
+    drop(c);
+    let closed = f.logged("closed").await;
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert_eq!(closed["why"], "client");
+    assert_eq!(closed["account"], ACCOUNT);
+}
+
+/// W5, W16: a request sent while a wait sleeps is not lost, and is
+/// answered after the wait, one at a time.
+#[tokio::test]
+async fn a_request_sent_during_a_wait_is_answered_after_it() {
+    let f = fixture("pipelined", limits());
+    f.passes.set(&pass(1), Ok(ACCOUNT));
+    let mut c = f.open(&pass(1)).await;
+    c.call(2, "wait", json!({ "timeout": 0 })).await;
+    let wait = json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+        "params": { "name": "wait", "arguments": { "timeout": 1 } } });
+    c.send(&wait.to_string()).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    c.send(&json!({ "jsonrpc": "2.0", "id": 4, "method": "ping" }).to_string())
+        .await;
+    let first: Value = serde_json::from_str(&c.line().await.unwrap()).unwrap();
+    assert_eq!(first["id"], 3, "{first}");
+    assert_eq!(outcome(&first["result"]), "done");
+    let second: Value = serde_json::from_str(&c.line().await.unwrap()).unwrap();
+    assert_eq!(second["id"], 4, "{second}");
+    assert_eq!(second["result"], json!({}));
+}
+
+/// W12, RFD 0008 G4: an expired pass, and one already revoked, are revoked
+/// and their account told all the same ("tells its account either way").
+#[tokio::test]
+async fn a_found_pass_tells_its_account_whatever_its_state() {
+    let f = fixture("either-way", limits());
+    f.passes.set(&pass(1), Ok(ACCOUNT));
+    f.passes.set(&pass(2), Ok(OTHER));
+    f.passes.set(&pass(2), Err("expired"));
+    let mut c = f.open(&pass(1)).await;
+    c.call(2, "wait", json!({ "timeout": 0 })).await;
+    let r = c.request(3, "ping", json!({ "x": pass(2) })).await;
+    assert_eq!(r["error"]["message"], HELD_A_PASS, "{r}");
+    f.passes.set(&pass(3), Ok(OTHER));
+    let mut other = f.open(&pass(3)).await;
+    let told = content(&other.call(2, "wait", json!({ "timeout": 0 })).await);
+    assert!(told.contains("found in the clear"), "{told}");
+    // An unknown one tells nobody.
+    let r = c.request(4, "ping", json!({ "x": pass(77) })).await;
+    assert_eq!(r["error"]["message"], HELD_A_PASS, "{r}");
+    let mut mine = f.open(&pass(1)).await;
+    let told = content(&mine.call(2, "wait", json!({ "timeout": 0 })).await);
+    assert!(!told.contains("found in the clear"), "{told}");
+}
+
+/// W12: every answer to a message holding the prefix waits the one fixed
+/// delay, a live pass's, an expired one's and an unknown one's alike.
+#[tokio::test]
+async fn a_message_holding_a_pass_is_answered_after_the_fixed_delay() {
+    let f = fixture("w12-delay", limits());
+    f.passes.set(&pass(1), Ok(ACCOUNT));
+    f.passes.set(&pass(2), Ok(OTHER));
+    f.passes.set(&pass(3), Ok(OTHER));
+    f.passes.set(&pass(3), Err("expired"));
+    let mut c = f.open(&pass(1)).await;
+    let delay = limits().failure_delay;
+    for (id, p) in [(2, pass(2)), (3, pass(3)), (4, pass(99))] {
+        let started = std::time::Instant::now();
+        let r = c.request(id, "ping", json!({ "x": p })).await;
+        let took = started.elapsed();
+        assert_eq!(r["error"]["message"], HELD_A_PASS, "{r}");
+        assert!(
+            took >= delay && took < delay + Duration::from_secs(1),
+            "{took:?}"
+        );
+    }
+}
+
+/// W12, W22: a message holding the prefix counts toward the rate once it
+/// has been revoked, so such messages cannot go past the rate.
+#[tokio::test]
+async fn a_message_holding_a_pass_counts_toward_the_rate() {
+    let mut l = limits();
+    l.failure_delay = Duration::from_millis(1);
+    let f = fixture("w12-rate", l);
+    f.passes.set(&pass(1), Ok(ACCOUNT));
+    let mut c = f.open(&pass(1)).await;
+    // `open` sent one ping; four messages holding the prefix make five.
+    for id in 2..6 {
+        let r = c.request(id, "ping", json!({ "x": pass(50) })).await;
+        assert_eq!(r["error"]["message"], HELD_A_PASS, "{r}");
+    }
+    let r = c.request(6, "ping", json!({})).await;
+    assert_eq!(r["error"]["message"], TOO_MANY, "{r}");
+}
+
+/// W12: a long message full of the prefix is read in time linear in its
+/// length, off the runtime's thread.
+#[test]
+fn a_message_full_of_the_prefix_is_read_quickly() {
+    let one = "ddpass1_ab ";
+    let message = one.repeat(MAX_MESSAGE / one.len());
+    let started = std::time::Instant::now();
+    let found = pass_candidates(message.as_bytes()).unwrap();
+    assert!(found.len() <= 4, "{}", found.len());
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "{:?}",
+        started.elapsed()
+    );
+}
+
+/// W12: what a closing refusal drains is read for a pass too: here the
+/// rest of a line past 64 KiB, which holds a live pass.
+#[tokio::test]
+async fn a_pass_past_the_size_limit_is_revoked_too() {
+    let f = fixture("drained", limits());
+    f.passes.set(&pass(1), Ok(ACCOUNT));
+    f.passes.set(&pass(2), Ok(OTHER));
+    let mut c = f.open(&pass(1)).await;
+    let line = format!("{} {}", "y".repeat(MAX_MESSAGE + 100), pass(2));
+    c.send(&line).await;
+    let r: Value = serde_json::from_str(&c.line().await.unwrap()).unwrap();
+    assert_eq!(r["error"]["message"], TOO_LONG, "{r}");
+    c.closed().await;
+    c.server.await.unwrap();
+    assert!(f.passes.found().contains(&pass_hash(&pass(2))));
+}
+
+/// W12, W21: a line too long that holds the prefix is refused and closes,
+/// and the log does not say a limit was reached: it says nothing of it.
+#[tokio::test]
+async fn a_too_long_message_holding_a_pass_is_logged_nowhere() {
+    let f = fixture("too-long-pass", limits());
+    f.passes.set(&pass(1), Ok(ACCOUNT));
+    f.passes.set(&pass(2), Ok(OTHER));
+    let mut c = f.open(&pass(1)).await;
+    let line = format!("{} {}", pass(2), "y".repeat(MAX_MESSAGE + 100));
+    c.send(&line).await;
+    let r: Value = serde_json::from_str(&c.line().await.unwrap()).unwrap();
+    assert_eq!(r["error"]["message"], TOO_LONG, "{r}");
+    c.closed().await;
+    c.server.await.unwrap();
+    assert!(f.passes.found().contains(&pass_hash(&pass(2))));
+    assert!(
+        !f.records().iter().any(|r| r["event"] == "limit"),
+        "{}",
+        f.log()
+    );
+    holds_none(&f.log(), &[pass(2)], &[]);
 }
