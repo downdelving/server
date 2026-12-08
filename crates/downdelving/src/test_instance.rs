@@ -7,7 +7,9 @@
 //! `[ledger] second` names a root directory on the second device, not a
 //! file. Each instance's second copy is `<root>/<instance id>/ledger`, in a
 //! directory of its own made at its genesis, mode 0700, and refused if it
-//! exists. An instance finds its second copy by the genesis in the data
+//! exists. That directory is looked at without following a link when it
+//! is made and at every reopen, and refused unless it is a real directory
+//! with no access for group or others ([`own_second_dir`]). An instance finds its second copy by the genesis in the data
 //! directory's own copy, and only there: the second copy may repair the
 //! first, never supply its mark, so a directory never marked cannot take
 //! another instance's genesis, and two instances never share a copy (the
@@ -330,6 +332,7 @@ fn decide_test_instance(data: &Path, config: &Config) -> Result<Start, String> {
             )
         });
     };
+    own_second_dir(&root.join(&id))?;
     let second = second_copy(&root, &id);
     let looked = ledger::look(&primary, &second)
         .map_err(|e| format!("the ledger cannot be opened, so the server stays shut: {e}"))?;
@@ -428,6 +431,31 @@ fn decide_test_instance(data: &Path, config: &Config) -> Result<Start, String> {
     })))
 }
 
+/// Refuses an instance's own second directory, `<root>/<id>`, unless it is
+/// a real directory, looked at without following a link, with no access
+/// for group or others: a link there would carry the second copy, and the
+/// mend that catches it up, to wherever it points (the re-review of #48).
+/// It is checked when it is made and at every reopen.
+fn own_second_dir(own: &Path) -> Result<(), String> {
+    let refuse = |why: &str| {
+        Err(format!(
+            "the instance's second copy's own directory, {}, {why}; it must be a real directory, mode 0700, made at the instance's genesis. The server stays shut",
+            own.display()
+        ))
+    };
+    match fs::symlink_metadata(own) {
+        Ok(m) if m.file_type().is_symlink() => refuse("is a link"),
+        Ok(m) if !m.file_type().is_dir() => refuse("is not a directory"),
+        Ok(m) if m.mode() & 0o077 != 0 => refuse("is open to group or others"),
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => refuse("is missing"),
+        Err(e) => Err(format!(
+            "cannot inspect {}: {e}; the server stays shut",
+            own.display()
+        )),
+    }
+}
+
 /// The second copy of the instance `id` under the root `root`.
 pub fn second_copy(root: &Path, id: &str) -> PathBuf {
     root.join(id).join(LEDGER_FILE)
@@ -481,6 +509,14 @@ fn mark_new(data: &Path, root: &Path, id: &str, now: u64) -> Result<Enrolment, S
         data: dir_made.then_some(data),
         own: &own,
     };
+    // What was made is looked at without following a link, before its mode
+    // is set (which follows one) and again after.
+    if let Err(e) = own_second_dir(&own) {
+        // Not what was made: only an empty directory is removed, and
+        // nothing through a link.
+        let _ = fs::remove_dir(&own);
+        return Err(e);
+    }
     if let Err(e) =
         fs::set_permissions(&own, fs::Permissions::from_mode(0o700)).and_then(|()| sync_dir(root))
     {
@@ -489,6 +525,12 @@ fn mark_new(data: &Path, root: &Path, id: &str, now: u64) -> Result<Enrolment, S
             "cannot make {} private and durable: {e}; the server stays shut, and nothing was left",
             own.display()
         ));
+    }
+    if let Err(e) = own_second_dir(&own) {
+        // Not what was made: only an empty directory is removed, and
+        // nothing through a link.
+        let _ = fs::remove_dir(&own);
+        return Err(e);
     }
     if let Err(e) = make_new_data_dir(data) {
         made(false).undo();
@@ -538,7 +580,11 @@ struct Made<'a> {
 impl Made<'_> {
     fn undo(&self) {
         for dir in [self.data, Some(self.own)].into_iter().flatten() {
-            let _ = fs::remove_file(dir.join(LEDGER_FILE));
+            // Never through a link: a directory replaced by one since it
+            // was made is left, and so is what it points to.
+            if fs::symlink_metadata(dir).is_ok_and(|m| m.file_type().is_dir()) {
+                let _ = fs::remove_file(dir.join(LEDGER_FILE));
+            }
             let _ = fs::remove_dir(dir);
         }
     }

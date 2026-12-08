@@ -776,3 +776,36 @@ fn no_hash_reaches_a_log_or_any_other_file() {
         no_hash(&String::from_utf8_lossy(&bytes));
     }
 }
+
+#[test]
+fn the_instance_s_own_second_directory_must_be_a_real_directory() {
+    // The re-review of #48's first point: `<root>/<id>` replaced by a link
+    // to a directory holding an empty ledger is refused at reopen, and the
+    // foreign file is not caught up; so are a file there, a directory open
+    // to others, and none at all. Each leaves both trees as they were.
+    let second = second_device_or_skip!("ti-own-link");
+    let s = Scratch::without_data("ti-own-link");
+    let config = config(&s, &second, "1", "");
+    let g = new_instance(&s, &config);
+    let own = second.0.join(&g);
+    let kept = second.0.join("kept");
+    fs::rename(&own, &kept).unwrap();
+    let foreign = second.0.join("foreign");
+    fs::create_dir(&foreign).unwrap();
+    fs::set_permissions(&foreign, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(foreign.join("ledger"), b"").unwrap();
+    symlink(&foreign, &own).unwrap();
+    let log = refused(&s, &second, Some(&config), true, "is a link");
+    assert!(log.contains("must be a real directory"), "{log}");
+    assert_eq!(fs::read(foreign.join("ledger")).unwrap(), b"");
+    fs::remove_file(&own).unwrap();
+    refused(&s, &second, Some(&config), true, "is missing");
+    fs::write(&own, b"").unwrap();
+    refused(&s, &second, Some(&config), true, "is not a directory");
+    fs::remove_file(&own).unwrap();
+    fs::rename(&kept, &own).unwrap();
+    fs::set_permissions(&own, fs::Permissions::from_mode(0o755)).unwrap();
+    refused(&s, &second, Some(&config), true, "open to group or others");
+    fs::set_permissions(&own, fs::Permissions::from_mode(0o700)).unwrap();
+    start_and_stop(&s, &config, true);
+}
