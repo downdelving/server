@@ -17,12 +17,24 @@
 //! (U1, U2): the *genesis* record, which marks a ledger as a test instance's
 //! from its first entry, and the *account* record, which creates a project
 //! account. The ledger checks neither's values; replay does
-//! ([`crate::enrolment`]), and a build without that code refuses both kinds
-//! as unknown, so it never serves a marked ledger. Only the hash
+//! ([`crate::enrolment`]), and a build without that code (`main`'s)
+//! refuses both kinds as unknown, so it never serves a marked ledger. Only
+//! the hash
 //! of a pass is ever recorded, never the pass (RFD 0019 M2, M14). DIDs are
 //! recorded, and the ledger is permanent (RFD 0008 I1), so both copies are
 //! owner-only, and neither is ever written to a repository or a log; no
 //! error this module returns quotes a record's contents.
+//!
+//! *RFD 0023's kinds.* On `main`, `genesis` (U2) and `account` (U1) are
+//! not [`Record`] kinds, so a build without RFD 0023's code finds a ledger
+//! holding either not whole and stays shut (A6), changing neither copy. On
+//! this branch they are kinds, so a marked ledger opens and replays, and
+//! `serve` decides from what it finds: [`is_marked`] tells it, before
+//! anything is changed, and plain `serve` refuses a marked ledger by name
+//! (J1), whether its configuration names the second copy or not (it calls
+//! [`check_unopened`], which changes nothing). A torn last line showing a `genesis`
+//! record is never cut (see below), so mending never empties a marked
+//! ledger.
 //!
 //! *Format.* One entry per line, a JSON object in exactly this form:
 //!
@@ -72,7 +84,12 @@
 //! no reply went out, can leave only two things, and [`open`] mends just
 //! these, saying so in [`Opened::notes`]:
 //!
-//! - a last line with no newline, torn mid-write; it is cut off;
+//! - a last line with no newline, torn mid-write; it is cut off, unless it
+//!   shows a record kind this server does not know, or RFD 0023's
+//!   `genesis`, complete but for its newline or torn part way: then the
+//!   ledger stays shut, so that a marked ledger is never emptied and served
+//!   (J1), and a test instance whose genesis never became durable is never
+//!   taken for an empty one;
 //! - one copy one entry behind the other; the missing entry, already checked
 //!   against the chain the two copies share, is copied across. Rolling
 //!   forward is as faithful as rolling back when no reply went out, and it is
@@ -468,13 +485,208 @@ impl Ledger {
 /// deployment fact, for whoever reviews the deployment files (RFD 0008
 /// I18).
 pub fn open(primary: &Path, second: &Path) -> Result<Opened, LedgerError> {
-    open_inner(primary, second, true)
+    look(primary, second)?.open()
+}
+
+/// The first half of [`open`]: finds both copies, holds them locked, reads
+/// and checks them, and changes nothing. The caller decides from
+/// [`Looked::look`] whether to go on, and only then calls [`Looked::open`],
+/// which mends and opens; dropping the [`Looked`] instead leaves both
+/// copies as they were found. `serve` does this so that a ledger it refuses
+/// (a scratch test instance's under plain `serve`, or an unmarked one under
+/// `--test-instance`, RFD 0023 U2) is never changed. The device check and
+/// every refusal of [`open`] happen here, but for a torn line showing a
+/// genesis record, which is shown as [`Look::torn_genesis`] and refused by
+/// [`Looked::open`].
+pub fn look(primary: &Path, second: &Path) -> Result<Looked, LedgerError> {
+    look_inner(primary, second, true)
+}
+
+/// Both copies, looked at and held, not yet changed (see [`look`]).
+pub struct Looked {
+    /// What [`Looked::open`] would replay: the longer copy's whole entries.
+    pub look: Look,
+    paths: [PathBuf; 2],
+    found: [Option<Found>; 2],
+    keep: [usize; 2],
+    entries: [Vec<Entry>; 2],
+    short: usize,
+    long: usize,
+}
+
+/// Checks a data directory's copy that `serve` will not open, because no
+/// second copy is configured, and changes nothing: no lock, no mode, no
+/// mending. Returns what it found ([`Look`]; nothing, if there is nothing
+/// at `primary`) if it is a regular file whose every line is an entry this
+/// server knows, chained whole, but for a torn last line that shows a
+/// genesis record. Anything else is an error, after which the server must
+/// not start.
+///
+/// On `main`, which does not know RFD 0023's kinds, this is how a marked
+/// ledger (its `genesis` record, U2) is kept from being served when
+/// `[ledger]` is unset (RFD 0023 J1). Here `serve` asks
+/// [`Look::is_marked`], and refuses by name. It fails closed: a link, an
+/// unreadable file, an unknown kind or field, a gap, a bad checksum and a
+/// torn last line are all refused, the last although [`open`] would mend
+/// it, since nothing here may change the file; the error says how to let
+/// [`open`] mend it. A torn line showing a genesis record is the one torn
+/// line returned rather than refused, as [`Look::torn_genesis`], so that
+/// `serve` refuses it by name; [`open`] never cuts it.
+///
+/// The file is looked at, opened and its opened handle compared with what
+/// was looked at, as [`find`] does, so a link put in its place between the
+/// two is refused, and what is read is what was checked. No lock is taken:
+/// `serve` reads the ledger nowhere else when it is not configured, so
+/// nothing may rely on this check having been made under a lock.
+pub fn check_unopened(primary: &Path) -> Result<Look, LedgerError> {
+    let shown = primary.display();
+    let looked = match fs::symlink_metadata(primary) {
+        Ok(m) if m.file_type().is_file() => m,
+        Ok(_) => {
+            return err(format!(
+                "{shown} is not a regular file, so it cannot be shown to be a ledger this server knows; the server stays shut"
+            ));
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Look::default()),
+        Err(e) => {
+            return err(format!(
+                "cannot inspect {shown}: {e}; the server stays shut"
+            ));
+        }
+    };
+    let mut file = File::open(primary)
+        .map_err(|e| LedgerError(format!("cannot open {shown}: {e}; the server stays shut")))?;
+    let opened = file.metadata().map_err(|e| {
+        LedgerError(format!(
+            "cannot inspect {shown}: {e}; the server stays shut"
+        ))
+    })?;
+    if !opened.file_type().is_file() || (opened.dev(), opened.ino()) != (looked.dev(), looked.ino())
+    {
+        return err(format!(
+            "{shown} changed while it was being opened; the server stays shut"
+        ));
+    }
+    let mut text = Vec::new();
+    file.read_to_end(&mut text)
+        .map_err(|e| LedgerError(format!("cannot read {shown}: {e}; the server stays shut")))?;
+    let keep = text.iter().rposition(|&b| b == b'\n').map_or(0, |p| p + 1);
+    let torn_genesis = keep < text.len() && torn_shows_genesis(&text[keep..]);
+    if keep < text.len() && !torn_genesis {
+        return err(format!(
+            "{shown} ends in a torn line, as a crash during a write leaves, and no `[ledger]` setting opens it; the server stays shut. To have the torn line cut, start once with `ledger.second` set to the ledger's second copy"
+        ));
+    }
+    let entries = parse(&text[..keep]).map_err(|why| {
+        LedgerError(format!(
+            "the ledger at {shown}, which no `[ledger]` setting opens, is not whole: {why}; the server stays shut"
+        ))
+    })?;
+    Ok(Look {
+        entries,
+        torn_genesis,
+    })
+}
+
+/// What the first line of a ledger copy shows, read without opening,
+/// locking or changing it ([`first_entry`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FirstEntry {
+    /// Nothing there, or an empty file.
+    None,
+    /// Entry 0 is whole and holds a genesis record alone, with this
+    /// instance identifier (unchecked: replay checks it).
+    Genesis(String),
+    /// The only line is torn, and shows a genesis record or its start.
+    TornGenesis,
+    /// Anything else: an ordinary first entry, or a torn first line that
+    /// shows no genesis.
+    Other,
+}
+
+/// Reads the first line of the copy at `path` and says what it shows,
+/// changing nothing. `serve --test-instance` asks this of the data
+/// directory's own copy, so that a test instance is known by its own copy
+/// of the genesis, never by the second copy alone (RFD 0023 U2, J1). A link
+/// or anything but a regular file, and a whole first line that is not an
+/// entry this server writes, chained from [`GENESIS`], are errors.
+pub fn first_entry(path: &Path) -> Result<FirstEntry, LedgerError> {
+    let shown = path.display();
+    let looked = match fs::symlink_metadata(path) {
+        Ok(m) if m.file_type().is_file() => m,
+        Ok(_) => return err(format!("{shown} is not a regular file")),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(FirstEntry::None),
+        Err(e) => return err(format!("cannot inspect {shown}: {e}")),
+    };
+    let mut file =
+        File::open(path).map_err(|e| LedgerError(format!("cannot open {shown}: {e}")))?;
+    let opened = file
+        .metadata()
+        .map_err(|e| LedgerError(format!("cannot inspect {shown}: {e}")))?;
+    if (opened.dev(), opened.ino()) != (looked.dev(), looked.ino()) {
+        return err(format!("{shown} changed while it was being opened"));
+    }
+    let mut text = Vec::new();
+    file.read_to_end(&mut text)
+        .map_err(|e| LedgerError(format!("cannot read {shown}: {e}")))?;
+    if text.is_empty() {
+        return Ok(FirstEntry::None);
+    }
+    let Some(nl) = text.iter().position(|&b| b == b'\n') else {
+        return Ok(if torn_shows_genesis(&text) {
+            FirstEntry::TornGenesis
+        } else {
+            FirstEntry::Other
+        });
+    };
+    let entries = parse(&text[..=nl])
+        .map_err(|why| LedgerError(format!("the ledger at {shown} is not whole: {why}")))?;
+    Ok(match &entries[0].records[..] {
+        [Record::Genesis { instance, .. }] => FirstEntry::Genesis(instance.clone()),
+        _ => FirstEntry::Other,
+    })
+}
+
+/// What a look at the ledger found, before anything was changed.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Look {
+    /// Every whole entry, in order.
+    pub entries: Vec<Entry>,
+    /// Whether the ledger ends in a torn line showing a genesis record, or
+    /// the start of one (RFD 0023 U2): a test instance's first start that
+    /// crashed while writing its mark. Such a line is never cut.
+    pub torn_genesis: bool,
+}
+
+impl Look {
+    /// Whether the ledger is, or was being made, a scratch test instance's:
+    /// a genesis record among its entries, or in its torn last line.
+    pub fn is_marked(&self) -> bool {
+        self.torn_genesis || is_marked(&self.entries)
+    }
+
+    /// The instance identifier of a genesis record standing alone in entry
+    /// 0, where [`crate::enrolment`]'s replay requires it, unchecked; `None`
+    /// otherwise. For comparing with a store's mark before anything is
+    /// changed; replay checks the record afterwards.
+    pub fn instance(&self) -> Option<&str> {
+        match self.entries.first().map(|e| &e.records[..]) {
+            Some([Record::Genesis { instance, .. }]) => Some(instance),
+            _ => None,
+        }
+    }
 }
 
 /// [`open`] without the device check, for tests on one device.
 #[cfg(test)]
 pub(crate) fn open_copies(primary: &Path, second: &Path) -> Result<Opened, LedgerError> {
-    open_inner(primary, second, false)
+    look_inner(primary, second, false)?.open()
+}
+
+/// [`look`] without the device check, for tests on one device.
+#[cfg(test)]
+pub(crate) fn look_copies(primary: &Path, second: &Path) -> Result<Looked, LedgerError> {
+    look_inner(primary, second, false)
 }
 
 fn same_device(primary: &Path, second: &Path, what: &str) -> LedgerError {
@@ -610,9 +822,99 @@ fn lock(file: &File, path: &Path) -> Result<(), LedgerError> {
     })
 }
 
-/// [`open`], with or without the device check. First it looks and decides,
-/// changing nothing; only once it knows the ledger opens does it mend.
-fn open_inner(primary: &Path, second: &Path, devices: bool) -> Result<Opened, LedgerError> {
+/// Every record kind [`Record`] serializes to. A test checks that this
+/// matches [`Record`].
+const KNOWN_KINDS: [&str; 6] = [
+    "binding",
+    "acceptance",
+    "pass",
+    "revocation",
+    "genesis",
+    "account",
+];
+
+/// The kind of RFD 0023's genesis record, which a torn line never loses: a
+/// torn line showing it, or the start of it, is not cut (J1).
+const GENESIS_KIND: &str = "genesis";
+
+/// Whether `entries` are a scratch test instance's: whether any record is a
+/// genesis record (RFD 0023 U2). Replay holds a genesis to its one place
+/// ([`crate::enrolment`]); this asks only whether one is there at all, so
+/// that `serve` can refuse a marked ledger before anything is changed.
+pub fn is_marked(entries: &[Entry]) -> bool {
+    entries
+        .iter()
+        .flat_map(|e| &e.records)
+        .any(|r| matches!(r, Record::Genesis { .. }))
+}
+
+/// Whether a torn line shows a genesis record, or the start of one.
+fn torn_shows_genesis(tail: &[u8]) -> bool {
+    torn_kinds_known(tail).is_err_and(|why| why == TORN_GENESIS)
+}
+
+/// Why a torn line showing a genesis record is not cut.
+const TORN_GENESIS: &str =
+    "shows a scratch test instance's genesis record (RFD 0023 U2), which is never cut away";
+
+/// Checks a torn last line, which [`open`] would cut, for every record kind
+/// it shows, without parsing it (it is torn). Every `"kind"` key must be
+/// followed, as this module writes it, by `:"`, a value of lowercase letters
+/// and hyphens, and a closing quote, and the value must be a kind this
+/// server knows other than `genesis`; where the line ends part way, what is
+/// there must be the start of that form and of such a kind. Anything else,
+/// an escape or a space included, is refused: the line may hold a kind
+/// this server does not know, or a test instance's mark. A line torn before
+/// its first record's kind shows none and passes, as there is nothing to
+/// see.
+fn torn_kinds_known(tail: &[u8]) -> Result<(), String> {
+    const KEY: &[u8] = b"\"kind\"";
+    let mut at = 0;
+    while let Some(found) = tail[at..].windows(KEY.len()).position(|w| w == KEY) {
+        let rest = &tail[at + found + KEY.len()..];
+        if rest.len() < 2 {
+            if !b":\"".starts_with(rest) {
+                return Err("holds a record kind not in the form this server writes".into());
+            }
+            return Ok(());
+        }
+        if &rest[..2] != b":\"" {
+            return Err("holds a record kind not in the form this server writes".into());
+        }
+        let value = &rest[2..];
+        let end = value
+            .iter()
+            .position(|&b| !(b.is_ascii_lowercase() || b == b'-'));
+        match end {
+            Some(n) if value[n] == b'"' => {
+                if &value[..n] == GENESIS_KIND.as_bytes() {
+                    return Err(TORN_GENESIS.into());
+                }
+                if !KNOWN_KINDS.iter().any(|k| k.as_bytes() == &value[..n]) {
+                    return Err("holds a record kind this server does not know".into());
+                }
+                at += found + KEY.len() + 2 + n + 1;
+            }
+            Some(_) => {
+                return Err("holds a record kind not in the form this server writes".into());
+            }
+            None => {
+                if GENESIS_KIND.as_bytes().starts_with(value) {
+                    return Err(TORN_GENESIS.into());
+                }
+                if !KNOWN_KINDS.iter().any(|k| k.as_bytes().starts_with(value)) {
+                    return Err("holds a record kind this server does not know".into());
+                }
+                return Ok(());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// [`look`], with or without the device check: it looks and decides,
+/// changing nothing. [`Looked::open`] mends once the caller goes on.
+fn look_inner(primary: &Path, second: &Path, devices: bool) -> Result<Looked, LedgerError> {
     let paths: [PathBuf; 2] = [primary.to_path_buf(), second.to_path_buf()];
 
     // --- Look. ---
@@ -650,6 +952,25 @@ fn open_inner(primary: &Path, second: &Path, devices: bool) -> Result<Opened, Le
         _ => text(i).len(),
     };
     let keep = [keep(0), keep(1)];
+    // A torn line is cut only if it shows no kind this server does not
+    // know, and no genesis: a marked ledger's genesis record (RFD 0023 U2),
+    // complete but for its newline or torn part way, is shown to the
+    // caller, and refused by `Looked::open`, never cut away (J1).
+    let mut torn_genesis = false;
+    for i in 0..2 {
+        let tail = &text(i)[keep[i]..];
+        if torn_shows_genesis(tail) {
+            torn_genesis = true;
+            continue;
+        }
+        torn_kinds_known(tail).map_err(|why| {
+            LedgerError(format!(
+                "{} of the ledger, {}, ends in a torn line that {why}, so it is not cut; the server stays shut",
+                NAMES[i],
+                paths[i].display()
+            ))
+        })?;
+    }
 
     let mut entries = [Vec::new(), Vec::new()];
     for i in 0..2 {
@@ -679,80 +1000,122 @@ fn open_inner(primary: &Path, second: &Path, devices: bool) -> Result<Opened, Le
             NAMES[short], NAMES[long]
         ));
     }
-
-    // --- Mend. The ledger opens. ---
-    // Modes first, on every existing copy, before anything is created or cut
-    // (server issue #12).
-    for (i, f) in found.iter().enumerate() {
-        if let Some(f) = f {
-            owner_only(&f.file, &paths[i])?;
-        }
-    }
-    let mut notes = Vec::new();
-    let [a, b] = found;
-    let mut files = Vec::with_capacity(2);
-    for (i, f) in [a, b].into_iter().enumerate() {
-        let file = match f {
-            Some(f) => {
-                if keep[i] < f.text.len() {
-                    f.file
-                        .set_len(keep[i] as u64)
-                        .and_then(|()| f.file.sync_all())
-                        .map_err(|e| {
-                            LedgerError(format!("cannot cut the torn line of {}: {e}", NAMES[i]))
-                        })?;
-                    notes.push(format!(
-                        "{} ended in a torn line ({} bytes), left by a write that never finished; it was cut off",
-                        NAMES[i],
-                        f.text.len() - keep[i]
-                    ));
-                }
-                f.file
-            }
-            None => create(&paths[i])?,
-        };
-        files.push(file);
-    }
-    if behind == 1 {
-        // A crash between the two copies' writes, or a refused write whose
-        // cut back failed (see the module's documentation).
-        let missing = entries[long][common].clone();
-        let mut text = line(&missing);
-        text.push('\n');
-        files[short]
-            .append(text.as_bytes())
-            .map_err(|e| LedgerError(format!("cannot catch up {}: {e}", NAMES[short])))?;
-        let cause = if short == 1 {
-            "left by a crash between the two writes, or by a refused write that could not be cut back from the data directory's copy"
-        } else {
-            // The data directory's copy is written first, so a crash between
-            // the writes never leaves it behind.
-            "which a crash between the two writes never leaves: either it lost its last entry, or a refused write could not be cut back from the second copy, and that refused entry now takes effect"
-        };
-        notes.push(format!(
-            "{} was one entry behind {} (entry {}), {cause}; it was caught up",
-            NAMES[short], NAMES[long], missing.seq
-        ));
-        entries[short].push(missing);
-    }
-
-    let [entries, _] = entries;
-    let bytes = entries.iter().map(|e| line(e).len() as u64 + 1).sum();
-    let second_file = files.pop().expect("two copies");
-    let first_file = files.pop().expect("two copies");
-    let ledger = Ledger {
-        copies: [Box::new(first_file), Box::new(second_file)],
-        next_seq: entries.len() as u64,
-        last_sum: entries.last().map_or(GENESIS, |e| &e.sum).to_string(),
-        bytes,
-        broken: None,
-        left: false,
+    let look = Look {
+        entries: entries[long].clone(),
+        torn_genesis,
     };
-    Ok(Opened {
-        ledger,
+    Ok(Looked {
+        look,
+        paths,
+        found,
+        keep,
         entries,
-        notes,
+        short,
+        long,
     })
+}
+
+impl Looked {
+    /// The second half of [`open`]: mends what [`look`] found, as the
+    /// module's documentation says, and opens the ledger. Refuses, changing
+    /// nothing, a ledger ending in a torn line that shows a genesis record.
+    pub fn open(self) -> Result<Opened, LedgerError> {
+        let Looked {
+            look,
+            paths,
+            found,
+            keep,
+            mut entries,
+            short,
+            long,
+        } = self;
+        if look.torn_genesis {
+            return err(format!(
+                "a copy of the ledger, {} or {}, ends in a torn line that {TORN_GENESIS}, so it is not cut; the server stays shut",
+                paths[0].display(),
+                paths[1].display()
+            ));
+        }
+        let common = entries[short].len();
+        let behind = entries[long].len() - common;
+
+        // --- Mend. The ledger opens. ---
+        // Modes first, on every existing copy, before anything is created
+        // or cut (server issue #12).
+        for (i, f) in found.iter().enumerate() {
+            if let Some(f) = f {
+                owner_only(&f.file, &paths[i])?;
+            }
+        }
+        let mut notes = Vec::new();
+        let [a, b] = found;
+        let mut files = Vec::with_capacity(2);
+        for (i, f) in [a, b].into_iter().enumerate() {
+            let file = match f {
+                Some(f) => {
+                    if keep[i] < f.text.len() {
+                        f.file
+                            .set_len(keep[i] as u64)
+                            .and_then(|()| f.file.sync_all())
+                            .map_err(|e| {
+                                LedgerError(format!(
+                                    "cannot cut the torn line of {}: {e}",
+                                    NAMES[i]
+                                ))
+                            })?;
+                        notes.push(format!(
+                            "{} ended in a torn line ({} bytes), left by a write that never finished; it was cut off",
+                            NAMES[i],
+                            f.text.len() - keep[i]
+                        ));
+                    }
+                    f.file
+                }
+                None => create(&paths[i])?,
+            };
+            files.push(file);
+        }
+        if behind == 1 {
+            // A crash between the two copies' writes, or a refused write whose
+            // cut back failed (see the module's documentation).
+            let missing = entries[long][common].clone();
+            let mut text = line(&missing);
+            text.push('\n');
+            files[short]
+                .append(text.as_bytes())
+                .map_err(|e| LedgerError(format!("cannot catch up {}: {e}", NAMES[short])))?;
+            let cause = if short == 1 {
+                "left by a crash between the two writes, or by a refused write that could not be cut back from the data directory's copy"
+            } else {
+                // The data directory's copy is written first, so a crash between
+                // the writes never leaves it behind.
+                "which a crash between the two writes never leaves: either it lost its last entry, or a refused write could not be cut back from the second copy, and that refused entry now takes effect"
+            };
+            notes.push(format!(
+                "{} was one entry behind {} (entry {}), {cause}; it was caught up",
+                NAMES[short], NAMES[long], missing.seq
+            ));
+            entries[short].push(missing);
+        }
+
+        let [entries, _] = entries;
+        let bytes = entries.iter().map(|e| line(e).len() as u64 + 1).sum();
+        let second_file = files.pop().expect("two copies");
+        let first_file = files.pop().expect("two copies");
+        let ledger = Ledger {
+            copies: [Box::new(first_file), Box::new(second_file)],
+            next_seq: entries.len() as u64,
+            last_sum: entries.last().map_or(GENESIS, |e| &e.sum).to_string(),
+            bytes,
+            broken: None,
+            left: false,
+        };
+        Ok(Opened {
+            ledger,
+            entries,
+            notes,
+        })
+    }
 }
 
 #[cfg(test)]

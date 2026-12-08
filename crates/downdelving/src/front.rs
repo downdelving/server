@@ -44,6 +44,20 @@
 //! hash function's own state and the kernel's socket buffer are not this
 //! module's, and `zeroize` is no dependency of this crate.
 //!
+//! *Project passes* (RFD 0023 U3; its change to RFD 0008 I14). On a
+//! scratch test instance (`serve --test-instance`, `crate::test_instance`)
+//! the table also holds project passes, which the server issued at start
+//! from hashes the instance's own file declares, never from the porter.
+//! Such a pass proves only a local anchor: whoever wrote the file could act
+//! as the server's user, up to a day before. Read plainly, I14 would make a
+//! door accepting one a back door; RFD 0023 changes I14 so that it does not
+//! reach this door accepting a project pass on a test instance, and only
+//! there. This door treats a project pass exactly as any other: the same
+//! lookup, refusals, limits and log. Nothing here tells the two apart, and
+//! the door's row and `doors`'s output are unchanged (J4). On a served
+//! world no project pass exists: plain `serve` refuses a marked ledger, a
+//! marked store and any declared account (U2).
+//!
 //! The hash is looked up in the run's one live-pass table,
 //! [`crate::interface::SharedEnrolment`], the table the porter's interface
 //! admits to and revokes from (M14), so a revocation through the interface

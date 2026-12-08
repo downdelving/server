@@ -196,6 +196,12 @@ pub const MCP_SETTING: &str = "[mcp] door = true, in the configuration read at s
 /// it is, the milestone's door is not bound in that run. Its log is
 /// `<data>/door.log` (W21). Its tools are made from `core`'s table (W10,
 /// W15). See `crate::front`.
+///
+/// On a scratch test instance (RFD 0023) it also accepts project passes,
+/// which prove only a local anchor. RFD 0023 changes RFD 0008 I14 so that
+/// this does not make it a back door there, and only there; nothing in
+/// this row changes for it, so `doors` prints the same (J4). See
+/// `crate::front`'s section on the pass.
 pub static MCP_FRONT_DOOR: Door = Door {
     id: "mcp-front-door",
     kind: Kind::Front,

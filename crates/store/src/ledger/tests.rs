@@ -800,3 +800,444 @@ fn debug_of_a_genesis_or_account_shows_the_kind_only() {
         assert!(!shown.contains(value), "{shown}");
     }
 }
+
+// --- A marked ledger as `main`'s tests write it (#46, adapted) --------------
+//
+// On `main` these tests pin that a build without RFD 0023's code refuses
+// `genesis` and `account` as unknown kinds. On this branch both are kinds,
+// so a marked ledger opens and replays, and it is `serve` that refuses it
+// by name without `--test-instance` (`crates/downdelving/tests/marked.rs`).
+// What stays pinned here: the wire form `main` refuses is the one this
+// branch writes, a marked ledger is shown as marked before anything is
+// changed, and a torn genesis is never cut away.
+
+/// The genesis record a scratch test instance's ledger begins with (RFD
+/// 0023 U2), in its wire form. The instance id is made up.
+const GENESIS_RECORD: &str = r#"{"kind":"genesis","instance":"inst-abcdefghijklmnopqrstuvwxyz234567","test_instance":"project-sessions"}"#;
+
+/// A project account's creation record (RFD 0023 U1), in its wire form,
+/// with the label of the controller's ruling 3. The account id is made up.
+const ACCOUNT_RECORD: &str = r#"{"kind":"account","account":"acct-abcdefghijklmnopqrstuvwxyz234567","label":"a","anchor":"local","for":"project-sessions","terms":"1"}"#;
+
+/// A second project account, with its own id and label.
+const ACCOUNT_RECORD_B: &str = r#"{"kind":"account","account":"acct-bbcdefghijklmnopqrstuvwxyz234567","label":"b","anchor":"local","for":"project-sessions","terms":"1"}"#;
+
+/// Lines for entries holding `records`, each a list of records' JSON as
+/// written, numbered from `seq` and chained by hand from `prev` exactly as
+/// [`checksum`] chains them. On `main` this builds a ledger holding a kind
+/// that `Record` cannot represent; here it builds one exactly as `main`'s
+/// tests do, so the two branches are pinned on the same bytes.
+fn chained_by_hand(prev: &str, seq: usize, records: &[&[&str]]) -> Vec<String> {
+    let mut prev = prev.to_string();
+    let mut out = Vec::new();
+    for (i, recs) in records.iter().enumerate() {
+        let seq = seq + i;
+        let body = format!(
+            r#"{{"seq":{seq},"time":{},"records":[{}]"#,
+            1_765_000_000 + seq,
+            recs.join(",")
+        );
+        let sum: String = Sha256::digest(format!("{prev}\n{body}}}").as_bytes())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        out.push(format!(r#"{body},"sum":"{sum}"}}"#));
+        prev = sum;
+    }
+    out
+}
+
+#[test]
+fn chaining_by_hand_matches_what_the_ledger_writes() {
+    // `chained_by_hand` must build exactly what `append` writes, or a marked
+    // ledger's refusal below could come from its form or chain, not its kind.
+    let d = dir("by-hand");
+    let mut opened = d.open().unwrap();
+    for seq in 0..2u64 {
+        opened
+            .ledger
+            .append(1_765_000_000 + seq, vec![binding(seq as u32)])
+            .unwrap();
+    }
+    drop(opened);
+    let json: Vec<String> = (0..2)
+        .map(|n| String::from_utf8(to_json(&binding(n))).unwrap())
+        .collect();
+    let by_hand = chained_by_hand(GENESIS, 0, &[&[json[0].as_str()], &[json[1].as_str()]]);
+    assert_eq!(by_hand, lines(&d.primary()));
+}
+
+#[test]
+fn a_marked_ledger_opens_unchanged_and_shows_its_mark() {
+    // The bytes `main` refuses as unknown kinds are this branch's records,
+    // byte for byte.
+    for record in [GENESIS_RECORD, ACCOUNT_RECORD, ACCOUNT_RECORD_B] {
+        let parsed: Record = serde_json::from_str(record).unwrap();
+        assert_eq!(to_json(&parsed), record.as_bytes());
+    }
+    let ledger = chained_by_hand(
+        GENESIS,
+        0,
+        &[&[GENESIS_RECORD], &[ACCOUNT_RECORD, ACCOUNT_RECORD_B]],
+    );
+    let d = dir("marked");
+    write_lines(&d.primary(), &ledger);
+    write_lines(&d.second(), &ledger);
+    let before = [
+        fs::read(d.primary()).unwrap(),
+        fs::read(d.second()).unwrap(),
+    ];
+    // Shown as marked by the look that changes nothing.
+    let looked = check_unopened(&d.primary()).unwrap();
+    assert!(looked.is_marked() && !looked.torn_genesis);
+    // It opens with nothing to mend, and replays as a test instance's.
+    let opened = d.open().unwrap();
+    assert!(opened.notes.is_empty());
+    assert!(is_marked(&opened.entries));
+    let e = crate::enrolment::Enrolment::start(opened.ledger, &opened.entries).unwrap();
+    assert_eq!(e.instance(), Some("inst-abcdefghijklmnopqrstuvwxyz234567"));
+    assert_eq!(e.project_accounts().len(), 2);
+    drop(e);
+    assert_eq!(
+        [
+            fs::read(d.primary()).unwrap(),
+            fs::read(d.second()).unwrap()
+        ],
+        before
+    );
+    // An ordinary ledger is not marked.
+    let d = dir("unmarked");
+    let entries = written(&d, 2);
+    assert!(!is_marked(&entries));
+}
+
+#[test]
+fn a_project_account_in_an_unmarked_ledger_does_not_replay() {
+    // An `account` record after an ordinary entry opens as a ledger entry,
+    // and replay refuses it at its own entry.
+    let d = dir("account-later");
+    let first = written(&d, 1).remove(0);
+    let mut ls = lines(&d.primary());
+    ls.extend(chained_by_hand(&first.sum, 1, &[&[ACCOUNT_RECORD]]));
+    write_lines(&d.primary(), &ls);
+    write_lines(&d.second(), &ls);
+    let opened = d.open().unwrap();
+    assert!(!is_marked(&opened.entries));
+    let err = crate::enrolment::Enrolment::start(opened.ledger, &opened.entries)
+        .expect_err("an account record in an unmarked ledger must not replay");
+    assert!(err.0.contains("ledger entry 1"), "{err}");
+    assert!(err.0.contains("stays shut"), "{err}");
+    assert!(!err.0.contains("acct-"), "{err}");
+}
+
+// --- A ledger `serve` does not open (RFD 0023 J1) ---------------------------
+
+#[test]
+fn an_unopened_ledger_is_checked_and_left_alone() {
+    let d = dir("unopened");
+    // Nothing there: nothing to refuse.
+    assert_eq!(check_unopened(&d.primary()), Ok(Look::default()));
+    // A whole ledger of known kinds passes, unchanged and unlocked.
+    let entries = written(&d, 2);
+    let before = fs::read(d.primary()).unwrap();
+    let look = check_unopened(&d.primary()).unwrap();
+    assert_eq!(look.entries, entries);
+    assert!(!look.is_marked());
+    assert_eq!(fs::read(d.primary()).unwrap(), before);
+    drop(d.open().unwrap());
+}
+
+#[test]
+fn an_unopened_ledger_that_is_not_whole_is_refused() {
+    // On `main` a marked ledger is among these. Here it is whole, and
+    // `a_marked_ledger_opens_unchanged_and_shows_its_mark` shows it marked;
+    // a torn one is shown as marked in
+    // `a_marked_ledger_with_no_final_newline_is_not_cut_away`.
+    let d = dir("unopened-bad");
+    let ordinary = {
+        written(&d, 2);
+        lines(&d.primary())
+    };
+    let torn = format!("{}\n{}", ordinary[0], &ordinary[1][..20]);
+    let gap = format!("{}\n", ordinary[1]);
+    let cases: [(&str, Vec<u8>, &str); 4] = [
+        (
+            "garbage",
+            b"not json\n".to_vec(),
+            "line 1 is not a ledger entry",
+        ),
+        ("torn", torn.into_bytes(), "torn line"),
+        ("gap", gap.into_bytes(), "a gap"),
+        (
+            "binary",
+            vec![0xff, 0xfe, b'\n'],
+            "line 1 is not a ledger entry",
+        ),
+    ];
+    for (what, bytes, why) in cases {
+        fs::write(d.primary(), &bytes).unwrap();
+        let err = check_unopened(&d.primary())
+            .err()
+            .unwrap_or_else(|| panic!("{what} must be refused"));
+        assert!(err.0.contains(why), "{what}: {err}");
+        assert!(err.0.contains("stays shut"), "{what}: {err}");
+        assert!(!err.0.contains("inst-"), "{what}: {err}");
+        assert_eq!(fs::read(d.primary()).unwrap(), bytes, "{what}");
+    }
+    // A link, even to a whole ledger, and a directory.
+    fs::remove_file(d.primary()).unwrap();
+    std::os::unix::fs::symlink(d.second(), d.primary()).unwrap();
+    assert!(check_unopened(&d.primary()).is_err());
+    fs::remove_file(d.primary()).unwrap();
+    fs::create_dir(d.primary()).unwrap();
+    assert!(check_unopened(&d.primary()).is_err());
+}
+
+// --- A torn line is not cut if it may be a mark (RFD 0023 J1) ---------------
+
+#[test]
+fn the_known_kinds_are_record_s_kinds() {
+    // Adding a `Record` kind fails to build here until it is listed.
+    fn kind_of(r: &Record) -> &'static str {
+        match r {
+            Record::Binding { .. } => "binding",
+            Record::Acceptance { .. } => "acceptance",
+            Record::Pass { .. } => "pass",
+            Record::Revocation { .. } => "revocation",
+            Record::Genesis { .. } => "genesis",
+            Record::Account { .. } => "account",
+        }
+    }
+    let mut records = enrolment(0);
+    records.push(Record::Revocation {
+        hash_fn: PASS_HASH_FN.into(),
+        hash: format!("{:064x}", 0),
+    });
+    records.push(serde_json::from_str(GENESIS_RECORD).unwrap());
+    records.push(serde_json::from_str(ACCOUNT_RECORD).unwrap());
+    let mut kinds: Vec<&str> = records.iter().map(kind_of).collect();
+    for r in &records {
+        let json: serde_json::Value = serde_json::from_slice(&to_json(r)).unwrap();
+        assert_eq!(json["kind"], kind_of(r));
+    }
+    kinds.sort_unstable();
+    let mut known = KNOWN_KINDS.to_vec();
+    known.sort_unstable();
+    assert_eq!(kinds, known);
+}
+
+#[test]
+fn a_marked_ledger_with_no_final_newline_is_not_cut_away() {
+    // The adversarial review's case on #46: a marked ledger whose only entry
+    // is the genesis record, complete but for its newline in both copies.
+    // Cutting it as torn would leave an empty, unmarked ledger, and serve.
+    // `genesis` is a kind here, and a torn genesis is still never cut.
+    let marked = chained_by_hand(GENESIS, 0, &[&[GENESIS_RECORD]]);
+    let d = dir("marked-unended");
+    for torn in [&marked[0][..], &marked[0][..marked[0].len() - 30]] {
+        fs::write(d.primary(), torn.as_bytes()).unwrap();
+        fs::write(d.second(), torn.as_bytes()).unwrap();
+        let err = d.open().err().expect("a marked ledger must not open");
+        assert!(err.0.contains("test instance"), "{err}");
+        assert!(err.0.contains("is not cut"), "{err}");
+        assert!(err.0.contains("stays shut"), "{err}");
+        assert!(!err.0.contains("inst-"), "{err}");
+        for copy in [d.primary(), d.second()] {
+            assert_eq!(fs::read(&copy).unwrap(), torn.as_bytes());
+        }
+        // The look that changes nothing shows it as a marked ledger, so
+        // that plain `serve` refuses it by name.
+        let look = check_unopened(&d.primary()).unwrap();
+        assert!(look.torn_genesis && look.is_marked());
+        assert!(look.entries.is_empty());
+    }
+}
+
+#[test]
+fn a_torn_line_showing_a_kind_this_server_does_not_know_is_not_cut() {
+    // After one ordinary entry, a last line torn at points that show an
+    // unknown kind, or a kind not in the form this module writes.
+    let d = dir("torn-kinds");
+    let first = written(&d, 1).remove(0);
+    let whole = fs::read(d.primary()).unwrap();
+    let marked = chained_by_hand(&first.sum, 1, &[&[GENESIS_RECORD]]).remove(0);
+    let at = marked.find(r#""kind":"#).unwrap();
+    let tails = [
+        marked.clone(),                                         // complete, no newline
+        marked[..at + 14].to_string(),                          // `"kind":"genes`
+        marked[..at + 9].to_string(),                           // `"kind":"g`
+        format!("{}\"kind\": \"genesis\"", &marked[..at]),      // a space
+        format!("{}\"kind\":\"gen\\u0065sis\"", &marked[..at]), // an escape
+        format!("{}\"kind\":\"pass\"}},{{\"kind\":\"deed\"", &marked[..at]),
+    ];
+    for tail in tails {
+        let mut bytes = whole.clone();
+        bytes.extend_from_slice(tail.as_bytes());
+        fs::write(d.primary(), &bytes).unwrap();
+        fs::write(d.second(), &whole).unwrap();
+        let err = d
+            .open()
+            .err()
+            .unwrap_or_else(|| panic!("must not cut {tail}"));
+        assert!(err.0.contains("is not cut"), "{tail}: {err}");
+        assert_eq!(fs::read(d.primary()).unwrap(), bytes, "{tail}");
+        assert_eq!(fs::read(d.second()).unwrap(), whole, "{tail}");
+    }
+    // Torn where it shows only known kinds, or none yet, it is cut as before.
+    let ordinary = line(&Entry {
+        seq: 1,
+        time: 2,
+        records: enrolment(1),
+        sum: checksum(&first.sum, 1, 2, &enrolment(1)),
+    });
+    let at = ordinary.find(r#""kind":"#).unwrap();
+    for cut in [at - 3, at + 2, at + 7, at + 10, at + 17, ordinary.len()] {
+        let mut bytes = whole.clone();
+        bytes.extend_from_slice(&ordinary.as_bytes()[..cut]);
+        fs::write(d.primary(), &bytes).unwrap();
+        fs::write(d.second(), &whole).unwrap();
+        let opened = d.open().unwrap_or_else(|e| panic!("cut at {cut}: {e}"));
+        assert_eq!(opened.entries.len(), 1);
+        drop(opened);
+        assert_eq!(fs::read(d.primary()).unwrap(), whole);
+    }
+}
+
+#[test]
+fn an_unopened_torn_ledger_says_how_to_mend_it() {
+    let d = dir("unopened-torn");
+    written(&d, 1);
+    let mut bytes = fs::read(d.primary()).unwrap();
+    bytes.extend_from_slice(br#"{"seq":1,"ti"#);
+    fs::write(d.primary(), &bytes).unwrap();
+    let err = check_unopened(&d.primary()).unwrap_err();
+    assert!(err.0.contains("torn line"), "{err}");
+    assert!(err.0.contains("ledger.second"), "{err}");
+}
+
+// --- Looking before opening (RFD 0023 B2: decide before change) -------------
+
+#[test]
+fn a_look_changes_nothing_and_shows_what_open_would_replay() {
+    let d = dir("look");
+    written(&d, 2);
+    // The second copy one entry behind, its mode wide, and a torn line in
+    // the first: everything `open` would mend.
+    let full = lines(&d.second());
+    write_lines(&d.second(), &full[..1]);
+    fs::set_permissions(d.second(), fs::Permissions::from_mode(0o644)).unwrap();
+    let mut first = fs::read(d.primary()).unwrap();
+    first.extend_from_slice(br#"{"seq":2,"ti"#);
+    fs::write(d.primary(), &first).unwrap();
+    let before = (
+        fs::read(d.primary()).unwrap(),
+        fs::read(d.second()).unwrap(),
+    );
+
+    let looked = look_copies(&d.primary(), &d.second()).unwrap();
+    assert_eq!(looked.look.entries.len(), 2);
+    assert!(!looked.look.is_marked());
+    assert_eq!(looked.look.instance(), None);
+    assert_eq!(
+        (
+            fs::read(d.primary()).unwrap(),
+            fs::read(d.second()).unwrap()
+        ),
+        before
+    );
+    // While looked at, the copies are held: a second server stops here.
+    assert!(look_copies(&d.primary(), &d.second()).is_err());
+    // Opening what was looked at mends it, as `open` would.
+    let opened = looked.open().unwrap();
+    assert_eq!(opened.entries.len(), 2);
+    assert_eq!(opened.notes.len(), 2, "{:?}", opened.notes);
+}
+
+#[test]
+fn a_look_finds_nothing_where_there_is_nothing_and_creates_nothing() {
+    let d = dir("look-none");
+    let looked = look_copies(&d.primary(), &d.second()).unwrap();
+    assert_eq!(looked.look, Look::default());
+    assert!(!d.primary().exists() && !d.second().exists());
+    drop(looked.open().unwrap());
+    assert!(d.primary().exists() && d.second().exists());
+}
+
+#[test]
+fn a_look_shows_a_marked_ledger_and_its_instance() {
+    let ledger = chained_by_hand(
+        GENESIS,
+        0,
+        &[&[GENESIS_RECORD], &[ACCOUNT_RECORD, ACCOUNT_RECORD_B]],
+    );
+    let d = dir("look-marked");
+    write_lines(&d.primary(), &ledger);
+    write_lines(&d.second(), &ledger[..1]);
+    let looked = look_copies(&d.primary(), &d.second()).unwrap();
+    assert!(looked.look.is_marked());
+    assert_eq!(
+        looked.look.instance(),
+        Some("inst-abcdefghijklmnopqrstuvwxyz234567")
+    );
+    assert_eq!(looked.look.entries.len(), 2, "the longer copy's");
+}
+
+#[test]
+fn a_look_shows_a_torn_genesis_which_open_never_cuts() {
+    let marked = chained_by_hand(GENESIS, 0, &[&[GENESIS_RECORD]]);
+    let d = dir("look-torn");
+    // In the first copy only: the second never got it.
+    fs::write(d.primary(), &marked[0].as_bytes()[..60]).unwrap();
+    fs::write(d.second(), b"").unwrap();
+    let looked = look_copies(&d.primary(), &d.second()).unwrap();
+    assert!(looked.look.torn_genesis && looked.look.is_marked());
+    assert_eq!(looked.look.instance(), None);
+    let err = looked.open().err().expect("a torn genesis is never cut");
+    assert!(err.0.contains("test instance"), "{err}");
+    assert_eq!(fs::read(d.primary()).unwrap(), &marked[0].as_bytes()[..60]);
+    assert_eq!(fs::read(d.second()).unwrap(), b"");
+}
+
+#[test]
+fn a_genesis_anywhere_marks_a_look() {
+    // Replay holds a genesis to entry 0; the look that refuses plain
+    // `serve` fails closed and counts one anywhere.
+    let d = dir("look-later");
+    let first = written(&d, 1).remove(0);
+    let mut ls = lines(&d.primary());
+    ls.extend(chained_by_hand(&first.sum, 1, &[&[GENESIS_RECORD]]));
+    write_lines(&d.primary(), &ls);
+    write_lines(&d.second(), &ls);
+    let looked = look_copies(&d.primary(), &d.second()).unwrap();
+    assert!(looked.look.is_marked());
+    assert_eq!(looked.look.instance(), None, "not alone in entry 0");
+}
+
+#[test]
+fn the_first_entry_is_read_without_change() {
+    let d = dir("first");
+    assert_eq!(first_entry(&d.primary()), Ok(FirstEntry::None));
+    fs::write(d.primary(), b"").unwrap();
+    assert_eq!(first_entry(&d.primary()), Ok(FirstEntry::None));
+    let marked = chained_by_hand(GENESIS, 0, &[&[GENESIS_RECORD], &[ACCOUNT_RECORD]]);
+    write_lines(&d.primary(), &marked);
+    assert_eq!(
+        first_entry(&d.primary()),
+        Ok(FirstEntry::Genesis(
+            "inst-abcdefghijklmnopqrstuvwxyz234567".into()
+        ))
+    );
+    fs::write(d.primary(), &marked[0].as_bytes()[..50]).unwrap();
+    assert_eq!(first_entry(&d.primary()), Ok(FirstEntry::TornGenesis));
+    let before = fs::read(d.primary()).unwrap();
+    assert_eq!(fs::read(d.primary()).unwrap(), before);
+    fs::remove_file(d.primary()).unwrap();
+    written(&d, 2);
+    assert_eq!(first_entry(&d.primary()), Ok(FirstEntry::Other));
+    // A first line not chained from the start, and a link, are refused.
+    write_lines(&d.primary(), &marked[1..]);
+    assert!(first_entry(&d.primary()).is_err());
+    fs::remove_file(d.primary()).unwrap();
+    std::os::unix::fs::symlink(d.second(), d.primary()).unwrap();
+    assert!(first_entry(&d.primary()).is_err());
+}

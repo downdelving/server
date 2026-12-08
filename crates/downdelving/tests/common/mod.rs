@@ -151,6 +151,12 @@ impl Server {
     /// Spawns `serve`, with `--config <config>` if given, without waiting
     /// for it.
     pub fn spawn_with(s: &Scratch, config: Option<&Path>) -> Child {
+        Server::spawn_args(s, config, &[])
+    }
+
+    /// Spawns `serve`, with `--config <config>` if given and `extra`
+    /// arguments after it, without waiting for it.
+    pub fn spawn_args(s: &Scratch, config: Option<&Path>, extra: &[&str]) -> Child {
         let log = fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -165,6 +171,7 @@ impl Server {
         if let Some(config) = config {
             cmd.arg("--config").arg(config);
         }
+        cmd.args(extra);
         cmd.stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(log)
@@ -429,4 +436,16 @@ pub fn snapshot_of(s: &Scratch, name: &str, dids: &[&str], fetched: u64) {
     let _ = fs::remove_file(&link);
     symlink(name, &link).unwrap();
     fs::rename(&link, dir.join("current")).unwrap();
+}
+
+/// Returns a [`Second`] from the enclosing test, or returns from it, as
+/// [`second_device`] says (it panics in CI instead).
+#[macro_export]
+macro_rules! second_device_or_skip {
+    ($tag:expr) => {
+        match common::second_device($tag) {
+            Some(d) => d,
+            None => return,
+        }
+    };
 }
