@@ -57,6 +57,15 @@ impl Act {
             Act::Play => "play",
         }
     }
+
+    /// The act a policy file's word names (0009 Y1), if it is one of these.
+    /// The word is matched whole and as written: the file has no pattern.
+    pub fn named(word: &str) -> Option<Act> {
+        match word {
+            "play" => Some(Act::Play),
+            _ => None,
+        }
+    }
 }
 
 /// What a row is, for W10's path: a command is tested for its tag against

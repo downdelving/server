@@ -38,8 +38,31 @@ fn begin(
     store: &SharedStore,
     limits: Limits,
 ) -> (WorldHandle, JoinHandle<()>, Ticks) {
+    begin_with(world, store, limits, Some(fixture_policy()))
+}
+
+/// The test fixture's policy: RFD 0009 Y4's two `play` lines.
+fn fixture_policy() -> Policy {
+    Policy::load(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixture/policy"))
+        .unwrap()
+}
+
+/// [`begin`], with `policy`.
+fn begin_with(
+    world: World,
+    store: &SharedStore,
+    limits: Limits,
+    policy: Option<Policy>,
+) -> (WorldHandle, JoinHandle<()>, Ticks) {
     let ticks = Ticks::Manual(Arc::default());
-    let (w, t, _) = start_with(world, Box::new(store.clone()), limits, ticks.clone()).unwrap();
+    let (w, t, _) = start_with(
+        world,
+        Box::new(store.clone()),
+        limits,
+        ticks.clone(),
+        policy,
+    )
+    .unwrap();
     (w, t, ticks)
 }
 
@@ -86,7 +109,13 @@ async fn a_session_opens_unattached() {
     ] {
         let a = ask(&w, s, r).await;
         assert_eq!(a.status, Status::Refused);
-        assert!(text(&a).contains("not attached"), "{}", text(&a));
+        // In character, refused for the state (W17); `detach` by its own
+        // built-in part.
+        assert!(
+            text(&a).contains("This session is unattached") || text(&a).contains("not attached"),
+            "{}",
+            text(&a)
+        );
     }
     // The milestone's look and go are not an account's.
     assert!(w.look(s).await.is_err());
@@ -232,7 +261,7 @@ async fn takeover_tells_the_earlier_session_and_leaves_no_gap() {
         "{said}"
     );
     assert!(
-        said.contains("not attached, so it has nothing to look at"),
+        said.contains("This session is unattached, so it may give out-of-character"),
         "{said}"
     );
     // Told once.
@@ -574,3 +603,5 @@ async fn a_hold_on_a_removed_character_still_counts() {
     assert_eq!(hold(&store, WREN), None);
     assert_eq!(ask(&w, a, attach(WALKER)).await.status, Status::Done);
 }
+
+mod check;
