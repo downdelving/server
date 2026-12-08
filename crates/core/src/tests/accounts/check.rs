@@ -287,3 +287,33 @@ fn every_request_is_a_row_of_the_table() {
         assert_eq!(r.row().name, name);
     }
 }
+
+/// A session whose character's hold ended while it was away is told so by
+/// its next request, whatever that is, and is not refused for a state it is
+/// no longer really in (W17; W9; D19).
+#[tokio::test]
+async fn a_hold_that_ended_unseen_is_told_before_the_tag_test() {
+    let store = SharedStore::default();
+    let limits = Limits {
+        lease: Duration::from_secs(1),
+        hold: 1,
+        ..limits()
+    };
+    let (w, _t, ticks) = begin(pool(1), &store, limits);
+    let a = opened(&w, "acct-a").await;
+    assert_eq!(ask(&w, a, attach(WREN)).await.status, Status::Done);
+    // The lease ran out at 1 s, and the hold a day (1 s) later.
+    ticks.advance(Duration::from_secs(3));
+
+    let told = ask(&w, a, attach(WALKER)).await;
+    assert_eq!(told.status, Status::Refused);
+    let said = text(&told);
+    assert!(said.contains("This account's hold on\n.. > Wren"), "{said}");
+    assert!(!said.contains("Give detach first"), "{said}");
+    assert_eq!(hold(&store, WREN), None);
+
+    // Unattached now: the next attach is carried out.
+    let took = ask(&w, a, attach(WALKER)).await;
+    assert_eq!(took.status, Status::Done, "{}", text(&took));
+    assert_eq!(hold(&store, WALKER).unwrap().account, "acct-a");
+}

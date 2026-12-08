@@ -39,6 +39,19 @@
 //! so it agrees with what the built-in part would find without committing
 //! anything first.
 //!
+//! *A lapsed session meets the path first.* W9 says a lapsed session's next
+//! request is answered with where its character now is. Under W10's order
+//! that holds only for a command the session's state allows and the check
+//! passes: a lapsed session is still attached, so an out-of-character
+//! command but `detach` is refused for the state, and changes nothing,
+//! before any return (W17); and a command the check refuses lets the lease
+//! stay lapsed (W16: a suspension that sets `play` aside "ends the
+//! listening, and the lease then lapses"). The one exception is a session
+//! whose character's hold has ended while it was away (D19): it is no longer
+//! really attached, so its next request, whatever it is, settles and tells
+//! it so at once, as W9's return would, rather than being refused for a
+//! state it is not in.
+//!
 //! *Not here yet.* The session's queue and `wait` (W16) come later:
 //! until then a session is told what happened to it, such as a takeover, with
 //! the answer to its next request. Opening's notices (W7 step 4), zones (P33's
@@ -58,7 +71,7 @@ use downdelving_store::Hold;
 use crate::check::{self, State, Verdict, Why};
 use crate::event::{Event, Kind, Voice};
 use crate::policy::Condition;
-use crate::table::{Act, Row, TABLE, Tag};
+use crate::table::{self, Act, Row, Tag};
 use crate::{Failure, SessionId, WorldLoop};
 
 /// How long a session's lease runs from its last request (W9): "The lease is
@@ -123,10 +136,7 @@ impl Request {
             Request::Attach { .. } => "attach",
             Request::Detach => "detach",
         };
-        TABLE
-            .iter()
-            .find(|row| row.name == name)
-            .expect("every request is a row of the table")
+        table::find(name).expect("every request is a row of the table")
     }
 }
 
@@ -357,28 +367,19 @@ impl WorldLoop {
             let Some(character) = &s.attached else {
                 continue;
             };
-            if s.lapsed || !self.expired(s) || !self.in_scope(&scope, character) {
-                continue;
+            if !s.lapsed && self.expired(s) && self.in_scope(&scope, character) {
+                lapsed.push(id);
             }
-            if let Some(h) = holds.get_mut(character)
-                && h.away_since.is_none()
-            {
-                h.away_since = Some(self.away_at(s));
-                changed.insert(character.clone());
-            }
-            lapsed.push(id);
         }
 
+        // Each lapse, and each held character no session plays, is dated
+        // away by the one rule the check also reads.
         for (character, h) in holds.iter_mut() {
             if h.away_since.is_some() || !self.in_scope(&scope, character) {
                 continue;
             }
-            let played = self
-                .accounts
-                .values()
-                .any(|s| s.attached.as_ref() == Some(character));
-            if !played {
-                h.away_since = Some(now);
+            if let Some(t) = self.effective_away(character, h) {
+                h.away_since = Some(t);
                 changed.insert(character.clone());
             }
         }
@@ -389,7 +390,8 @@ impl WorldLoop {
             .iter()
             .filter(|(character, h)| {
                 self.in_scope(&scope, character)
-                    && h.away_since
+                    && self
+                        .effective_away(character, h)
                         .is_some_and(|t| t.saturating_add(self.limits.hold) <= now)
             })
             .map(|(character, _)| character.clone())
@@ -490,6 +492,20 @@ impl WorldLoop {
         };
         let account = s.account.clone();
         let attached = s.attached.clone();
+        // The hold of the character it plays has ended unseen (D19): the
+        // session is attached in name only. Settle and tell it now, before
+        // the tag test reads a state it is not in (see the module's doc).
+        // The hold is this account's while the session plays it, so no other
+        // case of "not held by this account" arises here.
+        if let Some(character) = &attached
+            && self
+                .live
+                .holds
+                .get(character)
+                .is_some_and(|h| self.hold_ended(character, h))
+        {
+            return self.come_back(session, character);
+        }
         let state = match attached {
             Some(_) => State::Attached,
             None => State::Unattached,
@@ -721,23 +737,32 @@ impl WorldLoop {
         Ok(self.answer(session, Status::Done, events))
     }
 
-    /// Whether `character`'s hold `h` has run out by now, as
-    /// [`settle`](Self::settle) would find if it read it: a day of world
-    /// time after its character went away, or would be dated away (D19).
+    /// When `character`, held by `h`, went away, as [`settle`](Self::settle)
+    /// dates it and the check reads it (W9, D19): the time stored; else the
+    /// expiry of the lease of the session playing it, if that has run out;
+    /// else now, if no session plays it; else not at all, as it is present.
+    /// The one rule for both, so the check and the built-in part agree.
+    fn effective_away(&self, character: &str, h: &Hold) -> Option<u64> {
+        if h.away_since.is_some() {
+            return h.away_since;
+        }
+        match self
+            .accounts
+            .values()
+            .find(|s| s.attached.as_deref() == Some(character))
+        {
+            Some(s) if self.expired(s) => Some(self.away_at(s)),
+            Some(_) => None,
+            None => Some(self.clock.now()),
+        }
+    }
+
+    /// Whether `character`'s hold `h` has run out by now: a day of world time
+    /// after it went away ([`effective_away`](Self::effective_away); D19).
     fn hold_ended(&self, character: &str, h: &Hold) -> bool {
         let now = self.clock.now();
-        let away = h.away_since.or_else(|| {
-            match self
-                .accounts
-                .values()
-                .find(|s| s.attached.as_deref() == Some(character))
-            {
-                Some(s) if self.expired(s) => Some(self.away_at(s)),
-                Some(_) => None,
-                None => Some(now),
-            }
-        });
-        away.is_some_and(|t| t.saturating_add(self.limits.hold) <= now)
+        self.effective_away(character, h)
+            .is_some_and(|t| t.saturating_add(self.limits.hold) <= now)
     }
 
     /// The account that holds `character` now, if any: a hold whose day has

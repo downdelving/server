@@ -42,6 +42,11 @@
 //!   of the table is under another act or names a ground; W11's further
 //!   commands, and the lines for them, come "by the RFD that needs them".
 //!
+//! *For the first real policy file (plan B1).* A deployment policy holding
+//! Y4's whole base set, its `release` and `keep` lines included, is refused
+//! here as malformed, and so allows nothing. The parser must be widened to
+//! those acts and targets with, or before, the first real policy file.
+//!
 //! A command the file does not list is refused when it is given. No command
 //! of the binary prints the policy yet (Y1; the plan defers it, since 0011 Z1
 //! closes the list of operator commands): a reviewer reads this file by hand.
