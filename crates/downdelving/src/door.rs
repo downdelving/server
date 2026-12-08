@@ -437,6 +437,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::doors::MILESTONE_SOCKET_DOOR as D;
     use crate::uselog::Sink;
+    use crate::uselog::fault::Fault;
     use downdelving_content::World;
     use downdelving_store::{SqliteStore, Store};
     use std::sync::Mutex;
@@ -452,6 +453,9 @@ pub(crate) mod tests {
         /// After the world has committed the call and replied, before the
         /// `outcome` record.
         AfterCommit = 2,
+        /// Part way through writing the `call` record, before its sync: by
+        /// a fault in the use log (`crate::uselog::fault`), not here.
+        DuringCallRecord = 3,
     }
 
     /// The point at which this process kills itself; 0 for none. Set only
@@ -461,12 +465,18 @@ pub(crate) mod tests {
     /// Kills this process with SIGKILL if `point` is the one set.
     pub fn kill_point(point: KillPoint) {
         if KILL_AT.load(Ordering::SeqCst) == point as u8 {
-            let _ = std::process::Command::new("kill")
-                .args(["-KILL", &std::process::id().to_string()])
-                .status();
-            loop {
-                std::thread::park();
-            }
+            kill_now();
+        }
+    }
+
+    /// Kills this process with SIGKILL, as a crash or a power cut stops it:
+    /// nothing more is run, flushed or unwound.
+    pub fn kill_now() -> ! {
+        let _ = std::process::Command::new("kill")
+            .args(["-KILL", &std::process::id().to_string()])
+            .status();
+        loop {
+            std::thread::park();
         }
     }
 
@@ -766,7 +776,8 @@ pub(crate) mod tests {
             return;
         };
         let (point, dir) = spec.split_once(':').unwrap();
-        KILL_AT.store(point.parse().unwrap(), Ordering::SeqCst);
+        let point: u8 = point.parse().unwrap();
+        KILL_AT.store(point, Ordering::SeqCst);
         let dir = PathBuf::from(dir);
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -779,14 +790,19 @@ pub(crate) mod tests {
                 log: log.open_session().unwrap(),
                 world: world.open().await.unwrap(),
             };
+            if point == KillPoint::DuringCallRecord as u8 {
+                crate::uselog::fault::plan(0, Fault::Kill { bytes: 20 });
+            }
             call_tool(&D, json!(1), &go("east"), ids, &world, &log).await;
         });
         panic!("the kill point was never reached");
     }
 
-    /// Runs [`kill_child`] killed at `point`, and returns the use log's
-    /// records and where the stored character is.
-    fn killed_at(tag: &str, point: KillPoint) -> (Vec<Value>, String) {
+    /// Runs [`kill_child`] killed at `point`, then starts again as a server
+    /// does (the use log opened, the store opened), and returns the use
+    /// log's records, the torn lines among them, and where the stored
+    /// character is.
+    fn killed_at(tag: &str, point: KillPoint) -> Killed {
         use std::os::unix::process::ExitStatusExt;
         let dir = scratch(tag);
         let status = std::process::Command::new(std::env::current_exe().unwrap())
@@ -796,19 +812,36 @@ pub(crate) mod tests {
             .status()
             .unwrap();
         assert_eq!(status.signal(), Some(9), "the child was not killed");
-        let log = fs::read_to_string(dir.join("use.log")).unwrap();
-        let records = log
-            .lines()
-            .map(|l| serde_json::from_str(l).expect("no torn line"))
-            .collect();
+        // The restart: the store first, as `serve` opens it, then the log.
         let place = SqliteStore::open(&dir.join("live.sqlite"))
             .unwrap()
             .load()
             .unwrap()
             .positions["characters/walker"]
             .clone();
+        UseLog::open(&dir, "restart").unwrap();
+        let log = fs::read_to_string(dir.join("use.log")).unwrap();
+        let (mut records, mut torn) = (Vec::new(), Vec::new());
+        for line in log.lines() {
+            match serde_json::from_str::<Value>(line) {
+                Ok(r) => records.push(r),
+                Err(_) => torn.push(line.to_string()),
+            }
+        }
         let _ = fs::remove_dir_all(&dir);
-        (records, place)
+        Killed {
+            records,
+            torn,
+            place,
+        }
+    }
+
+    struct Killed {
+        /// Every whole record, the restart's `start` last.
+        records: Vec<Value>,
+        /// Lines that are not records: a record torn by the kill.
+        torn: Vec<String>,
+        place: String,
     }
 
     fn events(records: &[Value]) -> Vec<&str> {
@@ -819,21 +852,204 @@ pub(crate) mod tests {
     }
 
     /// Killed after the `call` record and before the commit: the call is on
-    /// disk with no outcome, and nothing moved.
+    /// disk with no outcome, and nothing moved. The next start writes a
+    /// clean `start` after it.
     #[test]
     fn killed_between_the_call_record_and_the_commit() {
-        let (records, place) = killed_at("killcall", KillPoint::AfterCallRecord);
-        assert_eq!(events(&records), ["start", "open", "call"]);
-        assert_eq!(records[2]["arguments"], json!({ "exit": "east" }));
-        assert_eq!(place, "areas/test/places/first");
+        let k = killed_at("killcall", KillPoint::AfterCallRecord);
+        assert_eq!(events(&k.records), ["start", "open", "call", "start"]);
+        assert_eq!(k.records[2]["arguments"], json!({ "exit": "east" }));
+        assert_eq!(k.records[3].get("after_torn_line"), None);
+        assert!(k.torn.is_empty(), "{:?}", k.torn);
+        assert_eq!(k.place, "areas/test/places/first");
     }
 
     /// Killed after the commit and before the `outcome` record: the call is
     /// on disk with no outcome, and the move it asked for is stored.
     #[test]
     fn killed_between_the_commit_and_the_outcome_record() {
-        let (records, place) = killed_at("killcommit", KillPoint::AfterCommit);
-        assert_eq!(events(&records), ["start", "open", "call"]);
-        assert_eq!(place, "areas/test/places/second");
+        let k = killed_at("killcommit", KillPoint::AfterCommit);
+        assert_eq!(events(&k.records), ["start", "open", "call", "start"]);
+        assert!(k.torn.is_empty(), "{:?}", k.torn);
+        assert_eq!(k.place, "areas/test/places/second");
+    }
+
+    /// Killed part way through writing the `call` record: there is no
+    /// `call` record, only a torn line, which the next start ends and says
+    /// so; and nothing moved.
+    #[test]
+    fn killed_while_the_call_record_is_written() {
+        let k = killed_at("killmid", KillPoint::DuringCallRecord);
+        assert_eq!(events(&k.records), ["start", "open", "start"]);
+        assert_eq!(k.records[2]["after_torn_line"], true);
+        assert_eq!(k.torn.len(), 1, "{:?}", k.torn);
+        assert_eq!(k.place, "areas/test/places/first");
+    }
+
+    /// The store as SQLite is on a full disk: once `full` is set, every
+    /// commit fails with SQLite's own words for it, and changes nothing. That
+    /// SQLite does change nothing then is the store's own test
+    /// (`a_full_database_commits_nothing`) and the run by hand (issue 4).
+    struct FullStore {
+        inner: SqliteStore,
+        full: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl Store for FullStore {
+        fn load(&mut self) -> Result<downdelving_store::LiveState, downdelving_store::StoreError> {
+            self.inner.load()
+        }
+        fn commit(
+            &mut self,
+            change: &downdelving_store::Change,
+        ) -> Result<(), downdelving_store::StoreError> {
+            if self.full.load(Ordering::SeqCst) {
+                return Err(downdelving_store::StoreError(
+                    "store: database or disk is full".to_string(),
+                ));
+            }
+            self.inner.commit(change)
+        }
+    }
+
+    /// What a full disk left, after a restart.
+    struct Full {
+        /// The replies to the first `go east` and to one more after it.
+        first: Value,
+        second: Value,
+        records: Vec<Value>,
+        torn: Vec<String>,
+        place: String,
+    }
+
+    /// Two `go east` calls on a disk that fills, with the real use log and
+    /// store in a scratch directory: `log` strikes the use log's appends
+    /// from the first call's on, `store_full` makes every commit from then
+    /// fail. Then the server stops (the disk still full) and starts again,
+    /// as `serve` does: store, then use log.
+    async fn on_a_full_disk(tag: &str, log: Option<(usize, Fault)>, store_full: bool) -> Full {
+        let dir = scratch(tag);
+        let full = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let store = FullStore {
+            inner: SqliteStore::open(&dir.join("live.sqlite")).unwrap(),
+            full: full.clone(),
+        };
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixture/world");
+        let (w, _) = World::load(&root).unwrap();
+        let (world, world_loop, _) = downdelving_core::start(w, Box::new(store)).unwrap();
+        let use_log = UseLog::open(&dir, "full-run").unwrap();
+        let ids = Ids {
+            log: use_log.open_session().unwrap(),
+            world: world.open().await.unwrap(),
+        };
+        full.store(store_full, Ordering::SeqCst);
+        if let Some((pass, fault)) = log {
+            crate::uselog::fault::plan(pass, fault);
+        }
+        let first = call_tool(&D, json!(1), &go("east"), ids, &world, &use_log).await;
+        let second = call_tool(&D, json!(2), &go("east"), ids, &world, &use_log).await;
+        drop(world);
+        world_loop.join().unwrap();
+        drop(use_log);
+
+        let place = SqliteStore::open(&dir.join("live.sqlite"))
+            .unwrap()
+            .load()
+            .unwrap()
+            .positions["characters/walker"]
+            .clone();
+        UseLog::open(&dir, "restart").unwrap();
+        let (mut records, mut torn) = (Vec::new(), Vec::new());
+        for line in fs::read_to_string(dir.join("use.log")).unwrap().lines() {
+            match serde_json::from_str::<Value>(line) {
+                Ok(r) => records.push(r),
+                Err(_) => torn.push(line.to_string()),
+            }
+        }
+        let _ = fs::remove_dir_all(&dir);
+        Full {
+            first,
+            second,
+            records,
+            torn,
+            place,
+        }
+    }
+
+    /// The disk fills part way through the `call` record (ENOSPC): the call
+    /// is refused and never reaches the world, and so is every call after
+    /// it. The log holds no `call` record, only a torn line, which the next
+    /// start ends and names.
+    #[tokio::test]
+    async fn a_full_disk_at_the_call_record() {
+        let f = on_a_full_disk("fullcall", Some((0, Fault::Full { bytes: 20 })), false).await;
+        assert!(refused(&f.first), "{}", f.first);
+        assert!(refused(&f.second), "{}", f.second);
+        assert_eq!(events(&f.records), ["start", "open", "start"]);
+        assert_eq!(f.records[2]["after_torn_line"], true);
+        assert_eq!(f.torn.len(), 1, "{:?}", f.torn);
+        assert_eq!(f.place, "areas/test/places/first");
+    }
+
+    /// The `call` record is written whole and its sync fails (ENOSPC): the
+    /// call is refused and never reaches the world, though its record is in
+    /// the file with no outcome, as the use log's documentation says this
+    /// case leaves it; the store shows nothing changed.
+    #[tokio::test]
+    async fn a_full_disk_at_the_call_records_sync() {
+        let f = on_a_full_disk("fullsync", Some((0, Fault::SyncFails)), false).await;
+        assert!(refused(&f.first), "{}", f.first);
+        assert!(refused(&f.second), "{}", f.second);
+        assert_eq!(events(&f.records), ["start", "open", "call", "start"]);
+        assert!(f.torn.is_empty(), "{:?}", f.torn);
+        assert_eq!(f.place, "areas/test/places/first");
+    }
+
+    /// The disk is full when the world commits: each call is recorded,
+    /// fails, nothing changes, and its `failed` outcome says why. The door
+    /// stays open, since the log can still be written. The store here is a
+    /// stub, [`FullStore`], returning its own "database or disk is full"
+    /// text; the real SQLITE_FULL path is covered by the store's
+    /// `a_full_database_commits_nothing` and by the run by hand (issue 4).
+    #[tokio::test]
+    async fn a_full_disk_at_the_commit() {
+        let f = on_a_full_disk("fullcommit", None, true).await;
+        for reply in [&f.first, &f.second] {
+            assert_eq!(reply["result"]["isError"], true, "{reply}");
+            let text = reply["result"]["content"][0]["text"].as_str().unwrap();
+            assert!(text.contains("nothing changed"), "{text}");
+        }
+        assert_eq!(
+            events(&f.records),
+            [
+                "start", "open", "call", "outcome", "call", "outcome", "start"
+            ]
+        );
+        for outcome in [&f.records[3], &f.records[5]] {
+            assert_eq!(outcome["outcome"], "failed");
+            assert!(
+                outcome["detail"]
+                    .as_str()
+                    .unwrap()
+                    .contains("database or disk is full"),
+                "{outcome}"
+            );
+        }
+        assert_eq!(f.place, "areas/test/places/first");
+    }
+
+    /// The disk fills part way through the `outcome` record: the call was
+    /// recorded and carried out, and its change is stored; the log breaks,
+    /// so the next call is refused and never reaches the world.
+    #[tokio::test]
+    async fn a_full_disk_at_the_outcome_record() {
+        let f = on_a_full_disk("fulloutcome", Some((1, Fault::Full { bytes: 20 })), false).await;
+        assert_eq!(f.first["result"]["isError"], false, "{}", f.first);
+        assert!(refused(&f.second), "{}", f.second);
+        assert_eq!(events(&f.records), ["start", "open", "call", "start"]);
+        assert_eq!(f.records[2]["arguments"], json!({ "exit": "east" }));
+        assert_eq!(f.records[3]["after_torn_line"], true);
+        assert_eq!(f.torn.len(), 1, "{:?}", f.torn);
+        assert_eq!(f.place, "areas/test/places/second");
     }
 }

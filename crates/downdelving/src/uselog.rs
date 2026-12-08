@@ -47,11 +47,21 @@
 //!   `detail` for a line that is not a valid request. None of these is ever
 //!   carried out; each is refused.
 //!
-//! *Durably* means: the record is written and `fsync`ed (`F_FULLFSYNC` on
-//! macOS, which std uses for `sync_data`) before the act it precedes, and
-//! the data directory is `fsync`ed when `use.log` is created in it. Whether
-//! the storage then keeps it across a power loss is up to the storage; that
-//! is not verified (issue 4).
+//! *Durably* (RFD 0011 K3, Z11) means: the record is written and `fsync`ed
+//! (`F_FULLFSYNC` on macOS, which std uses for `sync_data`; `fdatasync` on
+//! Linux) before the act it precedes, and the data directory is `fsync`ed
+//! when `use.log` is created in it. A write or sync that fails, a full disk
+//! (ENOSPC) included, refuses that act and breaks the log. The store's
+//! commit is synced the same way before the world replies (RFD 0006 P20;
+//! `downdelving_store`), so the order on disk is `call`, then the commit,
+//! then `outcome`, and a kill anywhere leaves a prefix of that order (a
+//! power cut too, on storage that honours a flush).
+//! `crate::door`'s tests kill the process while the `call` record is
+//! written and between the three, and fill the disk at each, by the faults
+//! in `fault` (compiled only in tests); a real full disk was filled by
+//! hand (issue 4). That a synced write outlives a power
+//! loss rests on the storage honouring the flush, which no test can show;
+//! where it does not, a power loss is a damaged store (P20 b, P25).
 //!
 //! Once any append fails, the log is *broken*: every later connection,
 //! tool call and logged request on every connection is refused, with the
@@ -168,12 +178,88 @@ impl LogFile {
 impl Sink for LogFile {
     fn append(&mut self, line: &[u8]) -> io::Result<()> {
         self.verify()?;
+        #[cfg(test)]
+        if let Some(fault) = fault::next() {
+            return fault.strike(&mut self.file, line);
+        }
         self.file.write_all(line)?;
         self.file.sync_data()?;
         self.len += line.len() as u64;
         // The record must be on disk in the file the path names, before the
         // act it precedes.
         self.verify()
+    }
+}
+
+/// Faults injected into the real file's appends, in tests only (issue 4):
+/// a full disk, and a kill in the middle of a record. Compiled only under
+/// `cfg(test)`, so no build of the server carries them, and kept per thread
+/// so that tests running side by side do not see each other's. A full disk
+/// is injected here, not made, because CI has no small filesystem to fill
+/// without root; the real one was filled by hand (issue 4).
+#[cfg(test)]
+pub(crate) mod fault {
+    use std::cell::Cell;
+    use std::fs::File;
+    use std::io::{self, Write};
+
+    /// What becomes of an append.
+    #[derive(Clone, Copy, Debug)]
+    pub enum Fault {
+        /// The disk is full after `bytes` of the record: they are written,
+        /// and the write fails with `StorageFull` (ENOSPC).
+        Full { bytes: usize },
+        /// The record is written whole, and its sync fails with
+        /// `StorageFull`, as it can where space is allocated late.
+        SyncFails,
+        /// The process is killed after `bytes` of the record are written.
+        Kill { bytes: usize },
+    }
+
+    thread_local! {
+        /// Appends still to pass untouched, and the fault for the one after.
+        static PLAN: Cell<Option<(usize, Fault)>> = const { Cell::new(None) };
+    }
+
+    /// Lets `pass` appends through on this thread, then strikes the next
+    /// with `fault`, once.
+    pub fn plan(pass: usize, fault: Fault) {
+        PLAN.with(|p| p.set(Some((pass, fault))));
+    }
+
+    /// The fault for this append, if it is the one planned.
+    pub(super) fn next() -> Option<Fault> {
+        PLAN.with(|p| match p.get() {
+            Some((0, fault)) => {
+                p.set(None);
+                Some(fault)
+            }
+            Some((n, fault)) => {
+                p.set(Some((n - 1, fault)));
+                None
+            }
+            None => None,
+        })
+    }
+
+    impl Fault {
+        pub(super) fn strike(self, file: &mut File, line: &[u8]) -> io::Result<()> {
+            let full = || io::Error::from(io::ErrorKind::StorageFull);
+            match self {
+                Fault::Full { bytes } => {
+                    file.write_all(&line[..bytes.min(line.len())])?;
+                    Err(full())
+                }
+                Fault::SyncFails => {
+                    file.write_all(line)?;
+                    Err(full())
+                }
+                Fault::Kill { bytes } => {
+                    file.write_all(&line[..bytes.min(line.len())])?;
+                    crate::door::tests::kill_now()
+                }
+            }
+        }
     }
 }
 
