@@ -363,6 +363,24 @@ pub fn parse_test_instance(text: &str) -> Result<TestInstance, String> {
 /// 0600), and no larger than any such file needs; what is read is what was
 /// looked at.
 pub fn read_test_instance(path: &Path) -> Result<Option<TestInstance>, String> {
+    use std::os::unix::fs::MetadataExt;
+    // The data directory's owner: the file must be its, as the directory
+    // (mode 0700) is the server's.
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let owner = match std::fs::metadata(dir) {
+        Ok(m) => m.uid(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("cannot inspect {}: {e}", dir.display())),
+    };
+    read_test_instance_owned_by(path, owner)
+}
+
+/// [`read_test_instance`], with the owner the file must have: the data
+/// directory's, as the opened handle's `fstat` gives it.
+fn read_test_instance_owned_by(path: &Path, owner: u32) -> Result<Option<TestInstance>, String> {
     use std::io::Read;
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     let shown = path.display();
@@ -393,6 +411,11 @@ pub fn read_test_instance(path: &Path) -> Result<Option<TestInstance>, String> {
         .map_err(|e| format!("cannot inspect {shown}: {e}"))?;
     if (opened.dev(), opened.ino()) != (looked.dev(), looked.ino()) {
         return Err(format!("{shown} changed while it was being opened"));
+    }
+    if opened.uid() != owner {
+        return Err(format!(
+            "{shown} is not owned by the data directory's owner; a test instance's own file must be"
+        ));
     }
     let mut text = String::new();
     file.take(TEST_INSTANCE_MAX + 1)
@@ -747,6 +770,16 @@ mod tests {
             read_test_instance(&sub)
                 .unwrap_err()
                 .contains("regular file")
+        );
+        // Owned by someone other than the data directory's owner. Making
+        // such a file needs root, so the owner expected is changed instead.
+        use std::os::unix::fs::MetadataExt;
+        let uid = std::fs::metadata(&path).unwrap().uid();
+        assert!(read_test_instance_owned_by(&path, uid).unwrap().is_some());
+        assert!(
+            read_test_instance_owned_by(&path, uid.wrapping_add(1))
+                .unwrap_err()
+                .contains("not owned by the data directory's owner")
         );
         // Too large to be one.
         std::fs::write(&path, " ".repeat(70_000) + &text).unwrap();
