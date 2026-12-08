@@ -181,9 +181,9 @@ fn read_file(path: &Path, what: &str) -> Result<Vec<u8>, String> {
 /// `ELOOP`, which an open without following a link fails with on a link:
 /// 62 on macOS and the BSDs, 40 on Linux.
 #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
-const LOOP: i32 = 62;
+pub(crate) const LOOP: i32 = 62;
 #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "freebsd")))]
-const LOOP: i32 = 40;
+pub(crate) const LOOP: i32 = 40;
 
 /// The keys of `table`, refused if any is not in `known`.
 fn only(table: &Table, known: &[&str], what: &str) -> Result<(), String> {

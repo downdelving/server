@@ -6,6 +6,9 @@
 //! downdelving check <world-dir>                  validate a world tree
 //! downdelving doors                              print every door this build exposes
 //! downdelving connect --data <dir>               MCP on stdin/stdout, relayed to the door
+//! downdelving connect --data <dir> --pass-file <file>
+//!                                                the same, to the MCP front door, the pass
+//!                                                read from the file (branch only, RFD 0012 W5)
 //! ```
 //!
 //! What stays out of this process (P3): git and GitHub, model calls and
@@ -35,7 +38,10 @@ const USAGE: &str = "usage:
                                                  run the world; SIGHUP reloads the world directory
   downdelving check <world-dir>                  validate a world tree; exits 1 on any error
   downdelving doors                              print every door this build exposes
-  downdelving connect --data <dir>               speak MCP on stdin/stdout, relayed to the server's door";
+  downdelving connect --data <dir> [--pass-file <file>]
+                                                 speak MCP on stdin/stdout, relayed to the server's door;
+                                                 with --pass-file, to the MCP front door, presenting the
+                                                 pass in that file (mode 0600)";
 
 enum Cmd {
     Serve {
@@ -49,13 +55,11 @@ enum Cmd {
     Doors,
     Connect {
         data: PathBuf,
+        /// The file holding the pass, for the MCP front door (RFD 0012 W5).
+        /// The pass itself is never an argument.
+        pass_file: Option<PathBuf>,
     },
     Help,
-}
-
-/// Reads `--name <value>` flags; every flag in `names` is required, once.
-fn flags(args: &[String], names: &[&str]) -> Result<Vec<PathBuf>, String> {
-    flags_optional(args, names, &[]).map(|(required, _)| required)
 }
 
 /// Reads `--name <value>` flags: each in `names` is required, once; each in
@@ -112,9 +116,13 @@ fn parse(args: &[String]) -> Result<Cmd, String> {
             _ => Err("check takes one argument, the world directory".to_string()),
         },
         "doors" if rest.is_empty() => Ok(Cmd::Doors),
-        "connect" => Ok(Cmd::Connect {
-            data: flags(rest, &["--data"])?.remove(0),
-        }),
+        "connect" => {
+            let (mut required, optional) = flags_optional(rest, &["--data"], &["--pass-file"])?;
+            Ok(Cmd::Connect {
+                data: required.remove(0),
+                pass_file: optional.into_iter().next().flatten(),
+            })
+        }
         "help" | "--help" | "-h" => Ok(Cmd::Help),
         other => Err(format!("unknown command `{other}`")),
     }
@@ -152,7 +160,7 @@ fn cli(args: &[String]) -> u8 {
             Ok(config) => serve::run(world, data, config.unwrap_or_default()),
             Err(e) => Err(e),
         },
-        Cmd::Connect { data } => connect::run(&data),
+        Cmd::Connect { data, pass_file } => connect::run(&data, pass_file.as_deref()),
     };
     match result {
         Ok(()) => 0,
@@ -203,7 +211,14 @@ mod tests {
         assert!(matches!(parse(&args("doors")), Ok(Cmd::Doors)));
         assert!(matches!(
             parse(&args("connect --data d")),
-            Ok(Cmd::Connect { .. })
+            Ok(Cmd::Connect {
+                pass_file: None,
+                ..
+            })
+        ));
+        assert!(matches!(
+            parse(&args("connect --pass-file p --data d")),
+            Ok(Cmd::Connect { data, pass_file: Some(p) }) if data.as_os_str() == "d" && p.as_os_str() == "p"
         ));
         for bad in [
             "",
@@ -217,6 +232,10 @@ mod tests {
             "check a b",
             "doors x",
             "connect",
+            "connect --pass-file p",
+            "connect --data d --pass-file",
+            "connect --data d --pass-file p --pass-file q",
+            "connect --data d --pass ddpass1_x",
             "listen",
         ] {
             assert!(parse(&args(bad)).is_err(), "{bad}");

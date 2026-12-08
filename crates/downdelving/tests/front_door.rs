@@ -8,7 +8,8 @@
 //! message is revoked in the ledger and its account told at its next
 //! opening; and a revocation through the interface ends the live session;
 //! and no log holds a pass, a piece of its hash, a DID, a request's words or
-//! an argument.
+//! an argument. And `connect --pass-file`, as an agent's harness starts it,
+//! plays through the door end to end (RFD 0012 W5; RFD 0008 I6, step 6).
 //!
 //! Every pass and DID here is fake, admitted through the interface exactly
 //! as `tests/interface.rs` does it; no porter runs. Tests that open the
@@ -25,7 +26,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use common::{Scratch, Second, Server, bin, second_device, snapshot, wait_exit, wait_for};
+use common::{
+    Client, Scratch, Second, Server, bin, second_device, snapshot, snapshot_of, wait_exit, wait_for,
+};
 use downdelving_store::passes::pass_hash;
 use serde_json::{Value, json};
 
@@ -97,8 +100,13 @@ fn start_front(s: &Scratch, config: &Path) -> Server {
 /// Admits `pass` for [`DID`] through the porter's interface, as the porter
 /// does after a sign-in, and returns the account.
 fn admit(s: &Scratch, pass: &str) -> String {
+    admit_for(s, DID, pass)
+}
+
+/// Admits `pass` for `did`, as [`admit`] does.
+fn admit_for(s: &Scratch, did: &str, pass: &str) -> String {
     let mut stream = UnixStream::connect(s.data().join("porter/porter.sock")).unwrap();
-    let request = json!({"op":"admit","did":DID,"accepted":"1","hash":pass_hash(pass)});
+    let request = json!({"op":"admit","did":did,"accepted":"1","hash":pass_hash(pass)});
     writeln!(stream, "{request}").unwrap();
     let mut line = String::new();
     BufReader::new(&stream).read_line(&mut line).unwrap();
@@ -120,7 +128,7 @@ fn revoke_pass(s: &Scratch, pass: &str) {
     assert_eq!(line.trim(), r#"{"ok":true}"#);
 }
 
-/// A raw connection to the front door, as `connect --pass-file` will make
+/// A raw connection to the front door, as `connect --pass-file` makes
 /// one.
 struct Door {
     stream: UnixStream,
@@ -194,9 +202,12 @@ impl Door {
     }
 }
 
-/// No pass, piece of a pass's hash, DID or `words` in `text`.
+/// No pass, piece of a pass's hash, DID (of either account) or `words` in
+/// `text`.
 fn holds_none(text: &str, passes: &[String], words: &[&str]) {
-    assert!(!text.contains(DID) && !text.contains(&DID[8..]), "{text}");
+    for did in [DID, DID_2] {
+        assert!(!text.contains(did) && !text.contains(&did[8..]), "{text}");
+    }
     for p in passes {
         assert!(!text.contains(p.as_str()), "a pass in:\n{text}");
         let h = pass_hash(p);
@@ -433,5 +444,244 @@ fn a_pass_admitted_through_the_interface_opens_and_its_revocation_ends_a_session
         fs::read_to_string(s.data().join("porter/interface.log")).unwrap(),
     ] {
         holds_none(&text, &[pass(1), pass(2), pass(3)], &["ddpass1"]);
+    }
+}
+
+// --- connect --pass-file, end to end (W5; RFD 0008 I6, step 6) -------------------
+
+/// A second fake DID, for a second account.
+const DID_2: &str = "did:plc:bcdefghijklmnopqrstuvwxy";
+
+/// Writes `pass` to `<root>/<name>` with `mode`, as the operator keeps it
+/// (W5: "a file only they can read").
+fn pass_file(s: &Scratch, name: &str, pass: &str, mode: u32) -> PathBuf {
+    let path = s.root.join(name);
+    let _ = fs::remove_file(&path);
+    fs::write(&path, format!("{pass}\n")).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+    path
+}
+
+/// A request through `connect`, sent again a moment later if it was past
+/// the door's rate (W22); the whole reply.
+fn ask(c: &mut Client, method: &str, params: Value) -> Value {
+    loop {
+        let r = c.request(method, params.clone());
+        let past_rate = r["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.starts_with("Too many requests"));
+        if !past_rate {
+            return r;
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
+/// A tool through `connect`: the text of its result, and its outcome.
+fn play(c: &mut Client, tool: &str, arguments: Value) -> (String, String) {
+    let r = ask(
+        c,
+        "tools/call",
+        json!({ "name": tool, "arguments": arguments }),
+    );
+    let result = &r["result"];
+    let text = result["content"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{tool}: {r}"))
+        .iter()
+        .map(|c| c["text"].as_str().unwrap().to_string())
+        .collect();
+    let outcome = result["structuredContent"]["outcome"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    (text, outcome)
+}
+
+/// The error message of a reply, which must be an error.
+fn refused(r: &Value) -> String {
+    r["error"]["message"]
+        .as_str()
+        .unwrap_or_else(|| panic!("not an error: {r}"))
+        .to_string()
+}
+
+/// How many connections the door has logged.
+fn connections(s: &Scratch) -> usize {
+    fs::read_to_string(s.data().join("door.log"))
+        .unwrap_or_default()
+        .matches("\"event\":\"connection\"")
+        .count()
+}
+
+#[test]
+fn connect_refuses_a_pass_file_others_may_read() {
+    let s = Scratch::new("connect-mode");
+    for mode in [0o644, 0o640, 0o604] {
+        let file = pass_file(&s, "pass", &pass(1), mode);
+        let out = Command::new(bin())
+            .arg("connect")
+            .arg("--data")
+            .arg(s.data())
+            .arg("--pass-file")
+            .arg(&file)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1), "{mode:o}");
+        assert!(out.stdout.is_empty());
+        let err = String::from_utf8(out.stderr).unwrap();
+        assert!(err.contains(&format!("mode {mode:04o}")), "{err}");
+        assert!(
+            !err.contains(&pass(1)) && !err.contains("ddpass1_0"),
+            "{err}"
+        );
+    }
+    // Nothing was dialled: there is no server, and no error says so.
+    assert!(!s.data().join("mcp").exists());
+}
+
+#[test]
+fn connect_with_a_pass_file_plays_through_the_front_door() {
+    let Some(second) = second_device("connect") else {
+        return;
+    };
+    let s = Scratch::new("connect-on");
+    // A second pooled character, in this test's copy of the world only.
+    fs::write(
+        s.world().join("characters/wren.md"),
+        "+++\nname = \"Wren\"\n+++\n\nA second test character.\n",
+    )
+    .unwrap();
+    let path = config_on(&s, &second);
+    snapshot_of(&s, "a", &[DID, DID_2], now() - 60);
+    let mut server = start_front(&s, &path);
+    let account = admit(&s, &pass(1));
+    admit_for(&s, DID_2, &pass(20));
+    let file = pass_file(&s, "agent.pass", &pass(1), 0o600);
+    let stderr = s.root.join("connect.err");
+    let mut c = Client::start_front(&s, &file, &stderr);
+
+    // The pass first, then initialize: connect sends it; the harness never
+    // sees it.
+    c.initialize();
+    let tools = ask(&mut c, "tools/list", json!({}));
+    let names: Vec<&str> = tools["result"]["tools"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{tools}"))
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["look", "go", "attach", "detach", "wait"]);
+
+    // W7 step 4, with the first call; then W17's state.
+    let (told, outcome) = play(&mut c, "wait", json!({"timeout": 0}));
+    assert_eq!(outcome, "done");
+    assert!(told.contains("This session is unattached"), "{told}");
+    let (text, outcome) = play(&mut c, "look", json!({}));
+    assert_eq!(outcome, "refused");
+    assert!(text.contains("unattached"), "{text}");
+    let (text, outcome) = play(&mut c, "attach", json!({}));
+    assert_eq!(outcome, "refused");
+    assert!(text.contains("characters/walker"), "{text}");
+
+    // A second account, on the door directly, waits in the second room.
+    let mut other = Door::connect(&s);
+    other.send(&pass(20));
+    let (text, outcome) = other.play(1, "attach", json!({"character": "characters/wren"}));
+    assert_eq!(outcome, "done", "{text}");
+    let (text, outcome) = other.play(2, "go", json!({"exit": "east"}));
+    assert_eq!(outcome, "done", "{text}");
+
+    for (tool, args, want) in [
+        (
+            "attach",
+            json!({"character": "characters/walker"}),
+            "First Room",
+        ),
+        ("look", json!({}), "First Room"),
+        ("go", json!({"exit": "east"}), "Second Room"),
+        ("look", json!({}), "Second Room"),
+    ] {
+        let (text, outcome) = play(&mut c, tool, args);
+        assert_eq!(outcome, "done", "{tool}: {text}");
+        assert!(text.contains(want), "{tool}: {text}");
+    }
+    // W16: the second account's wait sees the arrival.
+    let (seen, _) = other.play(3, "wait", json!({"timeout": 0}));
+    assert!(seen.contains("Walker is here."), "{seen}");
+    // And a wait through connect that times out with nothing.
+    let started = Instant::now();
+    let (text, outcome) = play(&mut c, "wait", json!({"timeout": 1}));
+    assert_eq!(outcome, "done");
+    assert!(text.is_empty(), "{text}");
+    assert!(started.elapsed() >= Duration::from_secs(1));
+    drop(other);
+
+    // A restart: connect connects again at the next request, presents the
+    // pass again, and the new session opens unattached (W9); the character,
+    // away and held, is attached again.
+    server.signal("TERM");
+    assert!(server.wait_exit());
+    let mut server = start_front(&s, &path);
+    let (told, outcome) = play(&mut c, "wait", json!({"timeout": 0}));
+    assert_eq!(outcome, "done");
+    assert!(told.contains("This session is unattached"), "{told}");
+    let (text, outcome) = play(&mut c, "attach", json!({"character": "characters/walker"}));
+    assert_eq!(outcome, "done", "{text}");
+    let (text, outcome) = play(&mut c, "detach", json!({}));
+    assert_eq!(outcome, "done", "{text}");
+
+    // A wrong pass, through a second connect: refused, as an error for the
+    // waiting request, and not presented again.
+    let wrong = pass_file(&s, "wrong.pass", &pass(2), 0o600);
+    let mut w = Client::start_front(&s, &wrong, &s.root.join("wrong.err"));
+    let r = w.request("initialize", json!({}));
+    assert!(
+        refused(&r).starts_with("The door refused the pass in"),
+        "{r}"
+    );
+    let before = connections(&s);
+    let r = w.request("tools/list", json!({}));
+    assert!(refused(&r).contains("does not present it again"), "{r}");
+    assert_eq!(
+        connections(&s),
+        before,
+        "a refused pass was presented again"
+    );
+    assert!(w.is_running());
+    drop(w);
+
+    // RFD 0008 I4: a revocation through the interface ends the session at
+    // its next request, which connect answers with the door's words.
+    revoke_pass(&s, &pass(1));
+    let r = c.request("tools/call", json!({"name": "look", "arguments": {}}));
+    let message = refused(&r);
+    assert!(message.starts_with("This session has ended"), "{r}");
+    assert!(message.contains("does not present that pass again"), "{r}");
+    let before = connections(&s);
+    let r = c.request("ping", json!({}));
+    assert!(refused(&r).contains("does not present it again"), "{r}");
+    assert_eq!(connections(&s), before);
+    assert!(c.is_running());
+    drop(c);
+
+    server.signal("TERM");
+    assert!(server.wait_exit());
+
+    // W21, W5: no pass, piece of a hash, DID or argument in the door's log,
+    // nor a pass in any other log or in connect's standard error.
+    let log = fs::read_to_string(s.data().join("door.log")).unwrap();
+    assert!(log.contains(&account), "{log}");
+    assert!(log.contains("\"event\":\"ended\""), "{log}");
+    let passes = [pass(1), pass(2), pass(20)];
+    holds_none(&log, &passes, &["characters/walker", "east", "ddpass1"]);
+    for text in [
+        s.server_log(),
+        fs::read_to_string(s.data().join("use.log")).unwrap_or_default(),
+        fs::read_to_string(s.data().join("porter/interface.log")).unwrap(),
+        fs::read_to_string(&stderr).unwrap(),
+        fs::read_to_string(s.root.join("wrong.err")).unwrap(),
+    ] {
+        holds_none(&text, &passes, &["ddpass1"]);
     }
 }
