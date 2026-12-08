@@ -9,7 +9,7 @@
 use super::*;
 use crate::allowlist::tests::{COMMIT, DID, OTHER, good};
 use downdelving_store::ledger::LedgerError;
-use downdelving_store::passes::pass_hash;
+use downdelving_store::passes::{Lookup, Refusal, pass_hash};
 use std::fs;
 use std::os::unix::fs::MetadataExt;
 
@@ -116,7 +116,7 @@ fn handler(d: &Data) -> Handler<Fake> {
     Handler::new(Fake::default(), &d.0, "1")
 }
 
-fn ask(h: &mut Handler<Fake>, request: Value) -> Answer {
+fn ask<R: Registry>(h: &mut Handler<R>, request: Value) -> Answer {
     let answer = h.handle(request.to_string().as_bytes(), NOW);
     no_did_or_hash(&answer);
     answer
@@ -551,4 +551,118 @@ fn the_row_names_the_four_operations() {
         PORTER_INTERFACE.operations,
         &["admit", "passes", "revoke", "revoke-pass"]
     );
+}
+
+// --- The shared pass table --------------------------------------------------
+
+/// A directory on a device other than the temporary directory's, as
+/// `tests/interface.rs` finds one: `$DD_TEST_SECOND_DEVICE`, else
+/// `/dev/shm`; or `None` where there is none (macOS, by default).
+fn second_device(tag: &str) -> Option<Data> {
+    let base = std::env::var_os("DD_TEST_SECOND_DEVICE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/dev/shm"));
+    let here = fs::metadata(std::env::temp_dir()).ok()?.dev();
+    if fs::metadata(&base).ok()?.dev() == here {
+        return None;
+    }
+    let dir = base.join(format!("dd-iface-second-{tag}-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).ok()?;
+    Some(Data(dir))
+}
+
+/// Every call through one holder of a shared registry reaches the registry
+/// the other holders hold: there is one table, not a copy each.
+#[test]
+fn a_shared_registry_is_one_registry() {
+    let d = data("shared-fake");
+    let table = Arc::new(Mutex::new(Fake::default()));
+    let second = table.clone();
+    let mut h = Handler::new(table, &d.0, "1");
+    let a = ask(&mut h, json!({"op":"revoke-pass","hash":hash(1)}));
+    assert_eq!(a.reply, json!({"ok": true}));
+    assert_eq!(
+        second.lock().unwrap().calls,
+        vec![format!("revoke-pass {NOW} {}", hash(1))]
+    );
+}
+
+/// A holder that panicked with the lock held leaves the interface failing
+/// closed: the call panics, which `serve_connection` answers `failed`.
+#[test]
+fn a_poisoned_table_refuses() {
+    let d = data("poisoned");
+    let table = Arc::new(Mutex::new(Fake::default()));
+    let other = table.clone();
+    let _ = std::thread::spawn(move || {
+        let _held = other.lock().unwrap();
+        panic!("a holder panics with the lock held");
+    })
+    .join();
+    let mut h = Handler::new(table.clone(), &d.0, "1");
+    let line = json!({"op":"revoke-pass","hash":hash(1)}).to_string();
+    let answered = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        h.handle(line.as_bytes(), NOW)
+    }));
+    assert!(answered.is_err());
+    assert!(
+        table
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .calls
+            .is_empty()
+    );
+}
+
+/// RFD 0019 M14 and RFD 0008 I4 against a real ledger: a pass admitted and
+/// then revoked through the interface is live, then revoked, to a second
+/// holder of the table (the front door, later); and one the second holder
+/// revokes (W12) leaves the interface's `passes`.
+#[test]
+fn a_revocation_through_the_interface_is_seen_by_a_second_holder() {
+    let d = data("shared-real");
+    let Some(second) = second_device("shared-real") else {
+        eprintln!(
+            "skipped: no directory on a second device (set DD_TEST_SECOND_DEVICE, or run on Linux with /dev/shm)"
+        );
+        return;
+    };
+    let opened =
+        downdelving_store::ledger::open(&d.0.join("ledger"), &second.0.join("ledger")).unwrap();
+    let table = share(Enrolment::start(opened.ledger, &opened.entries).unwrap());
+    let door = table.clone();
+    let mut h = Handler::new(table, &d.0, "1");
+
+    for n in [0, 1] {
+        let a = ask(
+            &mut h,
+            json!({"op":"admit","did":DID,"accepted":"1","hash":hash(n)}),
+        );
+        assert_eq!(a.reply["ok"], true, "{}", a.reply);
+    }
+    let account = match door.lock().unwrap().lookup_hash(&hash(0), NOW) {
+        Lookup::Live(p) => p.account,
+        other => panic!("{other:?}"),
+    };
+    assert!(account.starts_with("acct-"));
+
+    let a = ask(&mut h, json!({"op":"revoke-pass","hash":hash(0)}));
+    assert_eq!(a.reply, json!({"ok": true}));
+    let held = door.lock().unwrap();
+    assert_eq!(
+        held.lookup_hash(&hash(0), NOW),
+        Lookup::Refused(Refusal::Revoked)
+    );
+    assert_eq!(
+        held.lookup(&format!("ddpass1_{:052}", 0), NOW),
+        Lookup::Refused(Refusal::Revoked)
+    );
+    assert!(matches!(held.lookup_hash(&hash(1), NOW), Lookup::Live(_)));
+    drop(held);
+
+    // The other way: the second holder revokes, the interface lists none.
+    door.lock().unwrap().revoke_pass(NOW, &hash(1)).unwrap();
+    let a = ask(&mut h, json!({"op":"passes","did":DID}));
+    assert_eq!(a.reply, json!({"ok": true, "passes": []}));
 }

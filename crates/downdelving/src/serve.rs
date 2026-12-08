@@ -26,7 +26,9 @@
 //! the server exits non-zero with nothing listening (A6; server issues #12
 //! and #14). Only the porter's interface writes to it so far, and the
 //! interface needs it. The ledger is one chained file with one writer,
-//! held by the interface's `Enrolment` behind its lock; when the world loop
+//! held by the run's one `Enrolment` behind one lock
+//! ([`interface::SharedEnrolment`]), which the interface holds and a front
+//! door will hold too (RFD 0012 W7, W12); when the world loop
 //! comes to write P32's other records (deaths, crossings, redactions), either
 //! the loop owns the ledger and the interface goes through it, or both take
 //! one lock (RFD 0006 A1). That is for the step that adds those records.
@@ -49,7 +51,7 @@ use tokio::task::JoinSet;
 use crate::config::Config;
 use crate::door;
 use crate::doors::{DOORS, PORTER_INTERFACE};
-use crate::interface::{self, Handler, InterfaceLog, Shared};
+use crate::interface::{self, Handler, InterfaceLog, Shared, SharedEnrolment};
 use crate::uselog::{UseLog, sync_dir, utc_timestamp};
 
 /// The live state store's file name in the data directory.
@@ -58,10 +60,10 @@ pub const STORE_FILE: &str = "live.sqlite";
 /// The ledger's first copy's file name in the data directory (P32).
 pub const LEDGER_FILE: &str = "ledger";
 
-/// The porter's interface, ready to bind: the replayed ledger and the
-/// terms version in force.
+/// The porter's interface, ready to bind: the replayed ledger, shared, and
+/// the terms version in force.
 struct PorterInterface {
-    enrolment: Enrolment,
+    enrolment: SharedEnrolment,
     terms: String,
 }
 
@@ -119,7 +121,7 @@ pub fn run(world_dir: PathBuf, data_dir: PathBuf, config: Config) -> Result<(), 
     };
     let porter = match (config.porter, enrolment) {
         (Some(p), Some(enrolment)) => Some(PorterInterface {
-            enrolment,
+            enrolment: interface::share(enrolment),
             terms: p.terms,
         }),
         // The configuration refuses the interface without the ledger.

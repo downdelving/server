@@ -56,6 +56,10 @@ use session::{AccountSession, Answer, Limits, Opening, Request, Status};
 /// state (P12) and are not stored.
 pub type SessionId = u64;
 
+/// What [`Command::Take`] answers: up to 20 events, the waker to sleep on,
+/// and the loan to acknowledge, if any.
+type Taken = (Vec<event::Event>, Arc<Notify>, Option<u64>);
+
 /// How deep the command queue is before senders wait.
 const QUEUE_DEPTH: usize = 256;
 
@@ -98,18 +102,27 @@ pub enum Command {
     Close {
         session: SessionId,
     },
-    /// A request of an account's session ([`session`]).
+    /// A request of an account's session ([`session`]), answered with the
+    /// number of the loan its queued events were taken on, if any, which the
+    /// caller acknowledges once it has them ([`queue`]).
     Request {
         session: SessionId,
         request: Request,
-        reply: oneshot::Sender<Result<Answer, Failure>>,
+        reply: oneshot::Sender<Result<(Answer, Option<u64>), Failure>>,
     },
     /// What a `wait` asleep in its door takes when it wakes (W16): up to 20
-    /// queued events, with no renewal and no check, and the waker to sleep
-    /// on again; `None` once the session has closed.
+    /// queued events, with no renewal and no check, the waker to sleep on
+    /// again, and the loan to acknowledge; `None` once the session has
+    /// closed.
     Take {
         session: SessionId,
-        reply: oneshot::Sender<Option<(Vec<event::Event>, Arc<Notify>)>>,
+        reply: oneshot::Sender<Option<Taken>>,
+    },
+    /// The caller of a request or take has the events of loan `loan`, so
+    /// they leave the session's queue for good ([`queue`]).
+    Acknowledge {
+        session: SessionId,
+        loan: u64,
     },
     Look {
         session: SessionId,
@@ -165,13 +178,29 @@ impl WorldHandle {
     }
 
     /// Takes up a request of a session [`open_for`](Self::open_for) opened.
+    ///
+    /// The queued events its answer carries leave the session's queue only
+    /// once this has them: if it is dropped before, they are put back for
+    /// the session's next request or wait ([`queue`]).
     pub async fn request(&self, session: SessionId, request: Request) -> Result<Answer, Failure> {
-        self.ask(|reply| Command::Request {
-            session,
-            request,
-            reply,
-        })
-        .await?
+        let (answer, loan) = self
+            .ask(|reply| Command::Request {
+                session,
+                request,
+                reply,
+            })
+            .await??;
+        self.acknowledge(session, loan).await;
+        Ok(answer)
+    }
+
+    /// Tells the loop this holds loan `loan`'s events. Sent before the events
+    /// are handed on, and cancellable without loss: dropped before it is
+    /// sent, the events are put back. A loop that has stopped needs nothing.
+    async fn acknowledge(&self, session: SessionId, loan: Option<u64>) {
+        if let Some(loan) = loan {
+            let _ = self.tx.send(Command::Acknowledge { session, loan }).await;
+        }
     }
 
     /// `wait` (RFD 0012 W16; 0006 P2: "take the next event"), for a session
@@ -207,13 +236,15 @@ impl WorldHandle {
         let mut sleep = pin!(sleep(Duration::from_secs(u64::from(timeout))));
         let mut gone = pin!(self.tx.closed());
         loop {
-            let Some((events, waker)) = self.ask(|reply| Command::Take { session, reply }).await?
+            let Some((events, waker, loan)) =
+                self.ask(|reply| Command::Take { session, reply }).await?
             else {
                 return Err(Failure(format!(
                     "session {session} has closed, so its wait has ended"
                 )));
             };
             if !events.is_empty() {
+                self.acknowledge(session, loan).await;
                 return Ok(Answer {
                     status: Status::Done,
                     events,
@@ -221,7 +252,9 @@ impl WorldHandle {
             }
             // A push between the take and here is not lost: the waker keeps
             // it for this sleep. A stale one wakes it to find nothing, and it
-            // sleeps again.
+            // sleeps again. When suspensions exist (RFD 0009 Y14), one that
+            // sets `play` aside must end this listening (W16): wake the queue
+            // and end the wait with the reason, as a close does.
             let mut woken = pin!(waker.notified());
             let why = poll_fn(|cx| {
                 if woken.as_mut().poll(cx).is_ready() {
@@ -545,16 +578,26 @@ impl WorldLoop {
                     self.close_account(session);
                 }
             }
+            // Each lends its session's queued events, putting back any an
+            // earlier caller gave up on ([`queue`]); a reply whose receiver
+            // has gone leaves its loan unacknowledged, to be put back.
             Command::Request {
                 session,
                 request,
                 reply,
             } => {
-                let _ = reply.send(self.request(session, request));
+                self.lend(session);
+                let answer = self.request(session, request);
+                let loan = self.loan(session);
+                let _ = reply.send(answer.map(|a| (a, loan)));
             }
             Command::Take { session, reply } => {
-                let _ = reply.send(self.take_waiting(session));
+                self.lend(session);
+                let taken = self.take_waiting(session);
+                let loan = self.loan(session);
+                let _ = reply.send(taken.map(|(events, waker)| (events, waker, loan)));
             }
+            Command::Acknowledge { session, loan } => self.acknowledge(session, loan),
             Command::Look { session, reply } => {
                 let _ = reply.send(self.look(session));
             }

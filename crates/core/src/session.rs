@@ -687,6 +687,28 @@ impl WorldLoop {
         }
     }
 
+    /// Begins a loan on `session`'s queue for one command, putting back an
+    /// earlier one never acknowledged (see [`crate::queue`]).
+    pub(crate) fn lend(&mut self, session: SessionId) {
+        if let Some(s) = self.accounts.get_mut(&session) {
+            s.queue.lend();
+        }
+    }
+
+    /// The number of `session`'s current loan, if it lent anything, for its
+    /// caller to acknowledge once it has the events.
+    pub(crate) fn loan(&self, session: SessionId) -> Option<u64> {
+        let s = self.accounts.get(&session)?;
+        s.queue.lending().then(|| s.queue.current_loan())
+    }
+
+    /// `session`'s caller has the events of loan `loan`: they are gone.
+    pub(crate) fn acknowledge(&mut self, session: SessionId, loan: u64) {
+        if let Some(s) = self.accounts.get_mut(&session) {
+            s.queue.acknowledge(loan);
+        }
+    }
+
     /// What a wait asleep in its door takes when it is woken (W16): up to 20
     /// queued events, with no renewal, since the wait sent its one already,
     /// and the queue's waker to sleep on again. `None` if the session has

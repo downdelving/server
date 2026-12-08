@@ -470,3 +470,78 @@ async fn a_lapsed_character_taken_over_is_seen_to_return() {
         "world in: Walker is here.\n"
     );
 }
+
+/// Wren comes to Walker's place, or leaves it: what Walker's session is told.
+async fn wren_moves(w: &WorldHandle, b: SessionId, here: &mut bool) -> &'static str {
+    let r = if *here { Request::Detach } else { attach(WREN) };
+    assert_eq!(ask(w, b, r).await.status, Status::Done);
+    *here = !*here;
+    if *here {
+        "world in: Wren is here.\n"
+    } else {
+        "world in: Wren is no longer here.\n"
+    }
+}
+
+/// Polls `fut` once, with the task's own context.
+async fn poll_once<F: Future>(mut fut: std::pin::Pin<&mut F>) -> Poll<F::Output> {
+    std::future::poll_fn(|cx| Poll::Ready(fut.as_mut().poll(cx))).await
+}
+
+/// W16, and server #38's review: a door that drops a `wait` part way loses
+/// no event, even after the loop has taken them and answered, while its
+/// reply is unread; they reach the next wait, and each reaches the session
+/// once. Dropped asleep and then woken, and dropped with events already
+/// queued, after one poll and after two. Between polls another session's
+/// request is answered, so the loop has taken up whatever the wait sent.
+#[tokio::test]
+async fn a_wait_dropped_part_way_loses_nothing() {
+    let store = SharedStore::default();
+    let (w, _t, _ticks) = begin(pool(1), &store, limits());
+    let a = opened(&w, "acct-a").await;
+    let b = opened(&w, "acct-b").await;
+    assert_eq!(ask(&w, a, attach(WALKER)).await.status, Status::Done);
+    let mut here = false;
+    for asleep_first in [true, false] {
+        for polls in [1, 2] {
+            assert!(drain(&w, a).await.is_empty());
+            let (asleep_tx, mut asleep) = oneshot::channel();
+            let mut fut = Box::pin(w.wait(a, Some(60), move |_| {
+                let _ = asleep_tx.send(());
+                std::future::pending()
+            }));
+            let expected = if asleep_first {
+                tokio::select! {
+                    biased;
+                    _ = &mut asleep => {}
+                    r = fut.as_mut() => panic!("the wait ended before it slept: {r:?}"),
+                }
+                wren_moves(&w, b, &mut here).await
+            } else {
+                wren_moves(&w, b, &mut here).await
+            };
+            let mut delivered = Vec::new();
+            for _ in 0..polls {
+                if let Poll::Ready(r) = poll_once(fut.as_mut()).await {
+                    delivered = r.unwrap().events;
+                    break;
+                }
+                // The loop takes up what the wait sent, and answers it.
+                ask(&w, b, Request::Look).await;
+            }
+            // One poll leaves it awaiting the loop's reply; a second reads it.
+            assert_eq!(delivered.is_empty(), polls == 1);
+            drop(fut);
+            let after = drain(&w, a).await;
+            assert_eq!(
+                (lines(&delivered), lines(&after)),
+                if delivered.is_empty() {
+                    (String::new(), expected.to_string())
+                } else {
+                    (expected.to_string(), String::new())
+                },
+                "asleep first: {asleep_first}, polls: {polls}"
+            );
+        }
+    }
+}
