@@ -18,9 +18,21 @@
 //!
 //! *Every response* (M9) carries `Cache-Control: no-store`, a content
 //! security policy that loads nothing at all (`default-src 'none'`, with
-//! the page's own inline style alone allowed, and no framing), `Referrer-
-//! Policy: no-referrer`, so the callback's URL is never sent on, and
-//! `X-Content-Type-Options: nosniff`.
+//! the page's own inline style alone allowed, and no framing),
+//! [`REFERRER_POLICY`], and `X-Content-Type-Options: nosniff`.
+//!
+//! *The referrer policy is `same-origin`, not `no-referrer`.* With it, a
+//! `Referer` is sent only to the porter itself, so the callback's URL (its
+//! `state` and code) is never sent to another origin, which is what M9
+//! needs. `no-referrer` would also do that, but it breaks every form: the
+//! Fetch standard ("append a request `Origin` header") serializes the
+//! `Origin` of a request whose method is neither `GET` nor `HEAD` as `null`
+//! when its referrer policy is `no-referrer`, even for a same-origin
+//! request. So under `no-referrer` a real browser sends `Origin: null` with
+//! every `POST`, and the porter's `Origin` check (`crate::porter`), which
+//! refuses `null`, refuses its own forms. Under `same-origin` a same-origin
+//! `POST` carries its true origin, and a cross-origin one still gets
+//! `null`.
 
 use std::io::{self, Read, Write};
 
@@ -290,6 +302,11 @@ fn reason(status: u16) -> &'static str {
     }
 }
 
+/// The referrer policy of every response: `same-origin` (see the module's
+/// documentation; `no-referrer` makes browsers send `Origin: null` with the
+/// porter's own forms).
+pub const REFERRER_POLICY: &str = "same-origin";
+
 /// The content security policy of every response (see the module's
 /// documentation).
 pub const CSP: &str =
@@ -321,7 +338,7 @@ pub fn write_response(mut stream: impl Write, res: &Response) -> io::Result<()> 
         head.push_str("\r\n");
     }
     head.push_str(&format!(
-        "Content-Length: {}\r\nCache-Control: no-store\r\nPragma: no-cache\r\nContent-Security-Policy: {CSP}\r\nReferrer-Policy: no-referrer\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nConnection: close\r\n\r\n",
+        "Content-Length: {}\r\nCache-Control: no-store\r\nPragma: no-cache\r\nContent-Security-Policy: {CSP}\r\nReferrer-Policy: {REFERRER_POLICY}\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nConnection: close\r\n\r\n",
         res.body.len()
     ));
     stream.write_all(head.as_bytes())?;
@@ -441,12 +458,33 @@ mod tests {
         for h in [
             "Cache-Control: no-store",
             "Content-Security-Policy: default-src 'none'",
-            "Referrer-Policy: no-referrer",
             "Connection: close",
             "Content-Length: 9",
         ] {
             assert!(text.contains(h), "{h}");
         }
+    }
+
+    /// Pinned, so nobody "tightens" it back to `no-referrer`. The Fetch
+    /// standard, "append a request `Origin` header": for a request whose
+    /// method is neither `GET` nor `HEAD`, a referrer policy of
+    /// `no-referrer` sets the serialized origin to `null`, even for a
+    /// same-origin request. A browser would then send `Origin: null` with
+    /// every form on the porter's pages, and the porter refuses `null`
+    /// (M9), so no form would work. `same-origin` keeps the true origin on
+    /// a same-origin `POST`, and still sends no `Referer` (so not the
+    /// callback's URL) to any other origin.
+    #[test]
+    fn the_referrer_policy_is_same_origin_so_forms_carry_their_origin() {
+        assert_eq!(REFERRER_POLICY, "same-origin");
+        let mut out = Vec::new();
+        write_response(&mut out, &Response::page(200, String::new())).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        let policies: Vec<&str> = text
+            .lines()
+            .filter(|l| l.to_ascii_lowercase().starts_with("referrer-policy:"))
+            .collect();
+        assert_eq!(policies, vec!["Referrer-Policy: same-origin"]);
     }
 
     #[test]
