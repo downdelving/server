@@ -229,6 +229,21 @@ pub struct Terms {
     pub in_force: String,
 }
 
+impl Terms {
+    /// Whether the pass's version is older than the one in force (I10:
+    /// "issued under an older version"). Versions are compared as whole
+    /// numbers where both are, as every version so far is (`Terms: 1`); no
+    /// RFD fixes their form (RFD 0019 M13 sets it in the configuration), so
+    /// two that are not both numbers are compared only for being different,
+    /// failing towards telling.
+    pub fn is_older(&self) -> bool {
+        match (self.pass.parse::<u64>(), self.in_force.parse::<u64>()) {
+            (Ok(pass), Ok(in_force)) => pass < in_force,
+            _ => self.pass != self.in_force,
+        }
+    }
+}
+
 /// What opening a session for an account came to (W7, step 3).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Opening {
@@ -294,7 +309,7 @@ pub const FOUND: &str = "A pass of this account was found in the clear, in a mes
 fn opening(at_opening: &AtOpening, found: bool) -> Vec<Event> {
     let mut events = Vec::new();
     if let Some(t) = &at_opening.terms
-        && t.pass != t.in_force
+        && t.is_older()
     {
         events.push(notice(&format!(
             "This session's pass carries terms version {}, and version {} is now in force \

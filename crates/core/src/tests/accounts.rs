@@ -668,6 +668,23 @@ async fn an_opening_is_told_its_terms_its_state_and_the_commands() {
             .is_empty()
     );
 
+    // Compared in order: a pass newer than the version in force (as after
+    // the operator rolls the version back) is not told it is older.
+    for (pass, in_force, older) in [
+        ("1", "2", true),
+        ("2", "2", false),
+        ("3", "2", false),
+        ("9", "10", true),
+        ("a", "b", true),
+        ("a", "a", false),
+    ] {
+        let t = Terms {
+            pass: pass.into(),
+            in_force: in_force.into(),
+        };
+        assert_eq!(t.is_older(), older, "{pass} {in_force}");
+    }
+
     // The same version in force, or none read: no terms notice, and the
     // rest the same for every session. It comes before a command's own.
     let same = AtOpening {
