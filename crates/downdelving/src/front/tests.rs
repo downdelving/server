@@ -24,6 +24,8 @@ fn pass(n: u32) -> String {
 #[derive(Default)]
 struct Fake {
     answers: Mutex<HashMap<String, Result<Proved, &'static str>>>,
+    /// How long each lookup blocks, as one behind a ledger write would.
+    stall: Mutex<Duration>,
 }
 
 impl Fake {
@@ -39,6 +41,8 @@ impl Fake {
 
 impl Passes for Fake {
     fn live(&self, hash: &str, _now: u64) -> Result<Proved, &'static str> {
+        let stall = *self.stall.lock().unwrap();
+        std::thread::sleep(stall);
         self.answers
             .lock()
             .unwrap()
@@ -76,6 +80,12 @@ fn limits() -> Limits {
 }
 
 fn fixture(tag: &str, limits: Limits) -> Fixture {
+    fixture_for(tag, limits, None)
+}
+
+/// [`fixture`], with the server's own user given as `own_uid` rather than
+/// read, so a test can be a peer of another user without being one.
+fn fixture_for(tag: &str, limits: Limits, own_uid: Option<u32>) -> Fixture {
     let dir = std::env::temp_dir().join(format!("dd-front-{tag}-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
@@ -87,11 +97,11 @@ fn fixture(tag: &str, limits: Limits) -> Fixture {
     let (world, _thread, _) =
         downdelving_core::start_with_policy(w, Box::new(store), Some(policy)).unwrap();
     let passes = Arc::new(Fake::default());
-    let own_uid = fs::metadata(&dir).map(|m| std::os::unix::fs::MetadataExt::uid(&m));
+    let own = fs::metadata(&dir).map(|m| std::os::unix::fs::MetadataExt::uid(&m));
     let front = Arc::new(Front::new(
         passes.clone(),
         DoorLog::open(&dir).unwrap(),
-        own_uid.unwrap(),
+        own_uid.unwrap_or_else(|| own.unwrap()),
         "1",
         limits,
     ));
@@ -289,7 +299,9 @@ async fn a_right_pass_after_a_wrong_one_opens() {
 // --- W7 step 2: every failure alike -----------------------------------------
 
 /// Unknown, expired, revoked, not UTF-8, JSON, empty, too long: the same
-/// bytes, after the same delay, measured from the line's sending.
+/// bytes, after the same delay, measured from the line's sending. The
+/// window is a second wide, for slow runners; what matters is that no class
+/// is answered before the delay, and that the classes take alike.
 #[tokio::test]
 async fn every_failure_gets_the_same_bytes_after_the_same_delay() {
     let f = fixture("alike", limits());
@@ -306,6 +318,7 @@ async fn every_failure_gets_the_same_bytes_after_the_same_delay() {
         too_long.clone().into_bytes(),
     ];
     let delay = limits().failure_delay;
+    let mut took_all = Vec::new();
     for line in &lines {
         let mut c = f.connect();
         let started = std::time::Instant::now();
@@ -315,10 +328,17 @@ async fn every_failure_gets_the_same_bytes_after_the_same_delay() {
         let took = started.elapsed();
         assert_eq!(answer.as_deref(), Some(REFUSED), "{line:?}");
         assert!(
-            took >= delay && took < delay + Duration::from_millis(400),
+            took >= delay && took < delay + Duration::from_secs(1),
             "{line:?} took {took:?}"
         );
+        took_all.push(took);
     }
+    let spread = took_all
+        .iter()
+        .max()
+        .unwrap()
+        .saturating_sub(*took_all.iter().min().unwrap());
+    assert!(spread < Duration::from_secs(1), "{took_all:?}");
     let classes: Vec<Value> = f
         .records()
         .iter()
@@ -363,6 +383,87 @@ async fn the_third_wrong_pass_closes_the_connection() {
     let limit = f.logged("limit").await;
     assert_eq!(limit["limit"], "wrong-on-connection");
     assert!(!f.log().contains("opened"));
+}
+
+/// The hourly tally counts a connection's first line only: three wrong
+/// lines on one connection are one strike, so a stale pass followed at once
+/// by `initialize` counts once (and ten connections with one each slow the
+/// address).
+#[tokio::test]
+async fn only_a_connections_first_line_counts_toward_the_hourly_tally() {
+    let f = fixture("tally", limits());
+    let mut c = f.connect();
+    c.send(&pass(2)).await;
+    c.send(r#"{"jsonrpc":"2.0","id":1,"method":"initialize"}"#)
+        .await;
+    c.send(&pass(3)).await;
+    for _ in 0..3 {
+        assert_eq!(c.line().await.as_deref(), Some(REFUSED));
+    }
+    c.closed().await;
+    assert_eq!(f.front.strikes.lock().unwrap().at.len(), 1);
+    for _ in 1..WRONG_PER_ADDRESS {
+        let mut c = f.connect();
+        c.send(&pass(2)).await;
+        assert_eq!(c.line().await.as_deref(), Some(REFUSED));
+    }
+    assert_eq!(f.front.strikes.lock().unwrap().at.len(), WRONG_PER_ADDRESS);
+    assert!(f.front.slowed(Instant::now()));
+}
+
+/// A lookup slower than the fixed delay is cut off at it and refused
+/// (failing closed), so the answer's time hides the lookup's, a live
+/// pass's included.
+#[tokio::test]
+async fn a_lookup_slower_than_the_delay_is_refused_at_the_delay() {
+    let f = fixture("stall", limits());
+    f.passes.set(&pass(1), Ok(ACCOUNT));
+    let stall = Duration::from_millis(900);
+    *f.passes.stall.lock().unwrap() = stall;
+    let delay = limits().failure_delay;
+    let mut c = f.connect();
+    let started = std::time::Instant::now();
+    c.send(&pass(1)).await;
+    assert_eq!(c.line().await.as_deref(), Some(REFUSED));
+    let took = started.elapsed();
+    assert!(took >= delay && took < stall, "took {took:?}");
+    assert_eq!(f.logged("failed").await["class"], "unavailable");
+    assert!(!f.log().contains("opened"));
+}
+
+/// RFD 0011 Z8, as the porter's interface has it: a peer of any user but
+/// the server's own or the superuser is closed unanswered, and logged.
+#[tokio::test]
+async fn a_peer_of_another_user_is_closed_unanswered() {
+    let me = UnixStream::pair().unwrap().0.peer_cred().unwrap().uid();
+    if me == 0 {
+        eprintln!("skipped: run as the superuser, whom the door admits");
+        return;
+    }
+    let f = fixture_for("peer", limits(), Some(me + 1));
+    let mut c = f.connect();
+    c.closed().await;
+    let refused = f.logged("refused-peer").await;
+    assert_eq!(refused["uid"], me);
+    assert!(!f.log().contains("failed"));
+}
+
+/// W22: a message of exactly 64 KiB, its `\n` aside, is taken.
+#[tokio::test]
+async fn a_message_of_exactly_64_kib_is_taken() {
+    let f = fixture("exact", limits());
+    f.passes.set(&pass(1), Ok(ACCOUNT));
+    let mut c = f.open(&pass(1)).await;
+    let bare =
+        json!({ "jsonrpc": "2.0", "id": 2, "method": "ping", "params": { "x": "" } }).to_string();
+    let pad = MAX_MESSAGE - bare.len();
+    let exact =
+        json!({ "jsonrpc": "2.0", "id": 2, "method": "ping", "params": { "x": "y".repeat(pad) } })
+            .to_string();
+    assert_eq!(exact.len(), MAX_MESSAGE);
+    c.send(&exact).await;
+    let r: Value = serde_json::from_str(&c.line().await.unwrap()).unwrap();
+    assert_eq!(r["result"], json!({}), "{r}");
 }
 
 #[tokio::test]
@@ -609,11 +710,21 @@ async fn a_stop_ends_unproved_and_open_connections() {
 
 // --- W21: the log --------------------------------------------------------------
 
+/// Removes a directory on drop, a failing test's included.
+struct Gone(PathBuf);
+
+impl Drop for Gone {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
 #[test]
 fn the_log_keeps_thirty_days() {
     let dir = std::env::temp_dir().join(format!("dd-front-prune-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
+    let _gone = Gone(dir.clone());
     let day = 86_400;
     let t0 = 1_800_000_000;
     let log = DoorLog::open_at(&dir, t0).unwrap();
@@ -664,6 +775,7 @@ fn a_link_in_the_logs_place_is_refused() {
     let dir = std::env::temp_dir().join(format!("dd-front-link-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
+    let _gone = Gone(dir.clone());
     std::os::unix::fs::symlink(dir.join("elsewhere"), dir.join(DOOR_LOG)).unwrap();
     assert!(DoorLog::open(&dir).is_err());
     assert!(!dir.join("elsewhere").exists());

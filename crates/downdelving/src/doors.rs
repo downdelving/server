@@ -126,6 +126,11 @@ pub struct Door {
     pub log: &'static str,
     /// What `initialize` tells the client.
     pub instructions: &'static str,
+    /// The setting under which this door is not bound, if any: the
+    /// milestone's door is not bound in a run that turns the front door on
+    /// (`crate::serve`). Printed as a comment, which format 1 has no key for
+    /// (Z5: a door's reach as it is, not narrower or wider in print).
+    pub not_bound_when: Option<&'static str>,
     pub transport: Transport,
     /// The socket's directory, under the data directory.
     pub socket_dir: &'static str,
@@ -157,6 +162,7 @@ pub static MILESTONE_SOCKET_DOOR: Door = Door {
     kind: Kind::Tool,
     authentication: Authentication::None,
     setting: None,
+    not_bound_when: Some(MCP_SETTING),
     log: USE_LOG,
     instructions: "You are a character in Downdelving, a text world. Use `look` to see where you are and `go` with an exit's name to move.",
     transport: Transport::UnixSocket,
@@ -189,6 +195,7 @@ pub static MCP_FRONT_DOOR: Door = Door {
     kind: Kind::Front,
     authentication: Authentication::Pass,
     setting: Some(MCP_SETTING),
+    not_bound_when: None,
     log: crate::front::DOOR_LOG,
     instructions: "This is Downdelving's MCP front door, on a test instance. This build answers only the protocol's fixed methods; it has no tools yet.",
     transport: Transport::UnixSocket,
@@ -297,6 +304,9 @@ pub fn table() -> String {
         if let Some(setting) = door.setting {
             let _ = writeln!(out, "setting = {}", quote(setting));
         }
+        if let Some(setting) = door.not_bound_when {
+            let _ = writeln!(out, "# not bound in a run with {setting}");
+        }
         match door.kind {
             Kind::Tool => {
                 let _ = writeln!(out, "use_log = {}", quote(&format!("<data>/{}", door.log)));
@@ -374,6 +384,7 @@ socket = "<data>/door/world.sock"
 socket_mode = "0600"
 directory_mode = "0700"
 authentication = "none"
+# not bound in a run with [mcp] door = true, in the configuration read at start
 use_log = "<data>/use.log"
 methods = ["initialize", "notifications/*", "ping", "tools/call", "tools/list"]
 

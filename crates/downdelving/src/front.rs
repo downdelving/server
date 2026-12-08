@@ -104,6 +104,33 @@
 //! having done nothing. Reaching a limit refuses or delays, and takes
 //! nothing (F5).
 //!
+//! *Only a connection's first line counts toward the hourly tally.* A
+//! client that presents a stale pass and then, without waiting, sends
+//! `initialize` has given two wrong lines on its connection, but one
+//! attempt: so the per-connection limit counts every wrong line, and the
+//! address's tally only the first line of each connection.
+//!
+//! *What the limits cost, and why that is accepted* (RFD 0019 M18: the
+//! server's user and the superuser are trusted, and nothing here defends
+//! against them). Every peer counts as one address, so ten wrong first
+//! lines in an hour from any process of the server's user make every
+//! answer to the owner's own pass wait [`SLOWED_DELAY`] for the rest of
+//! that hour; and [`MAX_UNPROVED`] idle connections from such a process
+//! fill the cap of unproved connections, each for up to [`PRESENT_TIME`],
+//! during which every other connection is refused. Only the server's own
+//! user or the superuser can connect at all (the socket's modes and the
+//! peer check), and either can already stop the server, so this locks out
+//! nobody who could not do worse; it fails closed.
+//!
+//! *Closing with an answer.* A refusal that closes the connection writes
+//! its line, shuts the writing side, then reads and discards whatever the
+//! client had already sent, up to [`MAX_MESSAGE`] bytes and for at most
+//! [`CLOSE_DRAIN`], before the socket is dropped. A socket closed with
+//! unread data is reset, and on Linux a reset can make the client lose the
+//! answer it had not read yet; a client sends its pass and `initialize`
+//! together, so there is often unread data. What is discarded is parsed
+//! and logged nowhere.
+//!
 //! # The log (W21; RFD 0011 Z11)
 //!
 //! `<data>/door.log`, mode 0600, apart from the use log, never published,
@@ -116,7 +143,11 @@
 //! logged: a pass, or any line read where a pass was asked for; a request's
 //! line, words or arguments; a DID or a handle; an address (none exists on
 //! a Unix socket). A line that cannot be written is said on standard error
-//! and the connection goes on, as with the porter's interface; RFD 0011's
+//! and the connection goes on, as with the porter's interface. A line is
+//! written on the runtime's thread, unsynced, as the interface's log is; the
+//! prune, at most about once a day, rewrites and syncs the file there too,
+//! a stall of the door for as long as that takes, which is accepted for a
+//! log of 30 days of a test instance's connections. RFD 0011's
 //! use log and its K3 bind back doors, and this is not one.
 
 use std::collections::VecDeque;
@@ -136,7 +167,7 @@ use downdelving_core::session::Opening;
 use downdelving_store::enrolment::Enrolment;
 use downdelving_store::passes::{Lookup, Refusal, pass_hash};
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::sync::watch;
@@ -190,6 +221,10 @@ pub const PER_MINUTE: usize = 60;
 
 /// How often an idle session's pass is re-checked: 60 seconds, a guess.
 pub const RECHECK: Duration = Duration::from_secs(60);
+
+/// How long a closing refusal reads and discards what the client had sent
+/// (see "Closing with an answer" above).
+pub const CLOSE_DRAIN: Duration = Duration::from_secs(1);
 
 /// The JSON-RPC error code of every refusal this door sends.
 pub const REFUSAL_CODE: i64 = -32001;
@@ -595,6 +630,25 @@ fn refusal_line(id: Value, message: &str) -> String {
     line
 }
 
+/// Sends `bytes`, the last line of a connection, and closes it so that the
+/// client gets them (see "Closing with an answer" in the module's
+/// documentation): shuts the writing side, then reads and discards what the
+/// client had sent, capped and timed, and returns, which drops the socket.
+async fn refuse_and_close<R: AsyncRead + Unpin>(
+    read: &mut R,
+    write: &mut OwnedWriteHalf,
+    bytes: &[u8],
+) {
+    let _ = write.write_all(bytes).await;
+    let _ = write.shutdown().await;
+    let mut capped = read.take(MAX_MESSAGE as u64);
+    let _ = tokio::time::timeout(
+        CLOSE_DRAIN,
+        tokio::io::copy(&mut capped, &mut tokio::io::sink()),
+    )
+    .await;
+}
+
 /// Zeroes a buffer that held a pass line (best effort, see the module's
 /// documentation).
 fn wipe(buf: &mut [u8]) {
@@ -679,9 +733,12 @@ pub async fn serve_connection(
     if front.unproved.fetch_add(1, Ordering::SeqCst) >= front.limits.max_unproved {
         front.unproved.fetch_sub(1, Ordering::SeqCst);
         front.record(n, "limit", json!({ "limit": "unproved-connections" }));
-        let _ = write
-            .write_all(refusal_line(Value::Null, BUSY).as_bytes())
-            .await;
+        refuse_and_close(
+            &mut read,
+            &mut write,
+            refusal_line(Value::Null, BUSY).as_bytes(),
+        )
+        .await;
         return;
     }
     let unproved = Unproved(&front.unproved);
@@ -691,6 +748,7 @@ pub async fn serve_connection(
         return;
     };
     drop(unproved);
+    let mut reader = BufReader::new(read);
 
     // W7 step 3.
     let session = match world.open_for(&proved.proved.account).await {
@@ -701,9 +759,8 @@ pub async fn serve_connection(
                 "refused-opening",
                 json!({ "account": proved.proved.account }),
             );
-            let _ = write
-                .write_all(refusal_line(Value::Null, &render(&[event])).as_bytes())
-                .await;
+            let line = refusal_line(Value::Null, &render(&[event]));
+            refuse_and_close(&mut reader, &mut write, line.as_bytes()).await;
             return;
         }
         Err(_) => {
@@ -712,14 +769,13 @@ pub async fn serve_connection(
                 "failed-opening",
                 json!({ "account": proved.proved.account }),
             );
-            let _ = write
-                .write_all(refusal_line(Value::Null, NOT_OPENED).as_bytes())
-                .await;
+            let line = refusal_line(Value::Null, NOT_OPENED);
+            refuse_and_close(&mut reader, &mut write, line.as_bytes()).await;
             return;
         }
     };
     front.record(n, "opened", json!({ "account": proved.proved.account }));
-    let why = serve_session(n, &front, read, &mut write, &proved, &mut stop).await;
+    let why = serve_session(n, &front, &mut reader, &mut write, &proved, &mut stop).await;
     world.close(session).await;
     front.record(
         n,
@@ -748,18 +804,18 @@ async fn prove(
     let mut wrong = 0;
     loop {
         let mut buf = Vec::with_capacity(MAX_PASS_LINE);
-        let read = tokio::select! {
+        let got = tokio::select! {
             biased;
             () = stopping(stop) => None,
-            read = tokio::time::timeout_at(deadline, read_pass_line(read, &mut buf)) => Some(read),
+            got = tokio::time::timeout_at(deadline, read_pass_line(read, &mut buf)) => Some(got),
         };
         let received = Instant::now();
-        let ended = match read {
+        let ended = match got {
             None => true,
             Some(Err(_)) => {
                 wipe(&mut buf);
                 front.record(n, "limit", json!({ "limit": "present-time" }));
-                let _ = write.write_all(REFUSED.as_bytes()).await;
+                refuse_and_close(read, write, REFUSED.as_bytes()).await;
                 return None;
             }
             Some(Ok(PassLine::Closed)) => true,
@@ -778,8 +834,20 @@ async fn prove(
         wipe(&mut buf);
         drop(buf);
         let slowed = front.slowed(received);
+        let delay = if slowed {
+            front.limits.slowed_delay
+        } else {
+            front.limits.failure_delay
+        };
+        // The lookup has until the answer is due, so the fixed delay hides
+        // how long it took; one that runs out is refused, failing closed.
         let looked = match hash {
-            Some(h) => front.lookup(h.clone()).await.map(|p| (p, h)),
+            Some(h) => {
+                match tokio::time::timeout_at(received + delay, front.lookup(h.clone())).await {
+                    Ok(found) => found.map(|p| (p, h)),
+                    Err(_) => Err("unavailable"),
+                }
+            }
             None => Err("malformed"),
         };
         match looked {
@@ -790,28 +858,29 @@ async fn prove(
                 return Some(Session { proved, hash });
             }
             Err(class) => {
-                front.strike(received);
+                // Only the connection's first line counts toward the
+                // address's tally (see "Limits" above).
+                if wrong == 0 {
+                    front.strike(received);
+                }
                 wrong += 1;
                 front.record(n, "failed", json!({ "class": class, "attempt": wrong }));
-                let delay = if slowed {
-                    front.limits.slowed_delay
-                } else {
-                    front.limits.failure_delay
-                };
                 if slowed {
                     front.record(n, "limit", json!({ "limit": "slowed" }));
                 }
                 if !pause(received + delay, stop).await {
                     return None;
                 }
-                if write.write_all(REFUSED.as_bytes()).await.is_err() {
-                    return None;
-                }
                 if wrong >= WRONG_PER_CONNECTION {
                     front.record(n, "limit", json!({ "limit": "wrong-on-connection" }));
+                    refuse_and_close(read, write, REFUSED.as_bytes()).await;
                     return None;
                 }
                 if too_long {
+                    refuse_and_close(read, write, REFUSED.as_bytes()).await;
+                    return None;
+                }
+                if write.write_all(REFUSED.as_bytes()).await.is_err() {
                     return None;
                 }
             }
@@ -843,13 +912,12 @@ async fn still_live(front: &Front, hash: &str, account: &str) -> bool {
 async fn serve_session(
     n: u64,
     front: &Front,
-    read: OwnedReadHalf,
+    reader: &mut BufReader<OwnedReadHalf>,
     write: &mut OwnedWriteHalf,
     session: &Session,
     stop: &mut watch::Receiver<bool>,
 ) -> &'static str {
     let account = session.proved.account.as_str();
-    let mut reader = BufReader::new(read);
     let mut rate = Rate::default();
     let mut lapsed = pin!(pass_lapses(
         front,
@@ -860,13 +928,14 @@ async fn serve_session(
     let mut buf = Vec::new();
     loop {
         buf.clear();
-        let mut limited = (&mut reader).take(MAX_MESSAGE as u64 + 1);
+        let mut limited = (&mut *reader).take(MAX_MESSAGE as u64 + 1);
         let read = tokio::select! {
             biased;
             () = stopping(stop) => return "stopping",
             () = &mut lapsed => {
                 front.record(n, "ended", json!({ "account": account }));
-                let _ = write.write_all(refusal_line(Value::Null, ENDED).as_bytes()).await;
+                let line = refusal_line(Value::Null, ENDED);
+                refuse_and_close(reader, write, line.as_bytes()).await;
                 return "pass-not-live";
             }
             read = limited.read_until(b'\n', &mut buf) => read,
@@ -875,11 +944,11 @@ async fn serve_session(
             Ok(0) | Err(_) => return "client",
             Ok(_) => {}
         }
-        if buf.len() > MAX_MESSAGE {
+        // The limit is the message's, without its `\n`.
+        if buf.strip_suffix(b"\n").unwrap_or(&buf).len() > MAX_MESSAGE {
             front.record(n, "limit", json!({ "limit": "message-size" }));
-            let _ = write
-                .write_all(refusal_line(Value::Null, TOO_LONG).as_bytes())
-                .await;
+            let line = refusal_line(Value::Null, TOO_LONG);
+            refuse_and_close(reader, write, line.as_bytes()).await;
             return "message-size";
         }
         let incoming = match std::str::from_utf8(&buf) {
@@ -911,7 +980,8 @@ async fn serve_session(
         // RFD 0008 I4: expiry and revocation end sessions.
         if !still_live(front, &session.hash, account).await {
             front.record(n, "ended", json!({ "account": account }));
-            let _ = write.write_all(refusal_line(id, ENDED).as_bytes()).await;
+            let line = refusal_line(id, ENDED);
+            refuse_and_close(reader, write, line.as_bytes()).await;
             return "pass-not-live";
         }
         let (method, outcome, reply) = respond(front.door, incoming);
