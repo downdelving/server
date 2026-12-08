@@ -692,3 +692,111 @@ fn debug_never_shows_a_record_s_contents() {
         assert!(!shown.contains(secret), "{shown}");
     }
 }
+
+// --- RFD 0023: the genesis and account records ------------------------------
+
+const INSTANCE: &str = "inst-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const ACCOUNT: &str = "acct-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+fn genesis_record() -> Record {
+    Record::Genesis {
+        instance: INSTANCE.into(),
+        test_instance: TEST_INSTANCE_MARK.into(),
+    }
+}
+
+fn account_record() -> Record {
+    Record::Account {
+        account: ACCOUNT.into(),
+        label: "a".into(),
+        anchor: ANCHOR_LOCAL.into(),
+        for_: FOR_PROJECT_SESSIONS.into(),
+        terms: "1".into(),
+    }
+}
+
+#[test]
+fn the_marks_are_as_rfd_0023_names_them() {
+    // U1, U2, U7: the words the ledger carries.
+    assert_eq!(TEST_INSTANCE_MARK, "project-sessions");
+    assert_eq!(ANCHOR_LOCAL, "local");
+    assert_eq!(FOR_PROJECT_SESSIONS, "project-sessions");
+}
+
+#[test]
+fn a_known_genesis_and_account_have_their_known_lines_and_sums() {
+    // Fixed bytes, and sums computed outside this code (`shasum -a 256` of
+    // the previous sum, a newline and the body), as for a binding above. A
+    // renamed or reordered field changes the bytes, and fails here.
+    let genesis = Entry {
+        seq: 0,
+        time: 1_765_000_000,
+        records: vec![genesis_record()],
+        sum: checksum(GENESIS, 0, 1_765_000_000, &[genesis_record()]),
+    };
+    assert_eq!(
+        genesis.sum,
+        "8386ac8a862ce8ad8fda6cbcb4823eb2c341609869d76913cb14c81be3470ae5"
+    );
+    assert_eq!(
+        line(&genesis),
+        r#"{"seq":0,"time":1765000000,"records":[{"kind":"genesis","instance":"inst-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","test_instance":"project-sessions"}],"sum":"8386ac8a862ce8ad8fda6cbcb4823eb2c341609869d76913cb14c81be3470ae5"}"#
+    );
+    let account = Entry {
+        seq: 1,
+        time: 1_765_000_001,
+        records: vec![account_record()],
+        sum: checksum(&genesis.sum, 1, 1_765_000_001, &[account_record()]),
+    };
+    assert_eq!(
+        account.sum,
+        "e2a512774b513e7121c897ca159c226369abec48af265c1c17cba43af4fdd99a"
+    );
+    assert_eq!(
+        line(&account),
+        r#"{"seq":1,"time":1765000001,"records":[{"kind":"account","account":"acct-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","label":"a","anchor":"local","for":"project-sessions","terms":"1"}],"sum":"e2a512774b513e7121c897ca159c226369abec48af265c1c17cba43af4fdd99a"}"#
+    );
+    // And a ledger holding them opens, entry for entry.
+    let d = dir("known-0023");
+    write_lines(&d.primary(), &[line(&genesis), line(&account)]);
+    write_lines(&d.second(), &[line(&genesis), line(&account)]);
+    assert_eq!(d.open().unwrap().entries, vec![genesis, account]);
+}
+
+#[test]
+fn for_is_written_as_for() {
+    let json = serde_json::to_string(&account_record()).unwrap();
+    assert!(json.contains(r#""for":"project-sessions""#), "{json}");
+    assert!(!json.contains("for_"), "{json}");
+    // And read back from it.
+    let back: Record = serde_json::from_str(&json).unwrap();
+    assert_eq!(back, account_record());
+    assert!(
+        serde_json::from_str::<Record>(
+            r#"{"kind":"account","account":"a","label":"a","anchor":"local","for_":"project-sessions","terms":"1"}"#
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn an_unknown_field_in_a_genesis_or_account_is_refused() {
+    for json in [
+        r#"{"kind":"genesis","instance":"i","test_instance":"project-sessions","did":"x"}"#,
+        r#"{"kind":"account","account":"a","label":"a","anchor":"local","for":"project-sessions","terms":"1","did":"x"}"#,
+        // And a missing one.
+        r#"{"kind":"genesis","instance":"i"}"#,
+        r#"{"kind":"account","account":"a","label":"a","anchor":"local","terms":"1"}"#,
+    ] {
+        assert!(serde_json::from_str::<Record>(json).is_err(), "{json}");
+    }
+}
+
+#[test]
+fn debug_of_a_genesis_or_account_shows_the_kind_only() {
+    let shown = format!("{:?} {:?}", genesis_record(), account_record());
+    assert_eq!(shown, "Genesis { .. } Account { .. }");
+    for value in [INSTANCE, ACCOUNT, "project-sessions", "local"] {
+        assert!(!shown.contains(value), "{shown}");
+    }
+}

@@ -262,7 +262,10 @@ impl Enrolment {
                 Record::Acceptance { account, terms } => {
                     self.accepted.insert(account.clone(), terms.clone());
                 }
-                Record::Pass { .. } | Record::Revocation { .. } => {}
+                Record::Pass { .. }
+                | Record::Revocation { .. }
+                | Record::Genesis { .. }
+                | Record::Account { .. } => {}
             }
         }
         Ok(())

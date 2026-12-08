@@ -216,7 +216,10 @@ impl PassTable {
                 Record::Pass { hash_fn, hash, .. } | Record::Revocation { hash_fn, hash } => {
                     (hash_fn, hash)
                 }
-                Record::Binding { .. } | Record::Acceptance { .. } => continue,
+                Record::Binding { .. }
+                | Record::Acceptance { .. }
+                | Record::Genesis { .. }
+                | Record::Account { .. } => continue,
             };
             if hash_fn != PASS_HASH_FN {
                 return refuse(
@@ -257,7 +260,10 @@ impl PassTable {
                     self.held.remove(hash);
                     self.revoked.insert(hash.clone());
                 }
-                Record::Binding { .. } | Record::Acceptance { .. } => {}
+                Record::Binding { .. }
+                | Record::Acceptance { .. }
+                | Record::Genesis { .. }
+                | Record::Account { .. } => {}
             }
         }
         Ok(())
