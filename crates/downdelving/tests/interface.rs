@@ -336,6 +336,47 @@ fn a_missing_second_copy_keeps_serve_shut() {
 }
 
 #[test]
+fn a_marked_ledger_keeps_plain_serve_shut() {
+    // RFD 0023 J1, U2: a scratch test instance's ledger, marked by its
+    // genesis record, is never served by plain `serve`, with or without the
+    // interface. The ledger is forged with a correct chain, as only a hand
+    // edit could make one today. Both copies are left as they were.
+    use downdelving_store::ledger::{Entry, GENESIS, Record, checksum};
+    let Some(second) = second_device("marked") else {
+        return;
+    };
+    let s = Scratch::new("iface-marked");
+    let records = vec![Record::Genesis {
+        instance: "inst-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+        test_instance: "project-sessions".into(),
+    }];
+    let entry = Entry {
+        seq: 0,
+        time: 1_765_000_000,
+        sum: checksum(GENESIS, 0, 1_765_000_000, &records),
+        records,
+    };
+    let line = format!("{}\n", serde_json::to_string(&entry).unwrap());
+    for copy in [s.data().join("ledger"), second.0.join("ledger")] {
+        fs::write(&copy, &line).unwrap();
+        fs::set_permissions(&copy, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let ledger_only = config(
+        &s,
+        &format!(
+            "[ledger]\nsecond = \"{}\"\n",
+            second.0.join("ledger").display()
+        ),
+    );
+    stays_shut(&s, &ledger_only, "test instance");
+    let with_interface = config_on(&s, &second);
+    stays_shut(&s, &with_interface, "test instance");
+    for copy in [s.data().join("ledger"), second.0.join("ledger")] {
+        assert_eq!(fs::read_to_string(&copy).unwrap(), line);
+    }
+}
+
+#[test]
 fn a_second_copy_on_the_data_directory_s_device_keeps_serve_shut() {
     // P32's device check, which needs no second device to test.
     let s = Scratch::new("iface-samedev");

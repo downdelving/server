@@ -144,6 +144,17 @@ pub fn run(world_dir: PathBuf, data_dir: PathBuf, config: Config) -> Result<(), 
             let enrolment = Enrolment::start(opened.ledger, &opened.entries).map_err(|e| {
                 format!("the ledger cannot be replayed, so the server stays shut: {e}")
             })?;
+            // RFD 0023 J1, U2: a test instance's ledger is never served.
+            // Interim, fail closed, until `--test-instance` and the named
+            // refusals of B2's start sequence replace this check. Before
+            // RFD 0023's record kinds a marked ledger failed to open as not
+            // whole; now it replays, so it is refused here.
+            if enrolment.instance().is_some() {
+                return Err(
+                    "the ledger is a scratch test instance's (RFD 0023 U2), which plain serve refuses, so the server stays shut"
+                        .into(),
+                );
+            }
             say(format!("ledger: {entries} entries replayed"));
             Some(enrolment)
         }
