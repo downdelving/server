@@ -402,6 +402,26 @@ pub fn parse_tool_call(tools: &[Tool], params: &Value) -> Result<ToolCall, CallE
 mod tests {
     use super::*;
 
+    /// The milestone door's two tools are rows of `core`'s one table (RFD
+    /// 0012, W10) as they stand, so tool definitions made from the table
+    /// later give them unchanged. The door itself still reads [`TOOLS`].
+    #[test]
+    fn the_milestone_tools_agree_with_the_table() {
+        use downdelving_core::table;
+        for tool in TOOLS {
+            let row = table::find(tool.name).expect(tool.name);
+            assert_eq!(row.name, tool.name);
+            assert_eq!(row.description, tool.description);
+            assert_eq!(row.arguments.len(), tool.arguments.len(), "{}", tool.name);
+            for (arg, theirs) in tool.arguments.iter().zip(row.arguments) {
+                assert_eq!(arg.name, theirs.name);
+                assert_eq!(arg.description, theirs.description);
+                assert_eq!(arg.ty.name(), theirs.ty.name());
+                assert!(theirs.required);
+            }
+        }
+    }
+
     #[test]
     fn classifies_lines() {
         assert_eq!(classify("  "), Incoming::Blank);

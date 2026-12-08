@@ -1,0 +1,406 @@
+//! The one table of commands (RFD 0012, W10).
+//!
+//! Every command a front door may give is a row of [`TABLE`]: its name, its
+//! typed arguments and their limits, its tag (F2) and its act (RFD 0009, Y2).
+//! From the table alone come the text doors' grammar, MCP's tool definitions
+//! and the commands the policy file lists (0009 Y1), so no door can add a
+//! command, an argument or a limit of its own (F1).
+//!
+//! Nothing reaches the world through the table yet: the milestone door keeps
+//! its own two tools, and the front doors that will read this table are built
+//! later. The rows are W11's, for the commands step 1 of W6 serves.
+//!
+//! Two requests in the table are not commands, because they act on nothing
+//! but the session's own connection and queue (W10): `quit`, and the `wait`
+//! of a session that is not attached. They carry no tag and pass no check.
+//! [`Standing`] says which rows those are, so that "not a command" is written
+//! here and nowhere else, and cannot grow unseen (0009 Y17).
+
+use downdelving_content::format::is_identifier;
+
+/// Which side of the separation a command or an event is on (F2, W17). The
+/// server fixes it for each command and each kind of event; no resident and
+/// no content chooses or changes it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Tag {
+    /// In character: an act of the attached character and nothing else.
+    In,
+    /// Out of character: never an act of a character.
+    Out,
+}
+
+impl Tag {
+    /// The tag as every door shows it (W13).
+    pub fn name(self) -> &'static str {
+        match self {
+            Tag::In => "in",
+            Tag::Out => "out",
+        }
+    }
+}
+
+/// An act of RFD 0009 (Y2, Y4), under which the check allows or refuses a
+/// command. Only the acts some row of the table is under are listed; the
+/// others join with the commands that need them (W11: "Further commands are
+/// named, in this table's form, by the RFD that needs them").
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Act {
+    /// Attaching, and the commands of play (0009 Y4).
+    Play,
+}
+
+impl Act {
+    /// The act's name, as the policy file (0009 Y1) and a refusal (0009 Y2)
+    /// give it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Act::Play => "play",
+        }
+    }
+}
+
+/// What a row is, for W10's path: a command is tested for its tag against
+/// the session's state (W17), then checked under its act (0009 Y2); a
+/// request is neither.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Standing {
+    /// A command, always: tested for its tag, then checked under its act.
+    Command(Tag, Act),
+    /// A command while the session is attached, and a request otherwise:
+    /// `wait` (W10, W16).
+    CommandWhileAttached(Tag, Act),
+    /// Never a command: `quit` (W10). On MCP closing the connection is `quit`
+    /// (W15), so it is no tool.
+    Request,
+}
+
+/// The type of an argument, with its limits. A command's limits are the
+/// table's, counted in characters, the same on every door (W12).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArgType {
+    /// An identifier as the content format means the word (0006 P6;
+    /// `downdelving_content::format::is_identifier`), at most `max`
+    /// characters long.
+    Identifier { max: usize },
+    /// Whole seconds from 0 to `max`, `default` when not given.
+    Seconds { max: u32, default: u32 },
+}
+
+impl ArgType {
+    /// The type's name, as the registry's closed list of types has it (RFD
+    /// 0011, Z4) where it has one.
+    pub fn name(self) -> &'static str {
+        match self {
+            ArgType::Identifier { .. } => "identifier",
+            ArgType::Seconds { .. } => "seconds",
+        }
+    }
+
+    /// Whether `given`, as typed or sent, is a value of this type within its
+    /// limits. Nothing is trimmed or folded: what a door was given is what is
+    /// tested.
+    pub fn accepts(self, given: &str) -> bool {
+        match self {
+            ArgType::Identifier { max } => given.chars().count() <= max && is_identifier(given),
+            ArgType::Seconds { max, .. } => {
+                // Digits only, so no sign, space or exponent; and not so many
+                // that the number cannot be read.
+                !given.is_empty()
+                    && given.len() <= 3
+                    && given.bytes().all(|b| b.is_ascii_digit())
+                    && given.parse::<u32>().is_ok_and(|s| s <= max)
+            }
+        }
+    }
+
+    /// What a value of this type must be, in words, for a refusal (W14:
+    /// every refusal says what may be typed next).
+    pub fn requirement(self) -> String {
+        match self {
+            ArgType::Identifier { max } => format!(
+                "an identifier of at most {max} characters: lowercase letters, digits and single hyphens, such as `east` or `long-hall`, or such names joined by `/`"
+            ),
+            ArgType::Seconds { max, default } => {
+                format!("a whole number of seconds from 0 to {max}; {default} if not given")
+            }
+        }
+    }
+}
+
+/// One argument of a command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Arg {
+    pub name: &'static str,
+    pub ty: ArgType,
+    /// Whether a command without it is malformed. An argument that is not
+    /// required is still the command's: `attach` without one is refused by
+    /// the loop with the characters it may attach (W8), not by a door.
+    pub required: bool,
+    /// For MCP's tool definitions, and a refusal of a command without it.
+    pub description: &'static str,
+}
+
+/// One row of the table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Row {
+    /// The name a text door's line begins with and MCP's tool is called.
+    pub name: &'static str,
+    /// For MCP's tool definitions.
+    pub description: &'static str,
+    /// In the order a text door's line gives them.
+    pub arguments: &'static [Arg],
+    pub standing: Standing,
+}
+
+impl Row {
+    /// The tag and act the command is tested and checked under, for a
+    /// session that is attached or not; `None` where the row is then a
+    /// request, which passes no check (W10).
+    pub fn command(&self, attached: bool) -> Option<(Tag, Act)> {
+        match self.standing {
+            Standing::Command(tag, act) => Some((tag, act)),
+            Standing::CommandWhileAttached(tag, act) if attached => Some((tag, act)),
+            Standing::CommandWhileAttached(..) | Standing::Request => None,
+        }
+    }
+
+    /// Whether MCP's `tools/list` gives this row as a tool (W15): every row
+    /// but `quit`, which on MCP is closing the connection.
+    pub fn is_tool(&self) -> bool {
+        self.standing != Standing::Request
+    }
+}
+
+/// The longest identifier an argument takes, in characters. An engine
+/// default, well inside W22's 4,096 bytes for a line, so a door's transport
+/// takes the longest command whole; nothing in the content format bounds an
+/// identifier's length.
+pub const IDENTIFIER_MAX: usize = 200;
+
+/// `wait`'s timeout (W16): 30 seconds if not given, at most 120, and 0 to
+/// ask without waiting.
+pub const WAIT: ArgType = ArgType::Seconds {
+    max: 120,
+    default: 30,
+};
+
+/// The table, in the order its names are listed: W11's commands that step 1
+/// serves, then `wait` and `quit`.
+pub const TABLE: &[Row] = &[
+    Row {
+        name: "look",
+        description: "Look around: the place you are in, its description, and its exits.",
+        arguments: &[],
+        standing: Standing::Command(Tag::In, Act::Play),
+    },
+    Row {
+        name: "go",
+        description: "Go through one of the exits of the place you are in, by the exit's name as `look` lists it.",
+        arguments: &[Arg {
+            name: "exit",
+            ty: ArgType::Identifier {
+                max: IDENTIFIER_MAX,
+            },
+            required: true,
+            description: "the name of an exit, as `look` lists it, such as \"east\"",
+        }],
+        standing: Standing::Command(Tag::In, Act::Play),
+    },
+    Row {
+        name: "attach",
+        description: "Play a character: attach this session to it. Without a character, says which you may attach.",
+        arguments: &[Arg {
+            name: "character",
+            ty: ArgType::Identifier {
+                max: IDENTIFIER_MAX,
+            },
+            required: false,
+            description: "the identifier of a character, such as \"characters/walker\"",
+        }],
+        standing: Standing::Command(Tag::Out, Act::Play),
+    },
+    Row {
+        name: "detach",
+        description: "Stop playing your character. It stays where it is.",
+        arguments: &[],
+        standing: Standing::Command(Tag::Out, Act::Play),
+    },
+    Row {
+        name: "wait",
+        description: "Take the next events: what happens to your character and in its place, or what is addressed to you.",
+        arguments: &[Arg {
+            name: "timeout",
+            ty: WAIT,
+            required: false,
+            description: "how many whole seconds to wait for an event: 30 if not given, at most 120, and 0 to ask without waiting",
+        }],
+        standing: Standing::CommandWhileAttached(Tag::In, Act::Play),
+    },
+    Row {
+        name: "quit",
+        description: "Close this session. An attached character stays where it is.",
+        arguments: &[],
+        standing: Standing::Request,
+    },
+];
+
+/// The row a line's first word or an MCP tool's name names: the whole word,
+/// without regard to case (W10). A word that names no row is refused by
+/// whoever asked, with [`names`].
+pub fn find(word: &str) -> Option<&'static Row> {
+    TABLE.iter().find(|row| row.name.eq_ignore_ascii_case(word))
+}
+
+/// The table's command names, in order, for the answer to a line that
+/// matches nothing (W10).
+pub fn names() -> Vec<&'static str> {
+    TABLE.iter().map(|row| row.name).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use super::*;
+
+    #[test]
+    fn every_row_has_a_name_of_its_own() {
+        let names: BTreeSet<&str> = TABLE.iter().map(|r| r.name).collect();
+        assert_eq!(names.len(), TABLE.len());
+        for row in TABLE {
+            assert!(
+                !row.name.is_empty() && row.name.bytes().all(|b| b.is_ascii_lowercase()),
+                "{}",
+                row.name
+            );
+        }
+    }
+
+    /// F2: every command carries exactly one tag, fixed by the server for
+    /// that command, and W11's table fixes which.
+    #[test]
+    fn every_command_has_one_fixed_tag() {
+        let w11 = [
+            ("look", Tag::In),
+            ("go", Tag::In),
+            ("attach", Tag::Out),
+            ("detach", Tag::Out),
+            ("wait", Tag::In),
+        ];
+        for row in TABLE {
+            let attached = row.command(true).map(|(tag, _)| tag);
+            let unattached = row.command(false).map(|(tag, _)| tag);
+            // Whatever the state, a row is under one tag or under none.
+            if let (Some(a), Some(u)) = (attached, unattached) {
+                assert_eq!(a, u, "{}", row.name);
+            }
+            let expected = w11.iter().find(|(n, _)| *n == row.name).map(|(_, t)| *t);
+            assert_eq!(attached, expected, "{}", row.name);
+        }
+        for (name, _) in w11 {
+            assert!(find(name).is_some(), "{name}");
+        }
+    }
+
+    /// W10, W11: every command is under `play`, and only `quit` and an
+    /// unattached `wait` pass no check.
+    #[test]
+    fn only_quit_and_an_unattached_wait_are_not_commands() {
+        for row in TABLE {
+            let attached = row.command(true);
+            let unattached = row.command(false);
+            match row.name {
+                "quit" => assert_eq!((attached, unattached), (None, None)),
+                "wait" => {
+                    assert_eq!(attached, Some((Tag::In, Act::Play)));
+                    assert_eq!(unattached, None);
+                }
+                _ => {
+                    assert!(
+                        attached.is_some_and(|(_, act)| act == Act::Play),
+                        "{}",
+                        row.name
+                    );
+                    assert_eq!(attached, unattached, "{}", row.name);
+                }
+            }
+        }
+    }
+
+    /// W15: one tool for each command of the table, and `wait`; closing the
+    /// connection is `quit`.
+    #[test]
+    fn every_row_but_quit_is_a_tool() {
+        let tools: Vec<&str> = TABLE
+            .iter()
+            .filter(|r| r.is_tool())
+            .map(|r| r.name)
+            .collect();
+        assert_eq!(tools, ["look", "go", "attach", "detach", "wait"]);
+    }
+
+    #[test]
+    fn a_word_finds_its_row_whole_and_without_regard_to_case() {
+        assert_eq!(find("look").map(|r| r.name), Some("look"));
+        assert_eq!(find("LoOk").map(|r| r.name), Some("look"));
+        assert_eq!(find("GO").map(|r| r.name), Some("go"));
+        for word in ["", "loo", "looks", "look ", " go", "l\u{0130}ok"] {
+            assert!(find(word).is_none(), "{word:?}");
+        }
+        assert_eq!(names(), ["look", "go", "attach", "detach", "wait", "quit"]);
+    }
+
+    #[test]
+    fn arguments_are_held_to_their_limits() {
+        let id = ArgType::Identifier {
+            max: IDENTIFIER_MAX,
+        };
+        assert!(id.accepts("east"));
+        assert!(id.accepts("characters/walker"));
+        assert!(id.accepts(&"a".repeat(IDENTIFIER_MAX)));
+        for bad in ["", "East", "a b", "a//b", "-a", "a-", "ddpass1_x"] {
+            assert!(!id.accepts(bad), "{bad:?}");
+        }
+        assert!(!id.accepts(&"a".repeat(IDENTIFIER_MAX + 1)));
+
+        for good in ["0", "30", "120", "007"] {
+            assert!(WAIT.accepts(good), "{good:?}");
+        }
+        for bad in [
+            "",
+            "121",
+            "-1",
+            "+1",
+            " 1",
+            "1.5",
+            "1e2",
+            "0120",
+            "4294967296",
+        ] {
+            assert!(!WAIT.accepts(bad), "{bad:?}");
+        }
+        assert_eq!(
+            find("wait").unwrap().arguments[0].ty,
+            ArgType::Seconds {
+                max: 120,
+                default: 30
+            }
+        );
+    }
+
+    /// W22: the transport takes the longest command whole. A text door's
+    /// line is 4,096 bytes; identifiers are ASCII.
+    #[test]
+    fn the_longest_command_fits_a_line() {
+        for row in TABLE {
+            let mut longest = row.name.len();
+            for arg in row.arguments {
+                longest += 1 + match arg.ty {
+                    ArgType::Identifier { max } => max,
+                    ArgType::Seconds { max, .. } => max.to_string().len(),
+                };
+            }
+            assert!(longest <= 4096, "{}", row.name);
+        }
+    }
+}
