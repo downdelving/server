@@ -19,10 +19,15 @@
 //! holds the one table of commands ([`table`], W10) and the events a session
 //! is shown, with the one text renderer ([`event`], W13, W14), and sessions
 //! opened for an account, which attach, hold a lease and keep a pooled
-//! character for a while ([`session`], W7 to W9). The milestone's sessions
-//! are untouched by them.
+//! character for a while ([`session`], W7 to W9). Every command of such a
+//! session is tested for its tag against the session's state, then checked
+//! against the policy, before its built-in part runs ([`check`], W10, W17;
+//! [`policy`], RFD 0009 Y1, Y2). The milestone's sessions are untouched by
+//! them.
 
+pub mod check;
 pub mod event;
+pub mod policy;
 pub mod session;
 pub mod table;
 
@@ -36,6 +41,8 @@ use std::time::{Duration, Instant};
 use downdelving_content::{Place, World};
 use downdelving_store::{Change, Hold, LiveState, Store, StoreError};
 use tokio::sync::{mpsc, oneshot};
+
+use policy::Policy;
 
 use session::{AccountSession, Answer, Limits, Opening, Request};
 
@@ -305,11 +312,28 @@ impl Clock {
 /// the server stopped is dated away at the stored world time, which is the
 /// world time now (P15), and the characters held are reconciled as the
 /// played one is.
+///
+/// No policy is named (RFD 0009 Y1), so the check allows nothing: every
+/// command of an account's session is refused (Y17, item 4). The milestone's
+/// sessions pass no check and are unchanged.
 pub fn start(
     world: World,
     store: Box<dyn Store>,
 ) -> Result<(WorldHandle, JoinHandle<()>, Vec<String>), StoreError> {
-    start_with(world, store, Limits::default(), Ticks::real())
+    start_with_policy(world, store, None)
+}
+
+/// [`start`], with the policy the configuration names, read by
+/// [`Policy::load`] (RFD 0009 Y1). `None`, for a policy that is missing or
+/// malformed, fails closed: every command of an account's session is
+/// refused, as with [`start`]. Whether a server with no policy should start
+/// at all is its caller's to decide.
+pub fn start_with_policy(
+    world: World,
+    store: Box<dyn Store>,
+    policy: Option<Policy>,
+) -> Result<(WorldHandle, JoinHandle<()>, Vec<String>), StoreError> {
+    start_with(world, store, Limits::default(), Ticks::real(), policy)
 }
 
 fn start_with(
@@ -317,6 +341,7 @@ fn start_with(
     mut store: Box<dyn Store>,
     limits: Limits,
     ticks: Ticks,
+    policy: Option<Policy>,
 ) -> Result<(WorldHandle, JoinHandle<()>, Vec<String>), StoreError> {
     let live = store.load()?;
     let clock = Clock::new(live.clock, world.clock_scale, ticks);
@@ -329,6 +354,7 @@ fn start_with(
         accounts: BTreeMap::new(),
         next_session: 1,
         limits,
+        policy,
     };
     let (mut changes, mut notes) = reconcile(&wl.world, &wl.live);
     let (held, held_notes) = session::reconcile_held(&wl.world, &wl.live.positions, &wl.live.holds);
@@ -407,6 +433,9 @@ struct WorldLoop {
     accounts: BTreeMap<SessionId, AccountSession>,
     next_session: SessionId,
     limits: Limits,
+    /// The policy the check applies (RFD 0009 Y1, Y2), read at start; `None`
+    /// allows nothing.
+    policy: Option<Policy>,
 }
 
 impl WorldLoop {

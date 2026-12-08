@@ -1,0 +1,11 @@
+# A policy (RFD 0009 Y1) for tests only. It is not a deployment file, and no
+# server in service reads it (RFD 0008 I18).
+
+# The commands under each act (Y1, Y2): every command of the table, under
+# the act RFD 0012 W11 lists it under. `quit`, and `wait` while unattached,
+# are not commands (W10) and pass no check.
+commands play look go attach detach wait
+
+# The base set (RFD 0009 Y4): its two lines for `play`.
+base play character own
+base play character free

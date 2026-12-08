@@ -30,9 +30,16 @@
 //! lapsed session's next request is not carried out: it is answered with
 //! where its character now is, and renews the lease.
 //!
-//! *Not here yet.* The tag test and the check (W10, W17; 0009 Y2) come with
-//! the table's path, so the refusals below for the wrong state are this
-//! module's own until then. The session's queue and `wait` (W16) come later:
+//! *The path* (W10). Every request is a row of the table. A command is tested
+//! for its tag against the session's state (W17), then checked against the
+//! policy (0009 Y2), and only then is its built-in part, lapse and return
+//! included, carried out ([`crate::check`]). A refusal at either step commits
+//! nothing, renews nothing and is answered at once (F5). The check reads the
+//! holds as they stand now, a hold whose day has run out counting as ended,
+//! so it agrees with what the built-in part would find without committing
+//! anything first.
+//!
+//! *Not here yet.* The session's queue and `wait` (W16) come later:
 //! until then a session is told what happened to it, such as a takeover, with
 //! the answer to its next request. Opening's notices (W7 step 4), zones (P33's
 //! return point) and the leaving and returning lines others see (W9) come with
@@ -48,8 +55,10 @@ use std::time::Duration;
 
 use downdelving_store::Hold;
 
+use crate::check::{self, State, Verdict, Why};
 use crate::event::{Event, Kind, Voice};
-use crate::table::Tag;
+use crate::policy::Condition;
+use crate::table::{Act, Row, TABLE, Tag};
 use crate::{Failure, SessionId, WorldLoop};
 
 /// How long a session's lease runs from its last request (W9): "The lease is
@@ -103,6 +112,32 @@ pub enum Request {
     Go { exit: String },
     Attach { character: Option<String> },
     Detach,
+}
+
+impl Request {
+    /// The row of the table this request is (W10).
+    pub fn row(&self) -> &'static Row {
+        let name = match self {
+            Request::Look => "look",
+            Request::Go { .. } => "go",
+            Request::Attach { .. } => "attach",
+            Request::Detach => "detach",
+        };
+        TABLE
+            .iter()
+            .find(|row| row.name == name)
+            .expect("every request is a row of the table")
+    }
+}
+
+/// What a command acts on, as the check sees it (0009 Y2).
+enum Subject {
+    /// A character: the one named, or the one the session plays.
+    Character(String),
+    /// No character in view: a bare `attach`, or `detach` while unattached.
+    /// The check then asks only whether some line allows the act; the
+    /// built-in part lists, or refuses, from there.
+    Any,
 }
 
 /// Whether a request was carried out (W15's `outcome`, but for `failed`,
@@ -438,8 +473,11 @@ impl WorldLoop {
         )
     }
 
-    /// Takes up an account's request (W10's path, without the tag test and
-    /// the check, which come later). Every request renews the lease (W9).
+    /// Takes up an account's request by W10's one path: the tag test (W17),
+    /// then the check (0009 Y2), then the built-in part. A refusal at either
+    /// of the first two changes nothing and renews nothing (F5; W16: a
+    /// command the check sets aside lets the lease lapse). Every request
+    /// carried out renews the lease (W9).
     pub(crate) fn request(
         &mut self,
         session: SessionId,
@@ -450,18 +488,160 @@ impl WorldLoop {
                 "session {session} is not an account's open session"
             )));
         };
-        if let Some(character) = s.attached.clone()
-            && (s.lapsed || self.expired(s))
-        {
-            return self.come_back(session, &character);
+        let account = s.account.clone();
+        let attached = s.attached.clone();
+        let state = match attached {
+            Some(_) => State::Attached,
+            None => State::Unattached,
+        };
+        let subject = match (&request, &attached) {
+            (Request::Attach { character: Some(c) }, _) => Subject::Character(c.trim().to_string()),
+            (Request::Attach { character: None }, _) | (_, None) => Subject::Any,
+            (_, Some(c)) => Subject::Character(c.clone()),
+        };
+        let row = request.row();
+        let verdict = check::verdict(row, state, self.policy.as_ref(), &account, |c| {
+            self.condition_holds(&account, &subject, c)
+        });
+        match verdict {
+            Verdict::NotACommand | Verdict::Allowed => {}
+            Verdict::WrongState(tag) => {
+                let line = self.wrong_state(attached.as_deref(), tag, row);
+                return Ok(self.answer(session, Status::Refused, vec![line]));
+            }
+            Verdict::Refused(tag, act, why) => {
+                return Ok(self.refused(session, &request, &subject, tag, act, why));
+            }
+        }
+
+        // The built-in part.
+        if let Some(character) = &attached {
+            let s = &self.accounts[&session];
+            if s.lapsed || self.expired(s) {
+                return self.come_back(session, character);
+            }
         }
         self.renew(session);
-        match request {
-            Request::Look => self.look_as(session),
-            Request::Go { exit } => self.go_as(session, &exit),
-            Request::Attach { character } => self.attach(session, character.as_deref()),
-            Request::Detach => self.detach(session),
+        match (request, attached) {
+            (Request::Look, Some(character)) => self.look_as(session, &character),
+            (Request::Go { exit }, Some(character)) => self.go_as(session, &character, &exit),
+            (Request::Attach { character }, None) => self.attach(session, character.as_deref()),
+            (Request::Detach, _) => self.detach(session),
+            // The tag test has refused every other pairing (W17).
+            (request, _) => Err(Failure(format!(
+                "{} reached its built-in part in the wrong state",
+                request.row().name
+            ))),
         }
+    }
+
+    /// Whether `condition` holds for `account` and `subject` (0009 Y1).
+    fn condition_holds(&self, account: &str, subject: &Subject, condition: Condition) -> bool {
+        match (subject, condition) {
+            (Subject::Any, _) => true,
+            // No character is bound to an account until bindings come on
+            // merge (0007 D18), so every character reads as pooled and none
+            // is the account's own.
+            (Subject::Character(_), Condition::Own) => false,
+            (Subject::Character(c), Condition::Free) => {
+                self.world.characters.contains_key(c)
+                    && self.holder(c).is_none_or(|holder| holder == account)
+            }
+        }
+    }
+
+    /// Whether the check allows `account` to play `character` (0009 Y2).
+    fn may_play(&self, account: &str, character: &str) -> bool {
+        let subject = Subject::Character(character.to_string());
+        check::allowed(self.policy.as_ref(), account, Act::Play, |c| {
+            self.condition_holds(account, &subject, c)
+        })
+    }
+
+    /// A refusal for the wrong state, which names the state (W17) and says
+    /// what may be given next (W14). `attached` is the character the
+    /// session plays, if any.
+    fn wrong_state(&self, attached: Option<&str>, tag: Tag, row: &Row) -> Event {
+        let name = row.name;
+        match attached {
+            None => refusal(
+                tag,
+                &format!(
+                    "This session is {}, so it may give out-of-character commands only, \
+                     and {name} is in character. Give attach to play a character.",
+                    State::Unattached.name()
+                ),
+            ),
+            Some(character) => refusal(
+                tag,
+                &format!("This session is {} to", State::Attached.name()),
+            )
+            .quoted(self.name_of(character))
+            .text(format!(
+                "so it may give in-character commands only, and detach; {name} is out of \
+                 character. Give detach first, then {name}."
+            )),
+        }
+    }
+
+    /// A refusal by the check, which says which act was refused and nothing
+    /// about any other account (0009 Y2). A refused `attach` still names
+    /// what the account may attach to (W8).
+    fn refused(
+        &mut self,
+        session: SessionId,
+        request: &Request,
+        subject: &Subject,
+        tag: Tag,
+        act: Act,
+        why: Why,
+    ) -> Answer {
+        let act = act.name();
+        let line = match why {
+            Why::NoPolicy => refusal(
+                tag,
+                &format!(
+                    "The act {act} was refused: this server has no policy it can read, so it \
+                     allows nothing. Nothing changed. Try again later."
+                ),
+            ),
+            Why::NotListed => refusal(
+                tag,
+                &format!(
+                    "The act {act} was refused: the policy lists no command {} under it. \
+                     Nothing changed.",
+                    request.row().name
+                ),
+            ),
+            Why::NoLine => match (request, subject) {
+                (Request::Attach { .. }, Subject::Character(c))
+                    if !self.world.characters.contains_key(c) =>
+                {
+                    let line = refusal(
+                        tag,
+                        &format!("The act {act} was refused: there is no character"),
+                    )
+                    .quoted(c.clone());
+                    return self.refuse_attach(session, line);
+                }
+                (Request::Attach { .. }, Subject::Character(c)) => {
+                    let line = refusal(
+                        tag,
+                        &format!("The act {act} was refused for this account on"),
+                    )
+                    .quoted(self.name_of(c));
+                    return self.refuse_attach(session, line);
+                }
+                _ => refusal(
+                    tag,
+                    &format!(
+                        "The act {act} was refused for this account. Nothing changed. \
+                         Closing the session is still allowed."
+                    ),
+                ),
+            },
+        };
+        self.answer(session, Status::Refused, vec![line])
     }
 
     /// W9's *returning*: a lapsed session's request is not carried out. It is
@@ -502,32 +682,21 @@ impl WorldLoop {
         Ok(self.answer(session, Status::Refused, events))
     }
 
-    fn look_as(&mut self, session: SessionId) -> Result<Answer, Failure> {
-        let Some(character) = self.accounts[&session].attached.clone() else {
-            let line = refusal(
-                Tag::In,
-                "This session is not attached, so it has nothing to look at. Give attach \
-                 to play a character.",
-            );
-            return Ok(self.answer(session, Status::Refused, vec![line]));
-        };
-        let here = self.place_of(&character);
+    fn look_as(&mut self, session: SessionId, character: &str) -> Result<Answer, Failure> {
+        let here = self.place_of(character);
         self.settle(Scope::Places(vec![here]))?;
         self.commit(Vec::new())?;
-        let events = vec![self.place_event(&character)];
+        let events = vec![self.place_event(character)];
         Ok(self.answer(session, Status::Done, events))
     }
 
-    fn go_as(&mut self, session: SessionId, exit_name: &str) -> Result<Answer, Failure> {
-        let Some(character) = self.accounts[&session].attached.clone() else {
-            let line = refusal(
-                Tag::In,
-                "This session is not attached, so it has nowhere to go. Give attach to play \
-                 a character.",
-            );
-            return Ok(self.answer(session, Status::Refused, vec![line]));
-        };
-        let here = self.here(&character);
+    fn go_as(
+        &mut self,
+        session: SessionId,
+        character: &str,
+        exit_name: &str,
+    ) -> Result<Answer, Failure> {
+        let here = self.here(character);
         let Some(exit) = here.exit(exit_name) else {
             let names: Vec<&str> = here.exits.iter().map(|e| e.name.as_str()).collect();
             let mut line = refusal(Tag::In, "There is no exit here called")
@@ -544,12 +713,41 @@ impl WorldLoop {
         };
         let (name, from, to) = (exit.name.clone(), here.id.clone(), exit.to.clone());
         self.settle(Scope::Places(vec![from, to.clone()]))?;
-        self.commit(vec![(character.clone(), to)])?;
+        self.commit(vec![(character.to_string(), to)])?;
         let events = vec![
             Event::new(Kind::Went, Tag::In, Voice::World, format!("You go {name}.")),
-            self.place_event(&character),
+            self.place_event(character),
         ];
         Ok(self.answer(session, Status::Done, events))
+    }
+
+    /// Whether `character`'s hold `h` has run out by now, as
+    /// [`settle`](Self::settle) would find if it read it: a day of world
+    /// time after its character went away, or would be dated away (D19).
+    fn hold_ended(&self, character: &str, h: &Hold) -> bool {
+        let now = self.clock.now();
+        let away = h.away_since.or_else(|| {
+            match self
+                .accounts
+                .values()
+                .find(|s| s.attached.as_deref() == Some(character))
+            {
+                Some(s) if self.expired(s) => Some(self.away_at(s)),
+                Some(_) => None,
+                None => Some(now),
+            }
+        });
+        away.is_some_and(|t| t.saturating_add(self.limits.hold) <= now)
+    }
+
+    /// The account that holds `character` now, if any: a hold whose day has
+    /// run out holds nothing, whether or not it has been settled.
+    fn holder(&self, character: &str) -> Option<&str> {
+        self.live
+            .holds
+            .get(character)
+            .filter(|h| !self.hold_ended(character, h))
+            .map(|h| h.account.as_str())
     }
 
     /// The character `account` holds, if any, whether or not the world still
@@ -558,7 +756,7 @@ impl WorldLoop {
         self.live
             .holds
             .iter()
-            .find(|(_, h)| h.account == account)
+            .find(|(c, h)| h.account == account && !self.hold_ended(c, h))
             .map(|(c, _)| c.clone())
     }
 
@@ -567,9 +765,10 @@ impl WorldLoop {
     /// the pooled characters then free to it. An account holds one at a time
     /// (D19), so one that holds a character may attach only to that one,
     /// and to none while the world no longer has it, until its hold ends.
+    /// Only those the check allows it to play are listed (0009 Y2).
     fn attachable(&self, account: &str) -> Vec<String> {
         if let Some(held) = self.held_by(account) {
-            return if self.world.characters.contains_key(&held) {
+            return if self.world.characters.contains_key(&held) && self.may_play(account, &held) {
                 vec![held]
             } else {
                 Vec::new()
@@ -579,8 +778,9 @@ impl WorldLoop {
         self.world
             .characters
             .keys()
-            .filter(|c| !self.live.holds.contains_key(*c))
+            .filter(|c| self.holder(c).is_none())
             .filter(|c| self.sessions.is_empty() || *c != played)
+            .filter(|c| self.may_play(account, c))
             .cloned()
             .collect()
     }
@@ -601,13 +801,9 @@ impl WorldLoop {
         self.answer(session, Status::Refused, vec![line])
     }
 
+    /// `attach`'s built-in part, for an unattached session: the tag test
+    /// refuses it to an attached one (W17).
     fn attach(&mut self, session: SessionId, character: Option<&str>) -> Result<Answer, Failure> {
-        if let Some(held) = self.accounts[&session].attached.clone() {
-            let line = refusal(Tag::Out, "This session is already attached to")
-                .quoted(self.name_of(&held))
-                .text("Give detach first, then attach.");
-            return Ok(self.answer(session, Status::Refused, vec![line]));
-        }
         // Attaching reads the pool: every lease and every hold (W9, D19).
         self.settle(Scope::All)?;
         let Some(character) = character.map(str::trim) else {
