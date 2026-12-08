@@ -44,7 +44,7 @@
 //! in a run that serves a front door, so the two do not meet in service.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use downdelving_store::Hold;
 
@@ -139,10 +139,9 @@ pub(crate) struct AccountSession {
     account: String,
     /// The character it is attached to.
     attached: Option<String>,
-    /// When the lease was last renewed, on the monotonic clock and in world
-    /// time.
-    renewed: Instant,
-    renewed_world: u64,
+    /// The tick of the world loop's monotonic clock at which the lease was
+    /// last renewed.
+    renewed: Duration,
     /// Its character's lapse has been committed (W9) and it has made no
     /// request since.
     lapsed: bool,
@@ -198,8 +197,7 @@ impl WorldLoop {
         let session = AccountSession {
             account,
             attached: None,
-            renewed: Instant::now(),
-            renewed_world: self.clock.now(),
+            renewed: self.clock.tick(),
             lapsed: false,
             pending: Vec::new(),
         };
@@ -232,34 +230,69 @@ impl WorldLoop {
         }
     }
 
+    fn expiry(&self, s: &AccountSession) -> Duration {
+        s.renewed.saturating_add(self.limits.lease)
+    }
+
     fn expired(&self, s: &AccountSession) -> bool {
-        s.renewed.elapsed() >= self.limits.lease
+        self.clock.tick() >= self.expiry(s)
     }
 
     /// When `s`'s character went away if it went now: now, or the lease's
     /// expiry if that has passed (W9: "dated at the lease's expiry, not at
-    /// the commit"). The expiry is the world time at the last renewal plus
-    /// the lease at the current clock scale, never later than now; across a
-    /// change of scale it is an estimate.
+    /// the commit"). The expiry is read on the world clock as it stood at
+    /// that tick, through any change of scale since.
     fn away_at(&self, s: &AccountSession) -> u64 {
-        let now = self.clock.now();
-        if !self.expired(s) {
-            return now;
+        if self.expired(s) {
+            self.clock.at(self.expiry(s))
+        } else {
+            self.clock.now()
         }
-        let lease = self
-            .limits
-            .lease
-            .as_secs()
-            .saturating_mul(u64::from(self.clock.scale));
-        s.renewed_world.saturating_add(lease).min(now)
     }
 
     fn renew(&mut self, session: SessionId) {
-        let now = self.clock.now();
+        let now = self.clock.tick();
         if let Some(s) = self.accounts.get_mut(&session) {
-            s.renewed = Instant::now();
-            s.renewed_world = now;
+            s.renewed = now;
         }
+    }
+
+    /// Holds to date away as the loop stops: each character an account's
+    /// session still plays, at [`away_at`](Self::away_at).
+    pub(crate) fn stopping_holds(&self) -> Vec<(String, Option<Hold>)> {
+        self.dated_away(|_| true)
+    }
+
+    /// Holds to date away because a swap takes their characters out of the
+    /// world: each one an account's session plays, at
+    /// [`away_at`](Self::away_at), in the swap's own commit.
+    pub(crate) fn missing_holds(
+        &self,
+        world: &downdelving_content::World,
+    ) -> Vec<(String, Option<Hold>)> {
+        self.dated_away(|c| !world.characters.contains_key(c))
+    }
+
+    fn dated_away(&self, which: impl Fn(&str) -> bool) -> Vec<(String, Option<Hold>)> {
+        let mut out = Vec::new();
+        for s in self.accounts.values() {
+            let Some(character) = &s.attached else {
+                continue;
+            };
+            if s.lapsed || !which(character) {
+                continue;
+            }
+            if let Some(h) = self.live.holds.get(character)
+                && h.away_since.is_none()
+            {
+                let hold = Hold {
+                    account: h.account.clone(),
+                    away_since: Some(self.away_at(s)),
+                };
+                out.push((character.clone(), Some(hold)));
+            }
+        }
+        out
     }
 
     fn in_scope(&self, scope: &Scope, character: &str) -> bool {
@@ -302,10 +335,7 @@ impl WorldLoop {
         }
 
         for (character, h) in holds.iter_mut() {
-            if h.away_since.is_some()
-                || !self.world.characters.contains_key(character)
-                || !self.in_scope(&scope, character)
-            {
+            if h.away_since.is_some() || !self.in_scope(&scope, character) {
                 continue;
             }
             let played = self
@@ -323,8 +353,7 @@ impl WorldLoop {
         let ended: Vec<String> = holds
             .iter()
             .filter(|(character, h)| {
-                self.world.characters.contains_key(*character)
-                    && self.in_scope(&scope, character)
+                self.in_scope(&scope, character)
                     && h.away_since
                         .is_some_and(|t| t.saturating_add(self.limits.hold) <= now)
             })
@@ -333,7 +362,11 @@ impl WorldLoop {
         for character in &ended {
             holds.remove(character);
             changed.insert(character.clone());
-            positions.push((character.clone(), start.clone()));
+            // A character the world no longer has is not moved: its hold
+            // just ends.
+            if self.world.characters.contains_key(character) {
+                positions.push((character.clone(), start.clone()));
+            }
         }
 
         if changed.is_empty() && lapsed.is_empty() {
@@ -354,7 +387,7 @@ impl WorldLoop {
             }
         }
         for character in &ended {
-            let name = self.world.characters[character].name.clone();
+            let name = self.name_of(character);
             for s in self.accounts.values_mut() {
                 if s.attached.as_ref() == Some(character) {
                     s.attached = None;
@@ -519,20 +552,28 @@ impl WorldLoop {
         Ok(self.answer(session, Status::Done, events))
     }
 
+    /// The character `account` holds, if any, whether or not the world still
+    /// has it.
+    fn held_by(&self, account: &str) -> Option<String> {
+        self.live
+            .holds
+            .iter()
+            .find(|(_, h)| h.account == account)
+            .map(|(c, _)| c.clone())
+    }
+
     /// The characters `account` may attach to now (W8): its own personal
     /// characters, of which there are none until bindings exist (D18), and
     /// the pooled characters then free to it. An account holds one at a time
-    /// (D19), so one that holds a character may attach only to that one.
+    /// (D19), so one that holds a character may attach only to that one,
+    /// and to none while the world no longer has it, until its hold ends.
     fn attachable(&self, account: &str) -> Vec<String> {
-        let held: Vec<String> = self
-            .live
-            .holds
-            .iter()
-            .filter(|(c, h)| h.account == account && self.world.characters.contains_key(*c))
-            .map(|(c, _)| c.clone())
-            .collect();
-        if !held.is_empty() {
-            return held;
+        if let Some(held) = self.held_by(account) {
+            return if self.world.characters.contains_key(&held) {
+                vec![held]
+            } else {
+                Vec::new()
+            };
         }
         let played = &self.world.played_character().id;
         self.world
@@ -579,15 +620,16 @@ impl WorldLoop {
         }
         let account = self.accounts[&session].account.clone();
         if !self.attachable(&account).iter().any(|c| c == character) {
-            let line = match self
-                .live
-                .holds
-                .iter()
-                .find(|(c, h)| h.account == account && self.world.characters.contains_key(*c))
-            {
-                Some((held, _)) => refusal(Tag::Out, "This account holds")
-                    .quoted(self.name_of(held))
-                    .text("and may hold one character at a time."),
+            let line = match self.held_by(&account) {
+                Some(held) if self.world.characters.contains_key(&held) => {
+                    refusal(Tag::Out, "This account holds")
+                        .quoted(self.name_of(&held))
+                        .text("and may hold one character at a time.")
+                }
+                Some(held) => refusal(Tag::Out, "This account holds").quoted(held).text(
+                    "which is no longer in the world, and may hold one character at a \
+                         time. Its hold ends a day of world time after it went away.",
+                ),
                 None => {
                     refusal(Tag::Out, "This character is not free:").quoted(self.name_of(character))
                 }
@@ -662,15 +704,16 @@ impl WorldLoop {
         let line = notice("This session is no longer attached to")
             .quoted(self.name_of(&character))
             .text(
-                "It is away, and this account holds it for a day of world time. Give attach \
-                 to play again.",
+                "It is away. This account holds it for a day of world time, and may take no \
+                 other character until that hold ends. Give attach with it to play again.",
             );
         Ok(self.answer(session, Status::Done, vec![line]))
     }
 
     /// After a swap: an account's session whose character is no longer in
-    /// the world is unattached and told. Its hold is kept, and ignored while
-    /// the character is gone.
+    /// the world is unattached and told. Its hold is kept, dated away in the
+    /// swap's commit ([`missing_holds`](Self::missing_holds)), and ends a day
+    /// later as any other; until then the account may take no other.
     pub(crate) fn unattach_missing(&mut self) {
         for s in self.accounts.values_mut() {
             let Some(character) = &s.attached else {

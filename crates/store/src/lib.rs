@@ -166,6 +166,17 @@ impl SqliteStore {
         // before `commit` returns (P20 b).
         conn.pragma_update(None, "synchronous", "FULL")?;
 
+        // P20 (f): "Schema changes are numbered, forward-only, and preceded
+        // by a snapshot." A store that has a schema and is about to change
+        // it is first copied whole, beside itself, before any migration.
+        let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+        if let Ok(version) = usize::try_from(version)
+            && version > 0
+            && version < MIGRATIONS.len()
+        {
+            snapshot_before_migrating(&conn, path, version)?;
+        }
+
         let tx = conn.transaction_with_behavior(TransactionBehavior::Exclusive)?;
         let version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
         let version = usize::try_from(version).map_err(|_| {
@@ -194,6 +205,61 @@ impl SqliteStore {
         }
         Ok(SqliteStore { conn })
     }
+}
+
+/// Where the copy of a store at schema `version` is kept before it is
+/// migrated: `<path>.v<version>`.
+pub fn snapshot_path(path: &Path, version: usize) -> std::path::PathBuf {
+    let mut p = path.as_os_str().to_owned();
+    p.push(format!(".v{version}"));
+    p.into()
+}
+
+/// Copies the store whole to [`snapshot_path`], mode 0600, before a
+/// migration (P20 f). Fails closed: if the copy cannot be made, or one is
+/// already there, the store is not migrated and does not open. An operator
+/// who finds a copy left by a migration that failed moves it aside first.
+fn snapshot_before_migrating(
+    conn: &Connection,
+    path: &Path,
+    version: usize,
+) -> Result<(), Opening> {
+    let copy = snapshot_path(path, version);
+    let fail = |what: String| {
+        Opening::Other(StoreError(format!(
+            "store {} was not migrated from schema version {version}: {what}",
+            path.display()
+        )))
+    };
+    // Made empty and owner-only first, so the copy is never readable by
+    // others; VACUUM INTO writes into an empty file.
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&copy)
+        .map_err(|e| {
+            fail(format!(
+                "its copy {} could not be made: {e}",
+                copy.display()
+            ))
+        })?;
+    let target = copy
+        .to_str()
+        .ok_or_else(|| fail(format!("its copy's path {} is not UTF-8", copy.display())))?;
+    conn.execute("VACUUM INTO ?1", [target]).map_err(|e| {
+        fail(format!(
+            "its copy {} could not be written: {e}",
+            copy.display()
+        ))
+    })?;
+    fs::set_permissions(&copy, fs::Permissions::from_mode(0o600)).map_err(|e| {
+        fail(format!(
+            "its copy {} could not be made owner-only: {e}",
+            copy.display()
+        ))
+    })?;
+    Ok(())
 }
 
 /// Why opening failed, before it is turned into a [`StoreError`].
@@ -446,6 +512,68 @@ mod tests {
         let state = store.load().unwrap();
         assert_eq!(state.positions["characters/w"], "areas/a/places/one");
         assert!(state.holds.is_empty());
+        drop(store);
+
+        // P20 (f): the version-1 store was copied first, owner-only.
+        let copy = snapshot_path(&path, 1);
+        assert_eq!(copy, dir.0.join("live.sqlite.v1"));
+        let mode = std::fs::metadata(&copy).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        let old = Connection::open(&copy).unwrap();
+        let version: i64 = old
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, 1);
+        let place: String = old
+            .query_row("SELECT place FROM positions", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(place, "areas/a/places/one");
+        let holds: i64 = old
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE name = 'holds'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(holds, 0);
+
+        // Opening again migrates nothing and copies nothing more.
+        drop(old);
+        std::fs::remove_file(&copy).unwrap();
+        drop(SqliteStore::open(&path).unwrap());
+        assert!(!copy.exists());
+    }
+
+    #[test]
+    fn a_new_store_is_not_copied() {
+        let dir = TempDir::new("fresh");
+        let path = dir.0.join("live.sqlite");
+        drop(SqliteStore::open(&path).unwrap());
+        assert!(!snapshot_path(&path, 0).exists());
+    }
+
+    #[test]
+    fn no_migration_without_its_copy() {
+        let dir = TempDir::new("nocopy");
+        let path = dir.0.join("live.sqlite");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(MIGRATIONS[0]).unwrap();
+            conn.pragma_update(None, "user_version", 1).unwrap();
+        }
+        // A copy already there is never overwritten: the store refuses.
+        std::fs::write(snapshot_path(&path, 1), b"left from before").unwrap();
+        let err = SqliteStore::open(&path).err().expect("must refuse");
+        assert!(err.0.contains("was not migrated"), "{err}");
+        let conn = Connection::open(&path).unwrap();
+        let version: i64 = conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, 1);
+        assert_eq!(
+            std::fs::read(snapshot_path(&path, 1)).unwrap(),
+            b"left from before"
+        );
     }
 
     #[test]

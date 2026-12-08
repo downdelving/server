@@ -31,6 +31,18 @@ fn limits() -> Limits {
     Limits::default()
 }
 
+/// Starts a world loop on `store` whose clock moves only when the test moves
+/// it.
+fn begin(
+    world: World,
+    store: &SharedStore,
+    limits: Limits,
+) -> (WorldHandle, JoinHandle<()>, Ticks) {
+    let ticks = Ticks::Manual(Arc::default());
+    let (w, t, _) = start_with(world, Box::new(store.clone()), limits, ticks.clone()).unwrap();
+    (w, t, ticks)
+}
+
 async fn opened(w: &WorldHandle, account: &str) -> SessionId {
     match w.open_for(account).await.unwrap() {
         Opening::Opened(s) => s,
@@ -63,7 +75,7 @@ fn commits(store: &SharedStore) -> usize {
 #[tokio::test]
 async fn a_session_opens_unattached() {
     let store = SharedStore::default();
-    let (w, _t, _) = start_with(pool(1), Box::new(store.clone()), limits()).unwrap();
+    let (w, _t, _ticks) = begin(pool(1), &store, limits());
     let s = opened(&w, "acct-a").await;
     for r in [
         Request::Look,
@@ -84,7 +96,7 @@ async fn a_session_opens_unattached() {
 #[tokio::test]
 async fn attach_then_look_and_go() {
     let store = SharedStore::default();
-    let (w, _t, _) = start_with(pool(1), Box::new(store.clone()), limits()).unwrap();
+    let (w, _t, _ticks) = begin(pool(1), &store, limits());
     let s = opened(&w, "acct-a").await;
     let a = ask(&w, s, attach(WREN)).await;
     assert_eq!(a.status, Status::Done, "{}", text(&a));
@@ -132,7 +144,7 @@ async fn attach_then_look_and_go() {
 #[tokio::test]
 async fn two_accounts_cannot_hold_one_character() {
     let store = SharedStore::default();
-    let (w, _t, _) = start_with(pool(1), Box::new(store.clone()), limits()).unwrap();
+    let (w, _t, _ticks) = begin(pool(1), &store, limits());
     let a = opened(&w, "acct-a").await;
     let b = opened(&w, "acct-b").await;
     assert_eq!(ask(&w, a, attach(WALKER)).await.status, Status::Done);
@@ -183,7 +195,7 @@ async fn two_accounts_cannot_hold_one_character() {
 #[tokio::test]
 async fn the_milestone_door_keeps_the_played_character() {
     let store = SharedStore::default();
-    let (w, _t, _) = start_with(pool(1), Box::new(store.clone()), limits()).unwrap();
+    let (w, _t, _ticks) = begin(pool(1), &store, limits());
     let m = w.open().await.unwrap();
     let a = opened(&w, "acct-a").await;
     assert_eq!(ask(&w, a, attach(WALKER)).await.status, Status::Refused);
@@ -195,7 +207,7 @@ async fn the_milestone_door_keeps_the_played_character() {
 #[tokio::test]
 async fn takeover_tells_the_earlier_session_and_leaves_no_gap() {
     let store = SharedStore::default();
-    let (w, _t, _) = start_with(pool(1), Box::new(store.clone()), limits()).unwrap();
+    let (w, _t, _ticks) = begin(pool(1), &store, limits());
     let first = opened(&w, "acct-a").await;
     let second = opened(&w, "acct-a").await;
     assert_eq!(ask(&w, first, attach(WALKER)).await.status, Status::Done);
@@ -236,7 +248,7 @@ async fn an_unseen_lapse_is_committed_when_its_place_is_read_dated_at_expiry() {
         lease: Duration::from_secs(1),
         ..limits()
     };
-    let (w, _t, _) = start_with(pool(1000), Box::new(store.clone()), limits).unwrap();
+    let (w, _t, ticks) = begin(pool(1000), &store, limits);
     let a = opened(&w, "acct-a").await;
     let b = opened(&w, "acct-b").await;
     assert_eq!(ask(&w, a, attach(WALKER)).await.status, Status::Done);
@@ -255,14 +267,14 @@ async fn an_unseen_lapse_is_committed_when_its_place_is_read_dated_at_expiry() {
     // Walker's lease runs out after a second. Wren's is renewed every 0.6
     // seconds by a look in the other place, which commits nothing of Walker.
     for _ in 0..3 {
-        std::thread::sleep(Duration::from_millis(600));
+        ticks.advance(Duration::from_millis(600));
         assert_eq!(ask(&w, b, Request::Look).await.status, Status::Done);
         assert_eq!(hold(&store, WALKER).unwrap().away_since, None);
     }
 
     // Going into Walker's place reads it: the lapse is committed now, and
     // dated at the lease's expiry, not at the commit.
-    std::thread::sleep(Duration::from_millis(600));
+    ticks.advance(Duration::from_millis(600));
     let back = ask(
         &w,
         b,
@@ -274,8 +286,9 @@ async fn an_unseen_lapse_is_committed_when_its_place_is_read_dated_at_expiry() {
     assert_eq!(back.status, Status::Done);
     let clock = store.state.lock().unwrap().clock;
     let away = hold(&store, WALKER).unwrap().away_since.unwrap();
-    assert_eq!(away, since + 1000);
-    assert!(clock >= since + 2000, "{clock}");
+    assert_eq!(since, 0);
+    assert_eq!(away, 1000);
+    assert_eq!(clock, 2000);
     // Wren's own lease was renewed by each request, so it is present.
     assert_eq!(hold(&store, WREN).unwrap().away_since, None);
 }
@@ -284,13 +297,15 @@ async fn an_unseen_lapse_is_committed_when_its_place_is_read_dated_at_expiry() {
 async fn a_lapsed_session_is_answered_with_where_its_character_is() {
     let store = SharedStore::default();
     let limits = Limits {
-        lease: Duration::from_millis(200),
+        lease: Duration::from_secs(1),
         ..limits()
     };
-    let (w, _t, _) = start_with(pool(1), Box::new(store.clone()), limits).unwrap();
+    let (w, _t, ticks) = begin(pool(1000), &store, limits);
     let a = opened(&w, "acct-a").await;
     assert_eq!(ask(&w, a, attach(WALKER)).await.status, Status::Done);
-    std::thread::sleep(Duration::from_millis(300));
+    ticks.advance(Duration::from_millis(999));
+    assert_eq!(ask(&w, a, Request::Look).await.status, Status::Done);
+    ticks.advance(Duration::from_millis(2500));
 
     let before = store.state.lock().unwrap().positions[WALKER].clone();
     let answer = ask(
@@ -316,9 +331,10 @@ async fn a_lapsed_session_is_answered_with_where_its_character_is() {
         .filter(|(c, _)| c == WALKER)
         .map(|(_, h)| h.as_ref().unwrap().away_since)
         .collect();
-    assert_eq!(walker.len(), 3, "{walker:?}");
-    assert!(walker[1].is_some());
-    assert_eq!(walker[2], None);
+    // Renewed at 0.999 s, so the lease ran out at 1.999 s: world time 1000,
+    // though the commit was at 3,000.
+    assert_eq!(walker, [None, Some(1000), None]);
+    assert_eq!(store.state.lock().unwrap().clock, 3000);
 
     // The lease is renewed: the next request is carried out.
     let went = ask(
@@ -341,7 +357,7 @@ async fn a_hold_ends_a_day_after_its_character_went_away() {
         hold: 1,
         ..limits()
     };
-    let (w, _t, _) = start_with(pool(1), Box::new(store.clone()), limits).unwrap();
+    let (w, _t, ticks) = begin(pool(1), &store, limits);
     let a = opened(&w, "acct-a").await;
     let b = opened(&w, "acct-b").await;
     assert_eq!(ask(&w, a, attach(WREN)).await.status, Status::Done);
@@ -352,7 +368,9 @@ async fn a_hold_ends_a_day_after_its_character_went_away() {
     assert_eq!(ask(&w, a, Request::Detach).await.status, Status::Done);
     assert_eq!(ask(&w, b, attach(WREN)).await.status, Status::Refused);
 
-    std::thread::sleep(Duration::from_millis(1100));
+    ticks.advance(Duration::from_millis(999));
+    assert_eq!(ask(&w, b, attach(WREN)).await.status, Status::Refused);
+    ticks.advance(Duration::from_millis(1));
     // Free again, and returned to a start place.
     assert_eq!(ask(&w, b, attach(WREN)).await.status, Status::Done);
     assert_eq!(hold(&store, WREN).unwrap().account, "acct-b");
@@ -367,7 +385,7 @@ fn the_hold_survives_kill_and_restart() {
     let rt = tokio::runtime::Builder::new_current_thread()
         .build()
         .unwrap();
-    let (w, thread, _) = start_with(pool(1), Box::new(store.clone()), limits()).unwrap();
+    let (w, thread, _ticks) = begin(pool(1), &store, limits());
     rt.block_on(async {
         let a = opened(&w, "acct-a").await;
         assert_eq!(ask(&w, a, attach(WALKER)).await.status, Status::Done);
@@ -379,7 +397,7 @@ fn the_hold_survives_kill_and_restart() {
     store.fail.store(false, Ordering::SeqCst);
     assert_eq!(hold(&store, WALKER).unwrap().away_since, None);
 
-    let (w, _t, _) = start_with(pool(1), Box::new(store.clone()), limits()).unwrap();
+    let (w, _t, _ticks) = begin(pool(1), &store, limits());
     // Sessions are passing state: it is away from the stored world time.
     let clock = store.state.lock().unwrap().clock;
     assert_eq!(hold(&store, WALKER).unwrap().away_since, Some(clock));
@@ -398,7 +416,7 @@ async fn openings_past_the_limits_are_refused_and_change_nothing() {
         capacity: 6,
         ..limits()
     };
-    let (w, _t, _) = start_with(pool(1), Box::new(store.clone()), limits).unwrap();
+    let (w, _t, _ticks) = begin(pool(1), &store, limits);
     let mut mine = Vec::new();
     for _ in 0..4 {
         mine.push(opened(&w, "acct-a").await);
@@ -435,7 +453,7 @@ async fn openings_past_the_limits_are_refused_and_change_nothing() {
 #[tokio::test]
 async fn a_closed_session_leaves_its_character_away_and_held() {
     let store = SharedStore::default();
-    let (w, _t, _) = start_with(pool(1), Box::new(store.clone()), limits()).unwrap();
+    let (w, _t, _ticks) = begin(pool(1), &store, limits());
     let a = opened(&w, "acct-a").await;
     assert_eq!(ask(&w, a, attach(WALKER)).await.status, Status::Done);
     w.close(a).await;
@@ -450,7 +468,7 @@ async fn a_closed_session_leaves_its_character_away_and_held() {
 #[tokio::test]
 async fn swap_keeps_accounts_on_their_characters() {
     let store = SharedStore::default();
-    let (w, _t, _) = start_with(pool(1), Box::new(store.clone()), limits()).unwrap();
+    let (w, _t, _ticks) = begin(pool(1), &store, limits());
     let a = opened(&w, "acct-a").await;
     assert_eq!(ask(&w, a, attach(WREN)).await.status, Status::Done);
     assert!(w.swap(pool(1)).await.unwrap().is_empty());
@@ -467,4 +485,92 @@ async fn swap_keeps_accounts_on_their_characters() {
         "{}",
         text(&told)
     );
+}
+
+#[test]
+fn stopping_dates_each_played_character_away() {
+    let store = SharedStore::default();
+    let limits = Limits {
+        lease: Duration::from_secs(10),
+        ..limits()
+    };
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let (w, thread, ticks) = begin(pool(1), &store, limits);
+    rt.block_on(async {
+        let a = opened(&w, "acct-a").await;
+        let b = opened(&w, "acct-b").await;
+        assert_eq!(ask(&w, a, attach(WALKER)).await.status, Status::Done);
+        ticks.advance(Duration::from_secs(5));
+        assert_eq!(ask(&w, b, attach(WREN)).await.status, Status::Done);
+    });
+    // Walker's lease ran out at 10 s; Wren's runs until 15 s.
+    ticks.advance(Duration::from_secs(7));
+    drop(w);
+    thread.join().unwrap();
+    assert_eq!(hold(&store, WALKER).unwrap().away_since, Some(10));
+    assert_eq!(hold(&store, WREN).unwrap().away_since, Some(12));
+    assert_eq!(store.state.lock().unwrap().clock, 12);
+}
+
+#[tokio::test]
+async fn a_lapse_is_dated_through_a_change_of_scale() {
+    let store = SharedStore::default();
+    let limits = Limits {
+        lease: Duration::from_secs(10),
+        ..limits()
+    };
+    let (w, _t, ticks) = begin(pool(1000), &store, limits);
+    let a = opened(&w, "acct-a").await;
+    assert_eq!(ask(&w, a, attach(WALKER)).await.status, Status::Done);
+    // At 3 s, world time 3,000, the scale becomes 1.
+    ticks.advance(Duration::from_secs(3));
+    assert!(w.swap(pool(1)).await.unwrap().is_empty());
+    ticks.advance(Duration::from_secs(20));
+    let b = opened(&w, "acct-b").await;
+    assert_eq!(ask(&w, b, attach(WREN)).await.status, Status::Done);
+    // The lease ran out at 10 s: 3,000, then 7 more at the new scale.
+    assert_eq!(hold(&store, WALKER).unwrap().away_since, Some(3007));
+}
+
+#[tokio::test]
+async fn a_hold_on_a_removed_character_still_counts() {
+    let store = SharedStore::default();
+    let limits = Limits {
+        hold: 100,
+        ..limits()
+    };
+    let (w, _t, ticks) = begin(pool(1), &store, limits);
+    let a = opened(&w, "acct-a").await;
+    assert_eq!(ask(&w, a, attach(WREN)).await.status, Status::Done);
+    ticks.advance(Duration::from_secs(4));
+    // Wren leaves the world; it is dated away in the swap's own commit.
+    assert!(w.swap(world("x")).await.unwrap().is_empty());
+    assert_eq!(hold(&store, WREN).unwrap().away_since, Some(4));
+
+    // One at a time (D19): the account is told it holds a missing
+    // character, and may not take a second.
+    let refused = ask(&w, a, attach(WALKER)).await;
+    assert_eq!(refused.status, Status::Refused);
+    let said = text(&refused);
+    assert!(said.contains("no longer in the world"), "{said}");
+    assert!(said.contains(&format!("> {WREN}")), "{said}");
+    assert!(said.contains("No character is free"), "{said}");
+    assert!(!said.contains(&format!("{WALKER} (")), "{said}");
+
+    // Another account may take Walker meanwhile.
+    let b = opened(&w, "acct-b").await;
+    assert_eq!(ask(&w, b, attach(WALKER)).await.status, Status::Done);
+    assert_eq!(ask(&w, b, Request::Detach).await.status, Status::Done);
+
+    // The hold ends a "day" after Wren went away, with nothing to move.
+    ticks.advance(Duration::from_secs(200));
+    let c = opened(&w, "acct-c").await;
+    assert_eq!(
+        ask(&w, c, Request::Attach { character: None }).await.status,
+        Status::Refused
+    );
+    assert_eq!(hold(&store, WREN), None);
+    assert_eq!(ask(&w, a, attach(WALKER)).await.status, Status::Done);
 }
