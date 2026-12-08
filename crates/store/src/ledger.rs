@@ -19,6 +19,18 @@
 //! owner-only, and neither is ever written to a repository or a log; no
 //! error this module returns quotes a record's contents.
 //!
+//! *Kinds reserved for RFD 0023.* `genesis`, the first record of a scratch
+//! test instance's ledger (U2), and `account`, a project account's creation
+//! (U1), are not [`Record`] kinds here. A build without RFD 0023's code finds
+//! a ledger holding either not whole, so it stays shut (A6) and changes
+//! neither copy; tests pin this (`a_marked_ledger_does_not_open`, and
+//! `crates/downdelving/tests/marked.rs` through `serve`). The work that adds
+//! these kinds brings RFD 0023's replay rules with them. When `serve`'s
+//! configuration names no second copy it does not open the ledger, but it
+//! still checks a data directory's copy with [`check_unopened`], which
+//! changes nothing and refuses the same, so a marked ledger is never served
+//! (RFD 0023 J1).
+//!
 //! *Format.* One entry per line, a JSON object in exactly this form:
 //!
 //! ```text
@@ -432,6 +444,48 @@ impl Ledger {
 /// I18).
 pub fn open(primary: &Path, second: &Path) -> Result<Opened, LedgerError> {
     open_inner(primary, second, true)
+}
+
+/// Checks a data directory's copy that `serve` will not open, because no
+/// second copy is configured, and changes nothing: no lock, no mode, no
+/// mending. `Ok` if there is nothing at `primary`, or if it is a regular
+/// file whose every line is an entry this server knows, chained whole.
+/// Anything else is an error, after which the server must not start.
+///
+/// This is how a build without RFD 0023's code keeps a marked ledger (its
+/// `genesis` record, U2) from being served when `[ledger]` is unset (RFD
+/// 0023 J1): the marker is a kind this server does not know. It fails
+/// closed: a link, an unreadable file, an unknown kind or field, a gap, a
+/// bad checksum and a torn last line are all refused, the last although
+/// [`open`] would mend it, since nothing here may change the file.
+pub fn check_unopened(primary: &Path) -> Result<(), LedgerError> {
+    let shown = primary.display();
+    match fs::symlink_metadata(primary) {
+        Ok(m) if m.file_type().is_file() => {}
+        Ok(_) => {
+            return err(format!(
+                "{shown} is not a regular file, so it cannot be shown to be a ledger this server knows; the server stays shut"
+            ));
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => {
+            return err(format!(
+                "cannot inspect {shown}: {e}; the server stays shut"
+            ));
+        }
+    }
+    let text = fs::read(primary)
+        .map_err(|e| LedgerError(format!("cannot read {shown}: {e}; the server stays shut")))?;
+    if text.last().is_some_and(|&b| b != b'\n') {
+        return err(format!(
+            "{shown} ends in a torn line; the server stays shut"
+        ));
+    }
+    parse(&text).map(drop).map_err(|why| {
+        LedgerError(format!(
+            "the ledger at {shown}, which no `[ledger]` setting opens, is not whole: {why}; the server stays shut"
+        ))
+    })
 }
 
 /// [`open`] without the device check, for tests on one device.

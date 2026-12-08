@@ -692,3 +692,185 @@ fn debug_never_shows_a_record_s_contents() {
         assert!(!shown.contains(secret), "{shown}");
     }
 }
+
+// --- Kinds reserved for RFD 0023 --------------------------------------------
+
+/// The genesis record a scratch test instance's ledger would begin with (RFD
+/// 0023 U2), in the wire form planned for it. The instance id is made up.
+const GENESIS_RECORD: &str = r#"{"kind":"genesis","instance":"inst-abcdefghijklmnopqrstuvwxyz234567","test_instance":"project-sessions"}"#;
+
+/// A project account's creation record (RFD 0023 U1), in the form planned
+/// for it. The account id is made up.
+const ACCOUNT_RECORD: &str = r#"{"kind":"account","account":"acct-abcdefghijklmnopqrstuvwxyz234567","anchor":"local","for":"project-sessions","terms":"1"}"#;
+
+/// Lines for entries holding `records`, each a list of records' JSON as
+/// written, numbered from `seq` and chained by hand from `prev` exactly as
+/// [`checksum`] chains them. This builds a ledger holding a kind that
+/// [`Record`] cannot represent, so that the only thing wrong with it is the
+/// kind.
+fn chained_by_hand(prev: &str, seq: usize, records: &[&[&str]]) -> Vec<String> {
+    let mut prev = prev.to_string();
+    let mut out = Vec::new();
+    for (i, recs) in records.iter().enumerate() {
+        let seq = seq + i;
+        let body = format!(
+            r#"{{"seq":{seq},"time":{},"records":[{}]"#,
+            1_765_000_000 + seq,
+            recs.join(",")
+        );
+        let sum: String = Sha256::digest(format!("{prev}\n{body}}}").as_bytes())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        out.push(format!(r#"{body},"sum":"{sum}"}}"#));
+        prev = sum;
+    }
+    out
+}
+
+#[test]
+fn chaining_by_hand_matches_what_the_ledger_writes() {
+    // `chained_by_hand` must build exactly what `append` writes, or a marked
+    // ledger's refusal below could come from its form or chain, not its kind.
+    let d = dir("by-hand");
+    let mut opened = d.open().unwrap();
+    for seq in 0..2u64 {
+        opened
+            .ledger
+            .append(1_765_000_000 + seq, vec![binding(seq as u32)])
+            .unwrap();
+    }
+    drop(opened);
+    let json: Vec<String> = (0..2)
+        .map(|n| String::from_utf8(to_json(&binding(n))).unwrap())
+        .collect();
+    let by_hand = chained_by_hand(GENESIS, 0, &[&[json[0].as_str()], &[json[1].as_str()]]);
+    assert_eq!(by_hand, lines(&d.primary()));
+}
+
+#[test]
+fn a_marked_ledger_does_not_open() {
+    // RFD 0023 U2: a scratch test instance's ledger begins with a genesis
+    // record, and its project accounts follow (U1). This server knows
+    // neither kind, so such a ledger is not whole and keeps it shut (A6).
+    // If a later change makes `Record` accept either kind, this test fails,
+    // and that change must bring RFD 0023's replay rules with it.
+    for record in [GENESIS_RECORD, ACCOUNT_RECORD] {
+        assert!(
+            serde_json::from_str::<Record>(record).is_err(),
+            "a record kind this server knows: {record}"
+        );
+    }
+    let ledger = chained_by_hand(
+        GENESIS,
+        0,
+        &[&[GENESIS_RECORD], &[ACCOUNT_RECORD, ACCOUNT_RECORD]],
+    );
+    let d = dir("marked");
+    write_lines(&d.primary(), &ledger);
+    write_lines(&d.second(), &ledger);
+    let before = [
+        fs::read(d.primary()).unwrap(),
+        fs::read(d.second()).unwrap(),
+    ];
+    let err = d.open().err().expect("a marked ledger must not open");
+    // Refused for its first entry's kind: not for its form or its chain.
+    assert!(
+        err.0
+            .contains("line 1 is not a ledger entry this server knows"),
+        "{err}"
+    );
+    assert!(err.0.contains("stays shut"), "{err}");
+    for value in ["inst-", "acct-", "project-sessions"] {
+        assert!(!err.0.contains(value), "{err}");
+    }
+    // Left as it was found.
+    assert_eq!(
+        [
+            fs::read(d.primary()).unwrap(),
+            fs::read(d.second()).unwrap()
+        ],
+        before
+    );
+}
+
+#[test]
+fn a_project_account_in_an_unmarked_ledger_does_not_open() {
+    // An `account` record after an ordinary entry is refused too, at its
+    // own line.
+    let d = dir("account-later");
+    let first = written(&d, 1).remove(0);
+    let mut ls = lines(&d.primary());
+    ls.extend(chained_by_hand(&first.sum, 1, &[&[ACCOUNT_RECORD]]));
+    write_lines(&d.primary(), &ls);
+    write_lines(&d.second(), &ls);
+    let err = d.open().err().expect("an account record must not open");
+    assert!(
+        err.0
+            .contains("line 2 is not a ledger entry this server knows"),
+        "{err}"
+    );
+}
+
+// --- A ledger `serve` does not open (RFD 0023 J1) ---------------------------
+
+#[test]
+fn an_unopened_ledger_is_checked_and_left_alone() {
+    let d = dir("unopened");
+    // Nothing there: nothing to refuse.
+    assert_eq!(check_unopened(&d.primary()), Ok(()));
+    // A whole ledger of known kinds passes, unchanged and unlocked.
+    written(&d, 2);
+    let before = fs::read(d.primary()).unwrap();
+    assert_eq!(check_unopened(&d.primary()), Ok(()));
+    assert_eq!(fs::read(d.primary()).unwrap(), before);
+    drop(d.open().unwrap());
+}
+
+#[test]
+fn an_unopened_ledger_that_is_marked_or_not_whole_is_refused() {
+    let marked = chained_by_hand(GENESIS, 0, &[&[GENESIS_RECORD]]);
+    let d = dir("unopened-bad");
+    let ordinary = {
+        written(&d, 2);
+        lines(&d.primary())
+    };
+    let torn = format!("{}\n{}", ordinary[0], &ordinary[1][..20]);
+    let gap = format!("{}\n", ordinary[1]);
+    let cases: [(&str, Vec<u8>, &str); 5] = [
+        (
+            "marked",
+            format!("{}\n", marked[0]).into_bytes(),
+            "line 1 is not a ledger entry this server knows",
+        ),
+        (
+            "garbage",
+            b"not json\n".to_vec(),
+            "line 1 is not a ledger entry",
+        ),
+        ("torn", torn.into_bytes(), "torn line"),
+        ("gap", gap.into_bytes(), "a gap"),
+        (
+            "binary",
+            vec![0xff, 0xfe, b'\n'],
+            "line 1 is not a ledger entry",
+        ),
+    ];
+    for (what, bytes, why) in cases {
+        fs::write(d.primary(), &bytes).unwrap();
+        let err = check_unopened(&d.primary())
+            .err()
+            .unwrap_or_else(|| panic!("{what} must be refused"));
+        assert!(err.0.contains(why), "{what}: {err}");
+        assert!(err.0.contains("stays shut"), "{what}: {err}");
+        assert!(!err.0.contains("inst-"), "{what}: {err}");
+        assert_eq!(fs::read(d.primary()).unwrap(), bytes, "{what}");
+    }
+    // A link, even to a whole ledger, and a directory.
+    fs::remove_file(d.primary()).unwrap();
+    std::os::unix::fs::symlink(d.second(), d.primary()).unwrap();
+    assert!(check_unopened(&d.primary()).is_err());
+    fs::remove_file(d.primary()).unwrap();
+    fs::create_dir(d.primary()).unwrap();
+    assert!(check_unopened(&d.primary()).is_err());
+}

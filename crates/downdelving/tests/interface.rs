@@ -19,12 +19,12 @@ mod common;
 
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+use std::os::unix::fs::{PermissionsExt, symlink};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use common::{Scratch, Server, wait_exit};
+use common::{Scratch, Second, Server, wait_exit};
 use downdelving_store::passes::pass_hash;
 use serde_json::{Value, json};
 
@@ -41,44 +41,6 @@ fn now() -> u64 {
 
 fn pass(n: u32) -> String {
     format!("ddpass1_{n:052}")
-}
-
-/// A fresh directory on a device other than the scratch directory's, or
-/// `None` (see the module's documentation).
-fn second_device(tag: &str) -> Option<PathBuf> {
-    let base = std::env::var_os("DD_TEST_SECOND_DEVICE")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/dev/shm"));
-    let here = fs::metadata(std::env::temp_dir()).ok()?.dev();
-    if fs::metadata(&base).ok()?.dev() == here {
-        return None;
-    }
-    let dir = base.join(format!("dd-second-{tag}-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).ok()?;
-    Some(dir)
-}
-
-macro_rules! second_device_or_skip {
-    ($tag:expr) => {
-        match second_device($tag) {
-            Some(d) => Second(d),
-            None => {
-                eprintln!(
-                    "skipped: no directory on a second device (set DD_TEST_SECOND_DEVICE, or run on Linux with /dev/shm)"
-                );
-                return;
-            }
-        }
-    };
-}
-
-struct Second(PathBuf);
-
-impl Drop for Second {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
 }
 
 /// Writes `text` as the configuration file in the scratch root.
