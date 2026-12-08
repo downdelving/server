@@ -736,3 +736,179 @@ fn delete_refuses_links_a_forged_id_and_a_running_server_removing_nothing() {
     assert!(!t.instance().exists() && !own.exists());
     assert!(victim.join("ledger").exists());
 }
+
+#[test]
+fn delete_refuses_an_instance_holding_anything_but_data_and_pass() {
+    // The review of #49, blocking: `--instance` naming a directory that
+    // holds a test instance's `data` beside other work never empties it.
+    let t = setup_or_skip!("pp-del-stray");
+    ok(&t.create());
+    fs::write(t.instance().join("README"), b"keep").unwrap();
+    fs::create_dir(t.instance().join("precious")).unwrap();
+    fs::write(t.instance().join("precious/notes"), b"keep").unwrap();
+    let before = (tree(&t.s.root), tree(&t.second.0));
+    refused(&t.delete(), "something other than `data` and `pass`");
+    assert_eq!((tree(&t.s.root), tree(&t.second.0)), before);
+    fs::remove_file(t.instance().join("README")).unwrap();
+    refused(&t.delete(), "something other than `data` and `pass`");
+    fs::remove_dir_all(t.instance().join("precious")).unwrap();
+    ok(&t.delete());
+}
+
+#[test]
+fn a_served_world_s_ledger_is_refused_by_every_mode() {
+    // Entry 0 a binding, as a served world's ledger may begin (K5, J1),
+    // in the server's form with its checksum, and the fake DID the tree
+    // keeps for showing a DID refused.
+    use downdelving_store::ledger::{Entry, GENESIS, Record, checksum};
+    let t = setup_or_skip!("pp-served");
+    ok(&t.create());
+    let records = vec![Record::Binding {
+        account: "acct-abcdefghijklmnopqrstuvwxyz234567".into(),
+        did: "did:plc:abcdefghijklmnopqrstuvwx".into(),
+    }];
+    let time = now();
+    let entry = Entry {
+        seq: 0,
+        time,
+        sum: checksum(GENESIS, 0, time, &records),
+        records,
+    };
+    let line = format!("{}\n", serde_json::to_string(&entry).unwrap());
+    fs::write(t.data().join("ledger"), &line).unwrap();
+    let before = (tree(&t.s.root), tree(&t.second.0));
+    for out in [t.mode("issue", "a"), t.mode("withdraw", "a"), t.delete()] {
+        refused(&out, "is not a test instance's genesis record");
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert!(!said.contains("did:plc:"), "{said}");
+        assert_eq!((tree(&t.s.root), tree(&t.second.0)), before);
+    }
+}
+
+#[test]
+fn create_takes_no_pass_hash_or_did_and_makes_nothing() {
+    let t = setup_or_skip!("pp-create-args");
+    let inst = t.instance();
+    let profile = t.profile();
+    let world = t.s.world();
+    for extra in [
+        &["--did", "did:plc:abcdefghijklmnopqrstuvwx"][..],
+        &["--pass", "ddpass1_aaaa"],
+        &["--hash", "0123456789abcdef"],
+        &["--label", "ddpass1_aaaa"],
+    ] {
+        let mut args = vec![
+            "create",
+            "--instance",
+            inst.to_str().unwrap(),
+            "--profile",
+            profile.to_str().unwrap(),
+            "--world",
+            world.to_str().unwrap(),
+            "--server",
+            bin(),
+        ];
+        args.extend_from_slice(extra);
+        let out = t.run(&args);
+        assert!(!out.status.success());
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!err.contains(extra[1]), "{err}");
+        assert!(!inst.exists());
+        assert_eq!(fs::read_dir(&t.second.0).unwrap().count(), 0);
+    }
+    // A mistaken `--label` on the other modes is not echoed either.
+    ok(&t.create());
+    for mode in ["issue", "withdraw"] {
+        let out = t.mode(mode, "ddpass1_secretsecret");
+        refused(&out, "the label is not");
+        assert!(!String::from_utf8_lossy(&out.stderr).contains("secretsecret"));
+    }
+}
+
+#[test]
+fn a_rotation_that_cannot_declare_its_pass_keeps_the_old_one() {
+    // The review of #49: the new pass takes the old one's place only once
+    // its declaration is written.
+    let t = setup_or_skip!("pp-rotate-fail");
+    ok(&t.create());
+    let before = tree(&t.instance());
+    let old = t.pass("a").unwrap();
+    // The data directory unwritable: the declaration cannot be written.
+    fs::set_permissions(t.data(), fs::Permissions::from_mode(0o500)).unwrap();
+    let out = t.mode("issue", "a");
+    fs::set_permissions(t.data(), fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(!out.status.success());
+    assert_eq!(t.pass("a").unwrap(), old);
+    assert_eq!(tree(&t.instance()), before);
+    ok(&t.mode("issue", "a"));
+    assert_ne!(t.pass("a").unwrap(), old);
+}
+
+#[test]
+fn delete_checks_everything_before_removing_anything() {
+    let t = setup_or_skip!("pp-del-check");
+    ok(&t.create());
+    let g = t.genesis();
+    let both = |t: &Setup| (tree(&t.s.root), tree(&t.second.0));
+    // A directory under the instance it cannot read: refused, and the
+    // second copy is still there (the review of #49).
+    let sub = t.pass_dir().join("sub");
+    fs::create_dir(&sub).unwrap();
+    fs::set_permissions(&sub, fs::Permissions::from_mode(0o000)).unwrap();
+    let before = both(&t);
+    let out = t.delete();
+    fs::set_permissions(&sub, fs::Permissions::from_mode(0o700)).unwrap();
+    refused(&out, "cannot be read");
+    assert_eq!(both(&t), before);
+    assert!(t.second.0.join(&g).join("ledger").exists());
+    fs::remove_dir(&sub).unwrap();
+    // A profile whose root is not the instance's: refused, not an orphaned
+    // second copy and a success.
+    let elsewhere = Second(t.second.0.with_file_name(format!(
+        "{}-elsewhere",
+        t.second.0.file_name().unwrap().to_string_lossy()
+    )));
+    fs::create_dir(&elsewhere.0).unwrap();
+    let profile = fs::read_to_string(t.profile()).unwrap();
+    fs::write(
+        t.profile(),
+        profile.replace(
+            &t.second.0.display().to_string(),
+            &elsewhere.0.display().to_string(),
+        ),
+    )
+    .unwrap();
+    let before = both(&t);
+    refused(&t.delete(), "--second-copy-gone");
+    assert_eq!(both(&t), before);
+    // A root on the data directory's device is not the instance's either.
+    let same = t.s.root.join("same-device-root");
+    fs::create_dir(&same).unwrap();
+    fs::write(
+        t.profile(),
+        profile.replace(
+            &t.second.0.display().to_string(),
+            &same.display().to_string(),
+        ),
+    )
+    .unwrap();
+    refused(&t.delete(), "P32");
+    fs::remove_dir(&same).unwrap();
+    // The right profile deletes; and a delete whose second copy is already
+    // gone finishes only when told so.
+    fs::write(t.profile(), &profile).unwrap();
+    fs::remove_file(t.second.0.join(&g).join("ledger")).unwrap();
+    fs::remove_dir(t.second.0.join(&g)).unwrap();
+    refused(&t.delete(), "--second-copy-gone");
+    assert!(t.instance().exists());
+    let out = t.run(&[
+        "delete",
+        "--instance",
+        t.instance().to_str().unwrap(),
+        "--profile",
+        t.profile().to_str().unwrap(),
+        "--second-copy-gone",
+    ]);
+    ok(&out);
+    assert!(!t.instance().exists());
+}

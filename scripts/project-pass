@@ -26,7 +26,8 @@ Usage:
                                   [--label a --label b] [--hours 24]
     scripts/project-pass issue    --instance <dir> --label <label> [--hours 24]
     scripts/project-pass withdraw --instance <dir> --label <label>
-    scripts/project-pass delete   --instance <dir> --profile <file>
+    scripts/project-pass delete   --instance <dir> --profile <file> \\
+                                  [--second-copy-gone]
 
 *create* makes a new instance in the two phases controller's ruling 4
 names. The genesis is written at a first start, and a pass must name it,
@@ -48,7 +49,10 @@ so:
 
 *issue* rotates one account's pass (U4: "Running U3 again and restarting
 rotates"): a new pass in its file, and its hash in the instance's own file
-in place of the old one. *withdraw* removes the account's declaration
+in place of the old one. The new pass is written whole under a temporary
+name, the declaration is written, and only then does the pass take the old
+one's place, so a rotation that fails leaves the old pass and its
+declaration as they were. *withdraw* removes the account's declaration
 (ruling 10: "Removing the hash"); the server revokes the pass at its next
 start (U4), and the pass file is left, to go with the instance. The server
 reads the instance's own file once, at start, so neither takes effect
@@ -69,7 +73,11 @@ directory on the second device, and nothing else there (ruling 9):
    `<instance>/data/ledger`, whose form and checksum it checks as the
    server writes them, and never from an argument or a directory's name.
    The id must be `inst-` and 32 base32 characters.
-3. It refuses if a server holds either ledger copy (the server locks
+3. It refuses if `<instance>` holds anything but `data` and `pass`; if
+   the root is on the data directory's device; if `<root>/<id>` is
+   missing, unless `--second-copy-gone` says it was already removed (by a
+   delete stopped part way); if a directory under `<instance>` cannot be
+   read; if a server holds either ledger copy (the server locks
    both while it holds the ledger) or answers at a door, if `<root>/<id>` holds anything but `ledger`, or if that copy
    begins with anything but the same genesis.
 4. Then it removes `<root>/<id>/ledger` and `<root>/<id>`, through the
@@ -228,13 +236,15 @@ def sync_dir(path):
         os.close(fd)
 
 
-def write_new(dir_path, final, data):
+def write_new(dir_path, final, data, before_rename=None):
     """Writes `data` to `dir_path/final`: a new file beside it, opened
     O_CREAT|O_EXCL|O_WRONLY|O_NOFOLLOW with mode 0600 (the umask is 077),
     synced, then renamed over `final` and the directory synced. Something
     at `final` other than a regular file is refused first. The temporary
     name is random, so a link planted at a guessed name is never opened;
-    a failure removes the temporary file."""
+    a failure removes the temporary file. `before_rename`, if given, runs
+    once the new file is whole and before it takes `final`'s place; if it
+    fails, `final` is left as it was."""
     target = os.path.join(dir_path, final)
     st = lstat_or_none(target)
     if st is not None and not stat.S_ISREG(st.st_mode):
@@ -250,6 +260,8 @@ def write_new(dir_path, final, data):
             full_sync(fd)
         finally:
             os.close(fd)
+        if before_rename is not None:
+            before_rename()
         os.rename(tmp, target)
     except BaseException:
         try:
@@ -432,9 +444,23 @@ def not_after(hours):
     return int(time.time()) + hours * 3600
 
 
-def make_pass(inst, label):
+def check_label(label):
+    """Refuses a label not in its form, without quoting it: a value given
+    by mistake, a pass above all, is not echoed (the review of #49)."""
+    if not LABEL.fullmatch(label):
+        raise Refused(
+            "the label is not one to sixteen lowercase letters and digits, "
+            "starting with a letter"
+        )
+
+
+def make_pass(inst, label, declare=None):
     """Makes a new pass for `label` into `<instance>/pass/<label>.pass`,
-    and returns its SHA-256 in lowercase hex. The pass is held in one
+    and returns its SHA-256 in lowercase hex. If `declare` is given, it is
+    called with the hash once the new pass is whole in its temporary file,
+    and the pass takes the old one's place only if it succeeds: a rotation
+    that cannot write its declaration leaves the old pass, and the old
+    declaration, as they were (the review of #49). The pass is held in one
     bytearray, zeroed after the write. No exception raised here carries
     it."""
     inst.checked_pass_dir()
@@ -445,8 +471,9 @@ def make_pass(inst, label):
             raise Refused("the pass was not 52 base32 characters")
         digest = hashlib.sha256(buf).hexdigest()
         buf += b"\n"
+        then = None if declare is None else (lambda: declare(digest))
         try:
-            write_new(inst.pass_dir, f"{label}.pass", buf)
+            write_new(inst.pass_dir, f"{label}.pass", buf, then)
         except Refused:
             raise
         except OSError as e:
@@ -536,8 +563,7 @@ def create(args):
     if not 1 <= len(labels) <= 2 or len(set(labels)) != len(labels):
         raise Refused("give one or two distinct labels (U1)")
     for label in labels:
-        if not LABEL.fullmatch(label):
-            raise Refused("a label is one to sixteen lowercase letters and digits, starting with a letter")
+        check_label(label)
     expires = not_after(args.hours)
     inst = Instance(args.instance)
     if lstat_or_none(inst.path) is not None:
@@ -578,6 +604,7 @@ def create(args):
 
 
 def issue(args):
+    check_label(args.label)
     inst = Instance(args.instance)
     inst.take()
     try:
@@ -590,8 +617,12 @@ def issue(args):
         if args.label not in accounts:
             raise Refused(f"no account labelled {args.label} is declared in {inst.own_file}")
         expires = not_after(args.hours)
-        passes[args.label] = (make_pass(inst, args.label), genesis, expires)
-        write_own_file(inst, accounts, passes)
+
+        def declare(digest):
+            passes[args.label] = (digest, genesis, expires)
+            write_own_file(inst, accounts, passes)
+
+        make_pass(inst, args.label, declare)
     finally:
         inst.release()
     print(
@@ -602,6 +633,7 @@ def issue(args):
 
 
 def withdraw(args):
+    check_label(args.label)
     inst = Instance(args.instance)
     inst.take()
     try:
@@ -656,7 +688,12 @@ def not_held(fd, what):
 def no_links_under(top):
     """Refuses a link anywhere under `top`, or anything not owned by this
     user, before anything is removed."""
-    for dirpath, dirnames, filenames in os.walk(top, followlinks=False):
+    def unreadable(e):
+        raise Refused(
+            f"{e.filename} cannot be read, so it cannot be checked; nothing was removed"
+        )
+
+    for dirpath, dirnames, filenames in os.walk(top, onerror=unreadable, followlinks=False):
         for name in dirnames + filenames:
             path = os.path.join(dirpath, name)
             st = os.lstat(path)
@@ -677,6 +714,15 @@ def delete(args):
         # 1. Every step checked, without following a link, before anything
         #    is removed. The id comes from the instance's own genesis only.
         inst.checked_data()
+        # Only what `create` makes: a directory that holds a test
+        # instance's `data` beside other work is not an instance, and is
+        # never emptied (the review of #49; as `<root>/<id>` below).
+        stray = sorted(set(os.listdir(inst.path)) - {DATA, PASS_DIR})
+        if stray:
+            raise Refused(
+                f"{inst.path} holds something other than `{DATA}` and `{PASS_DIR}`, "
+                "so it is not an instance this script made; nothing was removed"
+            )
         ledger_path = os.path.join(inst.data, LEDGER)
         instance, first_line = read_genesis(ledger_path)
         if not INSTANCE_ID.fullmatch(instance):
@@ -695,6 +741,12 @@ def delete(args):
                 raise Refused(f"a server is listening at {sock}; stop it first")
 
         real_dir(root, "the second copies' root", private=False)
+        if os.stat(root).st_dev == os.stat(inst.data).st_dev:
+            raise Refused(
+                f"the second copies' root {root} is on the data directory's device, "
+                "so it is not the profile this instance was made with (RFD 0006 P32); "
+                "nothing was removed"
+            )
         root_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         held.append(root_fd)
         own_fd = None
@@ -703,6 +755,14 @@ def delete(args):
             own_fd = os.open(instance, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=root_fd)
             held.append(own_fd)
         except FileNotFoundError:
+            # Most likely a profile other than the instance's, which would
+            # leave its second copy behind (ruling 9; the review of #49).
+            if not args.second_copy_gone:
+                raise Refused(
+                    f"{own_path} does not exist: is --profile the one this instance was "
+                    "made with? Nothing was removed. If its second copy is already gone "
+                    "(a delete stopped part way), run again with --second-copy-gone"
+                ) from None
             print(f"{own_path} does not exist; only the instance is removed", file=sys.stderr)
         except OSError as e:
             if e.errno in (errno.ELOOP, errno.ENOTDIR):
@@ -820,6 +880,11 @@ def main():
     p = mode("delete", "delete the instance and its second copy's own directory")
     p.add_argument("--instance", required=True)
     p.add_argument("--profile", required=True)
+    p.add_argument(
+        "--second-copy-gone",
+        action="store_true",
+        help="delete the instance even though <root>/<id> no longer exists",
+    )
     p.set_defaults(run=delete)
 
     args = parser.parse_args()
