@@ -728,6 +728,7 @@ async fn a_found_pass_is_told_at_the_accounts_next_opening() {
     // An opening that never asks anything loses nothing of it.
     let dropped = opened_untold(&w, "acct-a").await;
     w.close(dropped).await;
+    ask(&w, before, Request::Wait { timeout: 0 }).await;
     assert_eq!(found(&store).get("acct-a"), Some(&1));
 
     // Kept across a restart: it is live state in the store.
@@ -740,6 +741,7 @@ async fn a_found_pass_is_told_at_the_accounts_next_opening() {
     w.pass_found("acct-a").await.unwrap();
     let told = ask(&w, first, Request::Wait { timeout: 0 }).await;
     assert!(has_found(&told));
+    ask(&w, first, Request::Wait { timeout: 0 }).await;
     let shown = notices(&told);
     assert!(
         shown.starts_with("server out: A pass of this account"),
@@ -750,6 +752,9 @@ async fn a_found_pass_is_told_at_the_accounts_next_opening() {
     // The next opening has it, and once it has it, it is gone.
     let second = opened_untold(&w, "acct-a").await;
     assert!(has_found(&ask(&w, second, Request::Look).await));
+    // The acknowledgement that clears it is sent as the request returns,
+    // and the loop takes it up before anything sent after it.
+    ask(&w, second, Request::Wait { timeout: 0 }).await;
     assert_eq!(found(&store).get("acct-a"), None);
     let third = opened_untold(&w, "acct-a").await;
     assert!(!has_found(
