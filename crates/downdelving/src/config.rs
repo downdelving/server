@@ -556,6 +556,40 @@ mod tests {
         assert_eq!(on.porter, None);
     }
 
+    /// The `[table] key = true` that a setting `doors` prints names, as
+    /// TOML (RFD 0011 Z5; RFD 0022 S2).
+    fn printed_setting_as_toml(setting: &str) -> String {
+        let (named, rest) = setting
+            .split_once(", ")
+            .expect("a printed setting names `[table] key = true`, then where it is read");
+        assert_eq!(rest, "in the configuration read at start", "{setting}");
+        let (table, key) = named
+            .strip_prefix('[')
+            .and_then(|s| s.split_once("] "))
+            .expect("a printed setting starts with `[table] `");
+        format!("[{table}]\n{key}\n")
+    }
+
+    /// What `doors` prints as a door's or an interface's `setting` is a key
+    /// this parser reads, and turns that door or interface on: a renamed key
+    /// would otherwise leave `doors` printing a setting that does not exist.
+    #[test]
+    fn the_settings_doors_prints_are_the_ones_this_parser_reads() {
+        let base = "[ledger]\nsecond = \"/s/ledger\"\n[policy]\nfile = \"/p/policy\"\n";
+        let porter_terms = "[porter]\nterms = \"1\"\n";
+
+        let mcp = printed_setting_as_toml(crate::doors::MCP_SETTING);
+        assert_eq!(mcp, "[mcp]\ndoor = true\n");
+        assert_eq!(parse(&format!("{base}{porter_terms}")).unwrap().mcp, None);
+        let on = parse(&format!("{base}{porter_terms}{mcp}")).unwrap();
+        assert_eq!(on.mcp, Some(Mcp { terms: "1".into() }));
+
+        let porter = printed_setting_as_toml(crate::doors::PORTER_INTERFACE.setting);
+        assert_eq!(porter, "[porter]\ninterface = true\n");
+        let on = parse(&format!("{base}{porter}terms = \"1\"\n")).unwrap();
+        assert_eq!(on.porter, Some(Porter { terms: "1".into() }));
+    }
+
     #[test]
     fn the_front_door_needs_the_ledger_the_terms_version_and_the_policy() {
         for (drop, says) in [
