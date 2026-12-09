@@ -10,18 +10,27 @@
 # by label, and each pass's hash, genesis and `not_after`) is in the
 # instance's own file, `<instance>/data/test-instance.toml`, which the
 # script writes and which may set nothing this file sets (controller's
-# ruling 2). This file holds no `[test_instance]`, and the server refuses
-# one here.
+# ruling 2). Of `[test_instance]` this file holds only `profile` below; the
+# server refuses an instance's accounts or passes here.
 #
 # What it turns on: the MCP front door, and nothing else. The porter's
 # interface stays off (RFD 0012 W2; RFD 0019 M11; RFD 0023 J5), and on a
 # test instance the server refuses it even if this file turned it on. No
 # allowlist is configured, and none may be placed in the data directory
-# (J5). A relative path here is taken from this file's own directory
-# (`crate::config::read`).
+# (J5). A relative path here is taken from this file's own directory,
+# links resolved, so a link to this file elsewhere still reads the policy
+# beside it here (`crate::config::read`).
 #
-# Plain `serve` never serves an instance made with this file: it refuses
-# a marked ledger, a marked store and a declared account (U2, J1).
+# Plain `serve` never starts with this file at all (`[test_instance]
+# profile` below), and never serves an instance made with it: it refuses a
+# marked ledger, a marked store and a declared account (U2, J1).
+
+[test_instance]
+# This file is a scratch-instance profile (RFD 0023 U8; J1). Plain `serve`
+# refuses it outright, before it reads, makes or binds anything, so this
+# profile can never start the front door on an ordinary data directory;
+# only `serve --test-instance` starts with it. Do not remove it.
+profile = true
 
 [ledger]
 # The root of every scratch instance's ledger second copy (RFD 0006 P32;

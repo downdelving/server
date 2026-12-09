@@ -34,11 +34,21 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use common::{Client, Scratch, Second, Server, bin, second_device, wait_exit, wait_for};
 use downdelving_store::passes::pass_hash;
 use serde_json::{Value, json};
+
+/// The reviewed profile's mark as a scratch-instance profile.
+const PROFILE_MARK: &str = "\n[test_instance]\n";
+
+/// Why plain `serve` refuses the profile (`test_instance::PROFILE_PLAIN`).
+const PROFILE_PLAIN: &str = "is a scratch-instance profile (`[test_instance] profile = true`, RFD 0023 U8), and plain `serve` never starts with one";
+
+/// How far ahead the expiring pass's `not_after` is set: room for a debug
+/// build's start, `connect` and a call on a slow runner.
+const EXPIRY_MARGIN: u64 = 20;
 
 /// What the reviewed profile names as the second copies' root (O3).
 const LEFFORD_ROOT: &str = "second = \"/Volumes/dd-agent-ledger\"\n";
@@ -114,6 +124,10 @@ impl Instance {
     }
 
     fn spawn(&self, test_instance: bool) -> Child {
+        self.spawn_with(&self.profile, test_instance)
+    }
+
+    fn spawn_with(&self, profile: &Path, test_instance: bool) -> Child {
         let log = fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -126,7 +140,7 @@ impl Instance {
             .arg("--data")
             .arg(self.data())
             .arg("--config")
-            .arg(&self.profile);
+            .arg(profile);
         if test_instance {
             cmd.arg("--test-instance");
         }
@@ -190,7 +204,9 @@ fn stop(mut server: Server) {
 
 /// A request through `connect`, sent again a moment later if it was past
 /// the door's rate (W22); the whole reply.
+/// It gives up, failing, after [`RATE_DEADLINE`].
 fn ask(c: &mut Client, method: &str, params: Value) -> Value {
+    let deadline = Instant::now() + RATE_DEADLINE;
     loop {
         let r = c.request(method, params.clone());
         let past_rate = r["error"]["message"]
@@ -199,7 +215,28 @@ fn ask(c: &mut Client, method: &str, params: Value) -> Value {
         if !past_rate {
             return r;
         }
+        assert!(
+            Instant::now() < deadline,
+            "the door kept refusing {method} as past its rate"
+        );
         std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
+/// How long [`ask`] retries a request the door finds past its rate.
+const RATE_DEADLINE: Duration = Duration::from_secs(30);
+
+/// `text`, which a session was told by a `wait`, holds only what the world
+/// shows (`world in:` lines and their continuations): nothing the server
+/// addressed to a session, such as another session's replies or refusals
+/// (U1; 0012 F1, W16).
+#[track_caller]
+fn only_the_world(text: &str) {
+    for line in text.lines() {
+        assert!(
+            line.starts_with("world in: ") || line.starts_with(".."),
+            "a line not from the world in a wait: {text}"
+        );
     }
 }
 
@@ -235,9 +272,11 @@ fn error(r: &Value) -> String {
 /// A connect whose pass the door refuses: its first request is answered
 /// with the door's refusal.
 #[track_caller]
-fn refused_at_the_door(c: &mut Client) {
+fn refused_at_the_door(c: &mut Client) -> String {
     let r = c.request("initialize", json!({}));
-    assert!(error(&r).starts_with("The door refused the pass in"), "{r}");
+    let said = error(&r);
+    assert!(said.starts_with("The door refused the pass in"), "{r}");
+    said
 }
 
 /// Every file under `dir`, by path relative to it, with its bytes. Sockets
@@ -265,6 +304,31 @@ fn tree(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
     out
 }
 
+/// Copies the profile into `<dir>/deploy/`, as reviewed but for the second
+/// copies' root, which becomes `root`, and its policy beside it byte for
+/// byte. Returns the copy's path.
+fn profile_copy(dir: &Path, root: &Path) -> PathBuf {
+    let reviewed = fs::read_to_string(repo().join("deploy/scratch-agent.toml")).unwrap();
+    assert_eq!(reviewed.matches(LEFFORD_ROOT).count(), 1, "{reviewed}");
+    let ours = reviewed.replace(LEFFORD_ROOT, &format!("second = \"{}\"\n", root.display()));
+    let changed: Vec<_> = reviewed
+        .lines()
+        .zip(ours.lines())
+        .filter(|(a, b)| a != b)
+        .collect();
+    assert_eq!(changed.len(), 1);
+    let deploy = dir.join("deploy");
+    fs::create_dir_all(&deploy).unwrap();
+    let profile = deploy.join("scratch-agent.toml");
+    fs::write(&profile, ours).unwrap();
+    fs::copy(
+        repo().join("deploy/scratch-agent.policy"),
+        deploy.join("scratch-agent.policy"),
+    )
+    .unwrap();
+    profile
+}
+
 /// Makes the instance: the profile's copy, a world with a second pooled
 /// character, and `project-pass create` with accounts `a` and `b`.
 fn make(tag: &str) -> Option<Instance> {
@@ -276,28 +340,7 @@ fn make(tag: &str) -> Option<Instance> {
         "+++\nname = \"Wren\"\n+++\n\nA second test character.\n",
     )
     .unwrap();
-    // The profile as reviewed, but for the second copies' root.
-    let reviewed = fs::read_to_string(repo().join("deploy/scratch-agent.toml")).unwrap();
-    assert_eq!(reviewed.matches(LEFFORD_ROOT).count(), 1, "{reviewed}");
-    let ours = reviewed.replace(
-        LEFFORD_ROOT,
-        &format!("second = \"{}\"\n", second.0.display()),
-    );
-    let changed: Vec<_> = reviewed
-        .lines()
-        .zip(ours.lines())
-        .filter(|(a, b)| a != b)
-        .collect();
-    assert_eq!(changed.len(), 1);
-    let deploy = s.root.join("deploy");
-    fs::create_dir(&deploy).unwrap();
-    let profile = deploy.join("scratch-agent.toml");
-    fs::write(&profile, ours).unwrap();
-    fs::copy(
-        repo().join("deploy/scratch-agent.policy"),
-        deploy.join("scratch-agent.policy"),
-    )
-    .unwrap();
+    let profile = profile_copy(&s.root, &second.0);
     let inst = Instance { s, second, profile };
     inst.script(&[
         "create",
@@ -323,17 +366,32 @@ fn a_scratch_instance_through_the_front_door_with_two_project_accounts() {
     let (acct_a, acct_b) = (accounts["a"].clone(), accounts["b"].clone());
     let mut passes = vec![t.pass("a"), t.pass("b")];
 
-    // --- Plain `serve` refuses the instance, and changes nothing (U2, J1).
-    let before = (tree(&t.path()), tree(&t.second.0));
-    let mut child = t.spawn(false);
-    assert!(!wait_exit(&mut child));
-    assert!(
-        t.server_log().contains("plain `serve` never"),
-        "{}",
-        t.server_log()
-    );
-    assert!(!t.front().exists());
-    assert_eq!((tree(&t.path()), tree(&t.second.0)), before);
+    // --- Plain `serve` refuses the instance, and changes nothing (U2, J1):
+    // with the profile, because it is a profile; and with a copy of the
+    // profile that has lost its mark, because accounts are declared.
+    let unmarked = t.s.root.join("deploy/unmarked.toml");
+    let text = fs::read_to_string(&t.profile).unwrap();
+    assert_eq!(text.matches(PROFILE_MARK).count(), 1);
+    assert_eq!(text.matches("\nprofile = true\n").count(), 1);
+    fs::write(
+        &unmarked,
+        text.replace(PROFILE_MARK, "\n")
+            .replace("\nprofile = true\n", "\n"),
+    )
+    .unwrap();
+    for (profile, why) in [
+        (&t.profile, PROFILE_PLAIN),
+        (&unmarked, "plain `serve` never starts with one declared"),
+    ] {
+        let before = (tree(&t.path()), tree(&t.second.0));
+        let from = t.server_log().len();
+        let mut child = t.spawn_with(profile, false);
+        assert!(!wait_exit(&mut child));
+        let log = t.server_log()[from..].to_string();
+        assert!(log.contains(why), "{log}");
+        assert!(!t.front().exists());
+        assert_eq!((tree(&t.path()), tree(&t.second.0)), before);
+    }
 
     // --- The profile turns on the front door and nothing else (U8; J5).
     let server = t.serve();
@@ -344,10 +402,26 @@ fn a_scratch_instance_through_the_front_door_with_two_project_accounts() {
     // --- Each account opens, and is told its opening with its first call.
     let mut a = t.connect(&t.pass_file("a"), "a.err");
     let mut b = t.connect(&t.pass_file("b"), "b.err");
+    // Everything either session is told: replies, refusals and waits.
     let mut said: Vec<String> = Vec::new();
     for c in [&mut a, &mut b] {
-        c.initialize();
+        let init = ask(
+            c,
+            "initialize",
+            json!({
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": { "name": "test", "version": "0" }
+            }),
+        );
+        assert_eq!(
+            init["result"]["serverInfo"]["name"], "downdelving",
+            "{init}"
+        );
+        c.send_line(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#);
+        said.push(init.to_string());
         let tools = ask(c, "tools/list", json!({}));
+        said.push(tools.to_string());
         let names: Vec<&str> = tools["result"]["tools"]
             .as_array()
             .unwrap_or_else(|| panic!("{tools}"))
@@ -382,6 +456,10 @@ fn a_scratch_instance_through_the_front_door_with_two_project_accounts() {
     assert!(text.contains("refused for this account"), "{text}");
     assert!(!text.contains("characters/walker"), "offered: {text}");
     said.push(text);
+    // A is told nothing of B's refusal: its wait holds only the world.
+    let (seen, _) = play(&mut a, "wait", json!({"timeout": 0}));
+    only_the_world(&seen);
+    said.push(seen);
     let (text, outcome) = play(&mut b, "attach", json!({"character": "characters/wren"}));
     assert_eq!(outcome, "done", "{text}");
     said.push(text);
@@ -398,26 +476,43 @@ fn a_scratch_instance_through_the_front_door_with_two_project_accounts() {
     said.push(text);
     let (seen, _) = play(&mut b, "wait", json!({"timeout": 0}));
     assert!(seen.contains("Walker is here."), "{seen}");
+    only_the_world(&seen);
     said.push(seen);
     let (text, outcome) = play(&mut a, "look", json!({}));
     assert_eq!(outcome, "done", "{text}");
     said.push(text);
     let (text, outcome) = play(&mut a, "wait", json!({"timeout": 1}));
     assert_eq!(outcome, "done");
+    only_the_world(&text);
     said.push(text);
 
     // --- Neither can act for the other: each detaches only its own, and
-    // each is refused the other's held character alike (U1, U6).
-    for c in [&mut a, &mut b] {
+    // each is refused the other's held character alike (U1, U6). After
+    // each, the other's wait holds only the world: no reply or refusal
+    // addressed to one session reaches the other.
+    for one_is_a in [true, false] {
+        let (c, other) = if one_is_a {
+            (&mut a, &mut b)
+        } else {
+            (&mut b, &mut a)
+        };
         let (text, outcome) = play(c, "detach", json!({}));
         assert_eq!(outcome, "done", "{text}");
         assert!(text.contains("This account holds it"), "{text}");
         said.push(text);
+        let (seen, _) = play(other, "wait", json!({"timeout": 0}));
+        only_the_world(&seen);
+        said.push(seen);
     }
     let (to_a, outcome) = play(&mut a, "attach", json!({"character": "characters/wren"}));
     assert_eq!(outcome, "refused", "{to_a}");
     let (to_b, outcome) = play(&mut b, "attach", json!({"character": "characters/walker"}));
     assert_eq!(outcome, "refused", "{to_b}");
+    for c in [&mut a, &mut b] {
+        let (seen, _) = play(c, "wait", json!({"timeout": 0}));
+        only_the_world(&seen);
+        said.push(seen);
+    }
     let swapped = to_a
         .replace("Wren", "\u{0}")
         .replace("Walker", "Wren")
@@ -439,16 +534,10 @@ fn a_scratch_instance_through_the_front_door_with_two_project_accounts() {
     said.push(text);
     let (text, outcome) = play(&mut b, "wait", json!({"timeout": 0}));
     assert_eq!(outcome, "done", "{text}");
+    only_the_world(&text);
     said.push(text);
     drop(b);
     stop(server);
-
-    // Nothing either session was told names an account, or a pass (U7;
-    // 0012 F1).
-    for text in &said {
-        assert!(!text.contains("acct-"), "{text}");
-        assert!(!text.contains("ddpass1_"), "{text}");
-    }
 
     // --- The door's log names the project accounts, and only them (U7).
     let log = fs::read_to_string(t.data().join("door.log")).unwrap();
@@ -470,7 +559,7 @@ fn a_scratch_instance_through_the_front_door_with_two_project_accounts() {
     passes.push(t.pass("a"));
     assert_ne!(passes[0], passes[2]);
     let server = t.serve();
-    refused_at_the_door(&mut t.connect(&old_a, "old-a.err"));
+    said.push(refused_at_the_door(&mut t.connect(&old_a, "old-a.err")));
     let mut a = t.connect(&t.pass_file("a"), "a2.err");
     a.initialize();
     let (text, outcome) = play(&mut a, "wait", json!({"timeout": 0}));
@@ -485,14 +574,17 @@ fn a_scratch_instance_through_the_front_door_with_two_project_accounts() {
     // --- Withdrawn (U4; ruling 10): B's pass is refused at the next start.
     t.mode("withdraw", "b");
     let server = t.serve();
-    refused_at_the_door(&mut t.connect(&t.pass_file("b"), "b2.err"));
+    said.push(refused_at_the_door(
+        &mut t.connect(&t.pass_file("b"), "b2.err"),
+    ));
     stop(server);
 
-    // --- Expired (U3): a new pass for B whose `not_after` is a few seconds
-    // on. It opens, then the door ends its session and refuses it.
+    // --- Expired (U3): a new pass for B whose `not_after` is some seconds
+    // on, enough for a slow start, connect and a call. It opens, then the
+    // door ends its session and refuses it.
     t.mode("issue", "b");
     passes.push(t.pass("b"));
-    let soon = now() + 6;
+    let soon = now() + EXPIRY_MARGIN;
     let own = fs::read_to_string(t.own_file()).unwrap();
     let b_hash = pass_hash(&passes[3]);
     let at = own.find(&b_hash).unwrap();
@@ -518,9 +610,13 @@ fn a_scratch_instance_through_the_front_door_with_two_project_accounts() {
         std::thread::sleep(Duration::from_millis(200));
     }
     let r = b.request("tools/call", json!({"name": "look", "arguments": {}}));
-    assert!(error(&r).starts_with("This session has ended"), "{r}");
+    let ended = error(&r);
+    assert!(ended.starts_with("This session has ended"), "{r}");
+    said.push(ended);
     drop(b);
-    refused_at_the_door(&mut t.connect(&t.pass_file("b"), "b4.err"));
+    said.push(refused_at_the_door(
+        &mut t.connect(&t.pass_file("b"), "b4.err"),
+    ));
     stop(server);
     // And a start that still declares it, past its `not_after`, is refused,
     // changing nothing (U3 step 2).
@@ -531,7 +627,19 @@ fn a_scratch_instance_through_the_front_door_with_two_project_accounts() {
     assert!(!t.front().exists());
     assert_eq!((tree(&t.path()), tree(&t.second.0)), before);
     let said_at_start = t.server_log()[from..].to_string();
+    assert!(
+        said_at_start.contains("has expired, or its not_after is not after now"),
+        "{said_at_start}"
+    );
     assert!(!said_at_start.contains(&b_hash[..16]), "{said_at_start}");
+
+    // Nothing either session was told, replies, refusals and waits alike,
+    // names an account, its own or the other's, or a pass (U7; 0012 F1).
+    for text in &said {
+        assert!(!text.contains("acct-"), "{text}");
+        assert!(!text.contains(&acct_a) && !text.contains(&acct_b), "{text}");
+        assert!(!text.contains("ddpass1_"), "{text}");
+    }
 
     // --- `connect` refuses a pass file others may read (U5), and dials
     // nothing.
@@ -606,4 +714,54 @@ fn a_scratch_instance_through_the_front_door_with_two_project_accounts() {
     ]);
     assert!(!t.path().exists());
     assert!(!t.second.0.join(&genesis).exists());
+}
+
+/// The review of #51 (N2): the profile is scratch-only by construction.
+/// Plain `serve` with it is refused outright, whatever the data directory:
+/// one that does not exist, an empty one, or a milestone-like one; with the
+/// second copies' root absent (where, without the mark, plain `serve` would
+/// make a file there and serve the front door) or present. Nothing is made,
+/// bound or changed. Needs no second device: nothing is opened.
+#[test]
+fn plain_serve_refuses_the_profile_on_any_data_directory() {
+    let s = Scratch::without_data("ps-plain");
+    let absent_root = s.root.join("root-absent");
+    let present_root = s.root.join("root-present");
+    fs::create_dir(&present_root).unwrap();
+    let dirs = [s.root.join("one"), s.root.join("two")];
+    for root in [&absent_root, &present_root] {
+        let profile = profile_copy(&dirs[usize::from(root == &present_root)], root);
+        for data in [
+            s.root.join("new"),
+            s.root.join("empty"),
+            s.root.join("milestone"),
+        ] {
+            match data.file_name().unwrap().to_str().unwrap() {
+                "empty" => fs::create_dir_all(&data).unwrap(),
+                "milestone" => {
+                    fs::create_dir_all(&data).unwrap();
+                    fs::write(data.join("use.log"), b"").unwrap();
+                }
+                _ => {}
+            }
+            fs::set_permissions(&s.root, fs::Permissions::from_mode(0o700)).unwrap();
+            let before = tree(&s.root);
+            let out = Command::new(bin())
+                .arg("serve")
+                .arg("--world")
+                .arg(s.world())
+                .arg("--data")
+                .arg(&data)
+                .arg("--config")
+                .arg(&profile)
+                .stdin(Stdio::null())
+                .output()
+                .unwrap();
+            assert!(!out.status.success());
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(err.contains(PROFILE_PLAIN), "{err}");
+            assert!(!absent_root.exists(), "the root was made");
+            assert_eq!(tree(&s.root), before, "{}", data.display());
+        }
+    }
 }

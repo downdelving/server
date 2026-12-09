@@ -77,8 +77,19 @@
 //! ```
 //!
 //! The profile owns every other setting, and the instance's file sets none
-//! of them; the profile holds no `[test_instance]`. Each is refused where
-//! it does not belong. No error quotes a value from the instance's file,
+//! of them. The profile's only `[test_instance]` key is `profile`, never
+//! the instance's `accounts` or `pass`:
+//!
+//! ```toml
+//! [test_instance]
+//! # This configuration is a scratch-instance profile (RFD 0023 U8; J1):
+//! # plain `serve` refuses it outright, before anything is read, made or
+//! # bound, so it can never start the front door on an ordinary data
+//! # directory. Only `true` is accepted.
+//! profile = true
+//! ```
+//!
+//! Each is refused where it does not belong. No error quotes a value from the instance's file,
 //! and its parser's own message, which quotes the line, is not passed on;
 //! its `Debug` holds no hash. Plain `serve` refuses to start while the
 //! file exists (U2). The server reads it once, at start, as it reads the
@@ -116,6 +127,9 @@ pub struct Config {
     /// with it, and a start under another version is refused (RFD 0023 U1;
     /// controller's ruling 12).
     pub terms: Option<String>,
+    /// `test_instance.profile`: this is a scratch-instance profile, which
+    /// only `serve --test-instance` may start with (RFD 0023 U8, J1).
+    pub test_instance_only: bool,
 }
 
 /// A scratch test instance's own file (RFD 0023 U1, U3): its project
@@ -161,18 +175,31 @@ pub fn parse(text: &str) -> Result<Config, String> {
     let t: Table = text
         .parse()
         .map_err(|e| format!("the configuration is not TOML: {e}"))?;
-    if t.contains_key("test_instance") {
-        return Err(format!(
-            "`test_instance` is a scratch test instance's own, and goes only in <data>/{TEST_INSTANCE_FILE}, never in this configuration (RFD 0023; controller's ruling 2)"
-        ));
+    let mut config = Config::default();
+    if let Some(ti) = t.get("test_instance") {
+        // Only the profile's mark; the instance's own keys go in its file.
+        let ti = ti.as_table().ok_or("`test_instance` is not a table")?;
+        if ti.keys().any(|k| k != "profile") {
+            return Err(format!(
+                "`test_instance`'s accounts and passes are a scratch test instance's own, and go only in <data>/{TEST_INSTANCE_FILE}, never in this configuration (RFD 0023; controller's ruling 2)"
+            ));
+        }
+        match ti.get("profile") {
+            Some(Value::Boolean(true)) => config.test_instance_only = true,
+            _ => {
+                return Err(
+                    "`test_instance.profile` may only be true: it marks a scratch-instance profile (RFD 0023 U8)"
+                        .into(),
+                );
+            }
+        }
     }
     if let Some(k) = t
         .keys()
-        .find(|k| !["ledger", "porter", "mcp", "policy"].contains(&k.as_str()))
+        .find(|k| !["ledger", "porter", "mcp", "policy", "test_instance"].contains(&k.as_str()))
     {
         return Err(format!("`{k}` is not a setting this server knows"));
     }
-    let mut config = Config::default();
     if let Some(ledger) = table(&t, "ledger", &["second"])? {
         let second = ledger
             .get("second")
@@ -268,6 +295,15 @@ pub fn parse_test_instance(text: &str) -> Result<TestInstance, String> {
             } else {
                 format!("`{k}` is not a setting this server knows")
             },
+        );
+    }
+    if t.get("test_instance")
+        .and_then(Value::as_table)
+        .is_some_and(|ti| ti.contains_key("profile"))
+    {
+        return Err(
+            "the test instance's file sets `test_instance.profile`, which the profile owns (controller's ruling 2)"
+                .into(),
         );
     }
     let ti = table(&t, "test_instance", &["accounts", "pass"])?
@@ -436,15 +472,19 @@ fn read_test_instance_owned_by(path: &Path, owner: u32) -> Result<Option<TestIns
 /// Reads and parses the configuration file at `path`.
 ///
 /// A relative path in it (`ledger.second`, `policy.file`) is taken from the
-/// configuration file's own directory, not from wherever the server was
-/// started: the reviewed scratch-instance profile names its policy beside
-/// it (`deploy/scratch-agent.toml`, RFD 0023 U8), and so reads the same
-/// file whichever checkout or directory it is served from.
+/// directory of the configuration file itself, every link in `path`
+/// resolved first, not from wherever the server was started nor from
+/// where a link to the file sits: the reviewed scratch-instance profile
+/// names its policy beside it (`deploy/scratch-agent.toml`, RFD 0023 U8),
+/// and so reads that policy, the one reviewed with it, whichever checkout
+/// or directory it is served from and by whatever link it is named.
 pub fn read(path: &Path) -> Result<Config, String> {
-    let text = std::fs::read_to_string(path)
+    let real = std::fs::canonicalize(path)
+        .map_err(|e| format!("cannot read the configuration {}: {e}", path.display()))?;
+    let text = std::fs::read_to_string(&real)
         .map_err(|e| format!("cannot read the configuration {}: {e}", path.display()))?;
     let mut config = parse(&text).map_err(|e| format!("configuration {}: {e}", path.display()))?;
-    let here = path.parent().unwrap_or(Path::new(""));
+    let here = real.parent().unwrap_or(Path::new("/"));
     for p in [&mut config.ledger_second, &mut config.policy]
         .into_iter()
         .flatten()
@@ -829,10 +869,14 @@ mod tests {
             Some(PathBuf::from("/Volumes/dd-agent-ledger"))
         );
         let policy = config.policy.unwrap();
-        assert_eq!(policy, deploy().join("scratch-agent.policy"));
+        assert_eq!(
+            policy,
+            std::fs::canonicalize(deploy().join("scratch-agent.policy")).unwrap()
+        );
         assert!(policy.is_file());
         // Exactly these tables and keys: no `interface` (off by its
-        // absence), no `[test_instance]` (the instance's own), no allowlist.
+        // absence), no `[test_instance]` key but the profile's mark, no
+        // allowlist.
         let t: Table = text.parse().unwrap();
         let mut keys: Vec<String> = t
             .iter()
@@ -846,8 +890,43 @@ mod tests {
         keys.sort();
         assert_eq!(
             keys,
-            ["ledger.second", "mcp.door", "policy.file", "porter.terms"]
+            [
+                "ledger.second",
+                "mcp.door",
+                "policy.file",
+                "porter.terms",
+                "test_instance.profile"
+            ]
         );
+        // Marked as a profile, which plain `serve` refuses (J1).
+        assert!(config.test_instance_only);
+    }
+
+    /// RFD 0023 U8, J1: `test_instance.profile` marks a scratch-instance
+    /// profile; it may only be true, and the instance's own keys still
+    /// never go in the configuration, nor the profile's in the instance's
+    /// file (ruling 2).
+    #[test]
+    fn the_profile_mark_is_the_configuration_s_only_test_instance_key() {
+        assert!(!parse("").unwrap().test_instance_only);
+        assert!(
+            parse("[test_instance]\nprofile = true\n")
+                .unwrap()
+                .test_instance_only
+        );
+        for bad in [
+            "[test_instance]\nprofile = false\n",
+            "[test_instance]\nprofile = \"yes\"\n",
+            "[test_instance]\n",
+            "test_instance = true\n",
+        ] {
+            assert!(parse(bad).is_err(), "{bad}");
+        }
+        let e = parse("[test_instance]\nprofile = true\naccounts = [\"a\"]\n").unwrap_err();
+        assert!(e.contains("test-instance.toml"), "{e}");
+        let e = parse_test_instance(&format!("{}profile = true\n", instance(r#"["a"]"#, &[])))
+            .unwrap_err();
+        assert!(e.contains("profile owns"), "{e}");
     }
 
     /// U6: the profile's policy grants the base set's two `play` lines and
@@ -881,8 +960,15 @@ mod tests {
         )
         .unwrap();
         let config = read(&path).unwrap();
+        let dir = std::fs::canonicalize(&dir).unwrap();
         assert_eq!(config.ledger_second, Some(dir.join("sub/../second")));
         assert_eq!(config.policy, Some(dir.join("sub/p")));
+        // Named by a link elsewhere, the file's own directory still
+        // decides, not the link's (the review of #51, N1).
+        std::fs::create_dir(dir.join("elsewhere")).unwrap();
+        let link = dir.join("elsewhere/c.toml");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        assert_eq!(read(&link).unwrap().policy, Some(dir.join("sub/p")));
         // An absolute path is kept as it is.
         std::fs::write(&path, "[policy]\nfile = \"/p/policy\"\n").unwrap();
         assert_eq!(
