@@ -90,7 +90,9 @@ use std::fs;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
-use downdelving_store::enrolment::{Enrolment, Settled, is_instance_id, new_instance};
+use downdelving_store::enrolment::{
+    Enrolment, PROJECT_PASS_LIFETIME, Settled, is_instance_id, new_instance,
+};
 use downdelving_store::ledger::{self, FirstEntry, Looked, Record};
 use downdelving_store::{SqliteStore, StoreLook};
 
@@ -705,7 +707,7 @@ pub fn reopen(
         .filter(|l| !enrolment.project_accounts().iter().any(|p| p.label == *l))
         .collect();
     enrolment
-        .check_project_passes(now, passes, &pending)
+        .check_project_passes(now, passes, &pending, PROJECT_PASS_LIFETIME)
         .map_err(|e| format!("{e}; the server stays shut"))?;
     // A first start that stopped before its store: the store is made now,
     // before the ledger gains anything but its genesis, so that a failure
@@ -728,7 +730,7 @@ pub fn reopen(
             .map_err(|e| format!("{e}; the server stays shut"))?;
     }
     let settled = enrolment
-        .settle_project_passes(now, passes)
+        .settle_project_passes(now, passes, PROJECT_PASS_LIFETIME)
         .map_err(|e| format!("{e}; the server stays shut"))?;
     // An existing store last: opening it may touch its files, so it comes
     // after every refusal above.

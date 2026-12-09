@@ -385,7 +385,7 @@ pub fn parse_test_instance(text: &str) -> Result<TestInstance, String> {
         passes.push(DeclaredPass {
             label: label.to_string(),
             hash: hash.to_string(),
-            genesis: genesis.to_string(),
+            genesis: Some(genesis.to_string()),
             not_after,
         });
     }
@@ -661,13 +661,13 @@ mod tests {
                 DeclaredPass {
                     label: "a".into(),
                     hash: HASH_A.into(),
-                    genesis: GENESIS.into(),
+                    genesis: Some(GENESIS.into()),
                     not_after: 1_765_000_000,
                 },
                 DeclaredPass {
                     label: "b".into(),
                     hash: HASH_B.into(),
-                    genesis: GENESIS.into(),
+                    genesis: Some(GENESIS.into()),
                     not_after: 1_765_000_000,
                 },
             ]
