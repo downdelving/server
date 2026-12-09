@@ -89,7 +89,7 @@ fn socket_modes_and_use_log() {
     assert_eq!(mode & 0o777, 0o600);
 }
 
-/// The JSON Schema the server gives an argument of each format-1 type
+/// The JSON Schema the server gives an argument of each milestone-door type
 /// (`mcp::ArgType`), restated here so the test does not read it from the
 /// code it checks.
 fn schema_of(ty: &str) -> serde_json::Value {
@@ -111,7 +111,7 @@ fn doors_prints_what_the_door_serves() {
     assert!(out.status.success());
     let text = String::from_utf8(out.stdout).unwrap();
     let printed: toml::Table = text.parse().unwrap();
-    assert_eq!(printed["format"].as_integer(), Some(1), "{text}");
+    assert_eq!(printed["format"].as_integer(), Some(2), "{text}");
     let doors = printed["door"].as_array().unwrap();
     // The milestone's door, and the MCP front door (RFD 0012 W5), whose
     // tools are `core`'s table's (W15), compared with what it serves in

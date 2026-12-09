@@ -14,34 +14,36 @@
 //! [`MCP_FRONT_DOOR`]) is enabled by one, `[mcp] door = true`, and is printed
 //! with it (Z5: "One that a setting enables is printed with that setting").
 //!
-//! *The front door fails the `doors` job, by design.* It is printed with
-//! `kind = "front"` and `authentication = "pass"`, which format 1 does not
-//! take, and it has no entry in `registry/back-doors.toml`, being no back
-//! door. RFD 0012 W1: Z6's job "fails any build of `main` that carries a
-//! front door ... Until then a front door is built only on a branch and run
-//! only in a test instance". So this row lives on the branch
-//! `front-door/mcp` alone, until a `gate` RFD naming Z6 changes the job; it
-//! is not hidden from `doors` to make the job pass (Z5).
+//! The front door is printed as `kind = "front"`, with
+//! `authentication = "pass"`, its `setting`, K7's setting as
+//! `project_accounts` (RFD 0025; checked in a world's deployment files by
+//! hand, RFD 0008 I18) and its own `log` (RFD 0012 W21), which is not the
+//! use log. RFD 0022 S1 to S3: `rfd-check doors` passes such a row only if
+//! its `id` has an entry in `registry/front-doors.toml` whose `rfd` is an
+//! accepted or committed `gate` RFD, and nothing printed of it is wider than
+//! that entry (Q2, Q3). It is never hidden from `doors` (Z5).
 //!
 //! The table also holds the internal interfaces this binary can serve (RFD
 //! 0011 Z1), [`INTERFACES`]: today the porter's (RFD 0019 M11), which
 //! `interface.rs` serves and `door::bind_interface` binds, from its row and
-//! nothing else. Each is printed as an `[[interface]]` table with its name
-//! and its RFD's number, which is all format 1 carries (`rfd-check doors`
-//! fails unless that RFD is accepted or committed, Z6). An interface is not
-//! a back door and has no registry entry: Z1 makes it a class of its own,
-//! with two members, and M11 is the porter's. Its socket, modes, operations
-//! and the setting that turns it on are printed as comments, since format 1
-//! has no keys for them; printing the setting as a key needs `rfd-check`'s
-//! format to carry one, which is owned tooling (M11, "Printing it").
-//! Meanwhile a reviewer checks the deployment files by hand (RFD 0008
-//! I18).
+//! nothing else. Each is printed as an `[[interface]]` table with its name,
+//! its RFD's number (`rfd-check doors` fails unless that RFD is accepted or
+//! committed, Z6) and the setting that turns it on (RFD 0022 S2; 0019 M11,
+//! "Printing it"). An interface is not a back door and has no registry
+//! entry: Z1 makes it a class of its own, with two members, and M11 is the
+//! porter's. Its socket, modes and operations are printed as comments, which
+//! the format has no keys for. Whether the setting is on in a given world is
+//! checked in its deployment files by hand (RFD 0008 I18).
 //!
-//! The output is format 1, which `rfd-check doors --exposed` in
-//! `downdelving/rfd` reads and compares with `registry/back-doors.toml`
-//! (RFD 0011, Z6; the format is defined in that repository's
-//! `tools/rfd-check/src/exposed.rs`). It is TOML, keys in a fixed order and
-//! lists sorted, so two builds' outputs can be compared with `diff`.
+//! The output is format 2 (RFD 0022 S2), which `rfd-check doors --exposed`
+//! in `downdelving/rfd` reads and compares with `registry/back-doors.toml`
+//! and `registry/front-doors.toml` (RFD 0011 Z6; RFD 0022 S1; the format is
+//! defined in that repository's `tools/rfd-check/src/exposed.rs`). Format 2
+//! is format 1 plus a `front` row, an argument's `required = false` and an
+//! interface's `setting`. Argument types are Z4's: `core`'s `seconds` is
+//! printed as `integer` ([`registry_type`]). It is TOML, keys in a fixed
+//! order and lists sorted, so two builds' outputs can be compared with
+//! `diff`.
 
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
@@ -121,6 +123,10 @@ pub struct Door {
     pub authentication: Authentication,
     /// The setting that turns it on, if it is off without one (Z5).
     pub setting: Option<&'static str>,
+    /// K7's setting, which a front door prints as `project_accounts` (RFD
+    /// 0022 S2; RFD 0025, "What must come next", item 5). `None` on a back
+    /// door.
+    pub project_accounts: Option<&'static str>,
     /// Its log under the data directory: the use log for a back door (RFD
     /// 0011 Z11), the door's own log for a front door (RFD 0012 W21).
     pub log: &'static str,
@@ -128,7 +134,7 @@ pub struct Door {
     pub instructions: &'static str,
     /// The setting under which this door is not bound, if any: the
     /// milestone's door is not bound in a run that turns the front door on
-    /// (`crate::serve`). Printed as a comment, which format 1 has no key for
+    /// (`crate::serve`). Printed as a comment, which the format has no key for
     /// (Z5: a door's reach as it is, not narrower or wider in print).
     pub not_bound_when: Option<&'static str>,
     pub transport: Transport,
@@ -168,6 +174,7 @@ pub static MILESTONE_SOCKET_DOOR: Door = Door {
     kind: Kind::Tool,
     authentication: Authentication::None,
     setting: None,
+    project_accounts: None,
     not_bound_when: Some(MCP_SETTING),
     log: USE_LOG,
     instructions: "You are a character in Downdelving, a text world. Use `look` to see where you are and `go` with an exit's name to move.",
@@ -190,6 +197,11 @@ pub static MILESTONE_SOCKET_DOOR: Door = Door {
 /// The setting that turns the MCP front door on (RFD 0012 W2).
 pub const MCP_SETTING: &str = "[mcp] door = true, in the configuration read at start";
 
+/// K7's setting (RFD 0025), as the front door's row prints it (RFD 0022 S2)
+/// and `registry/front-doors.toml`'s entry holds it (S3).
+pub const PROJECT_ACCOUNTS_SETTING: &str =
+    "[project_accounts] on = true, in the configuration read at start";
+
 /// The MCP front door (RFD 0012 W5): MCP over a Unix-domain socket,
 /// `<data>/mcp/mcp.sock`, mode 0600, in a directory of mode 0700, the pass
 /// on the connection's first line. Off unless [`MCP_SETTING`] is set; when
@@ -207,6 +219,7 @@ pub static MCP_FRONT_DOOR: Door = Door {
     kind: Kind::Front,
     authentication: Authentication::Pass,
     setting: Some(MCP_SETTING),
+    project_accounts: Some(PROJECT_ACCOUNTS_SETTING),
     not_bound_when: None,
     log: crate::front::DOOR_LOG,
     instructions: "This is Downdelving's MCP front door, on a test instance. Call `wait` with a timeout of 0 first: it shows what this session is told as it opens.",
@@ -286,10 +299,21 @@ fn list(items: impl IntoIterator<Item = String>) -> String {
     format!("[{}]", items.into_iter().collect::<Vec<_>>().join(", "))
 }
 
+/// An argument type of `core`'s table, by the registry's closed list (RFD
+/// 0011 Z4). `seconds` is not in it: RFD 0022 S2 prints it as `integer`,
+/// which W16's bound keeps whole and within `max`. Only `doors` maps it;
+/// `core`'s name and `tools/list`'s schema are unchanged.
+fn registry_type(ty: downdelving_core::table::ArgType) -> &'static str {
+    use downdelving_core::table::ArgType;
+    match ty {
+        ArgType::Identifier { .. } => "identifier",
+        ArgType::Seconds { .. } => "integer",
+    }
+}
+
 /// The tools of `core`'s table, sorted by name, as `[[door.tool]]` tables:
-/// each argument with its type's name, and `required = false` for one that
-/// is not, which format 1 has no key for (a front door's row fails format 1
-/// anyway, by design; see the module's documentation).
+/// each argument with its type's name ([`registry_type`]), and
+/// `required = false` for one that is not (RFD 0022 S2).
 fn table_tools(out: &mut String) {
     let mut rows: Vec<_> = downdelving_core::table::TABLE
         .iter()
@@ -302,7 +326,7 @@ fn table_tools(out: &mut String) {
             format!(
                 "{{ name = {}, type = {}{optional} }}",
                 quote(a.name),
-                quote(a.ty.name())
+                quote(registry_type(a.ty))
             )
         });
         let _ = writeln!(out);
@@ -312,14 +336,16 @@ fn table_tools(out: &mut String) {
     }
 }
 
-/// Every door, as TOML at format 1.
+/// Every door, as TOML at format 2 (RFD 0022 S2).
 pub fn table() -> String {
     let mut out = String::new();
-    out.push_str("# Doors exposed by this build of downdelving, at format 1.\n");
-    out.push_str("# Compare with registry/back-doors.toml in downdelving/rfd:\n");
+    out.push_str("# Doors exposed by this build of downdelving, at format 2.\n");
+    out.push_str(
+        "# Compare with registry/back-doors.toml and registry/front-doors.toml in downdelving/rfd:\n",
+    );
     out.push_str("#   rfd-check doors --exposed <this output> --today <UTC date>\n");
     out.push_str("# There is no other listener but the internal interfaces: no TCP, no HTTP.\n\n");
-    out.push_str("format = 1\n");
+    out.push_str("format = 2\n");
     for door in DOORS {
         let mut methods: Vec<&str> = door.methods.iter().map(|m| m.name()).collect();
         methods.sort_unstable();
@@ -344,6 +370,9 @@ pub fn table() -> String {
         if let Some(setting) = door.setting {
             let _ = writeln!(out, "setting = {}", quote(setting));
         }
+        if let Some(setting) = door.project_accounts {
+            let _ = writeln!(out, "project_accounts = {}", quote(setting));
+        }
         if let Some(setting) = door.not_bound_when {
             let _ = writeln!(out, "# not bound in a run with {setting}");
         }
@@ -352,13 +381,9 @@ pub fn table() -> String {
                 let _ = writeln!(out, "use_log = {}", quote(&format!("<data>/{}", door.log)));
             }
             // A front door's log is not the use log (W21; 0011 Z11), so it
-            // is not printed as one.
+            // is printed as `log`, not `use_log` (RFD 0022 S2).
             Kind::Front => {
-                let _ = writeln!(
-                    out,
-                    "# log = \"<data>/{}\", the door's own log, not the use log (RFD 0012 W21)",
-                    door.log
-                );
+                let _ = writeln!(out, "log = {}", quote(&format!("<data>/{}", door.log)));
             }
         }
         let _ = writeln!(out, "methods = {}", list(methods.into_iter().map(quote)));
@@ -394,9 +419,9 @@ pub fn table() -> String {
             "# operations = {}",
             list(iface.operations.iter().map(|o| quote(o)))
         );
-        let _ = writeln!(out, "# off unless set: {}", iface.setting);
         let _ = writeln!(out, "name = {}", quote(iface.name));
         let _ = writeln!(out, "rfd = {}", iface.rfd);
+        let _ = writeln!(out, "setting = {}", quote(iface.setting));
     }
     out
 }
@@ -406,17 +431,18 @@ mod tests {
     use super::*;
 
     /// The output in full, so that any change to what a build exposes shows
-    /// in this test's diff.
+    /// in this test's diff. It is also the fixture `rfd-check` reads as
+    /// `tests/data/doors-format-2.toml` (RFD 0022 S8.1), byte for byte.
     #[test]
-    fn prints_format_1() {
+    fn prints_format_2() {
         assert_eq!(
             table(),
-            r#"# Doors exposed by this build of downdelving, at format 1.
-# Compare with registry/back-doors.toml in downdelving/rfd:
+            r#"# Doors exposed by this build of downdelving, at format 2.
+# Compare with registry/back-doors.toml and registry/front-doors.toml in downdelving/rfd:
 #   rfd-check doors --exposed <this output> --today <UTC date>
 # There is no other listener but the internal interfaces: no TCP, no HTTP.
 
-format = 1
+format = 2
 
 [[door]]
 id = "milestone-socket-door"
@@ -449,7 +475,8 @@ socket_mode = "0600"
 directory_mode = "0700"
 authentication = "pass"
 setting = "[mcp] door = true, in the configuration read at start"
-# log = "<data>/door.log", the door's own log, not the use log (RFD 0012 W21)
+project_accounts = "[project_accounts] on = true, in the configuration read at start"
+log = "<data>/door.log"
 methods = ["initialize", "notifications/*", "ping", "tools/call", "tools/list"]
 
 [[door.tool]]
@@ -470,15 +497,26 @@ arguments = []
 
 [[door.tool]]
 name = "wait"
-arguments = [{ name = "timeout", type = "seconds", required = false }]
+arguments = [{ name = "timeout", type = "integer", required = false }]
 
 [[interface]]
 # socket = "<data>/porter/porter.sock", socket_mode = "0600", directory_mode = "0700"
 # operations = ["admit", "passes", "revoke", "revoke-pass"]
-# off unless set: [porter] interface = true, in the configuration read at start
 name = "porter"
 rfd = 19
+setting = "[porter] interface = true, in the configuration read at start"
 "#
         );
+    }
+
+    /// `wait`'s `timeout` is `seconds` in `core` and in `tools/list`'s
+    /// schema, and `integer` only here (RFD 0022 S2; W16 still bounds it).
+    #[test]
+    fn seconds_print_as_integer_here_only() {
+        use downdelving_core::table::ArgType;
+        let seconds = ArgType::Seconds { max: 1, default: 0 };
+        assert_eq!(registry_type(seconds), "integer");
+        assert_eq!(seconds.name(), "seconds");
+        assert_eq!(registry_type(ArgType::Identifier { max: 1 }), "identifier");
     }
 }
