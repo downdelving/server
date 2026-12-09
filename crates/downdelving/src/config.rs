@@ -4,8 +4,10 @@
 //! This is RFD 0011 Z1's "configuration read at start, which states what the
 //! server is": settings, and no operation on live state or records. The file
 //! a deployment uses belongs to `server`'s reviewed deployment files (RFD
-//! 0008 I18); none exists yet, and the first one's path is added to
-//! `.github/CODEOWNERS` in the pull request that adds it. Without
+//! 0008 I18), under `deploy/`, which `.github/CODEOWNERS` gives to his
+//! review. The one there is the scratch-instance profile,
+//! `deploy/scratch-agent.toml` (RFD 0023 U8). A relative path in the file
+//! is taken from the file's own directory ([`read`]). Without
 //! `--config`, every setting here is off, and the server is what it was at
 //! the milestone.
 //!
@@ -51,12 +53,63 @@
 //! Every key not shown is an error, as is the interface on without the
 //! ledger or the terms version, and the front door on without the ledger,
 //! the terms version or the policy: the server does not start.
+//!
+//! *A scratch test instance's own file* (RFD 0023 U1, U3; controller's
+//! ruling 2). Under `serve --test-instance` two files are read: the
+//! configuration above, which for a scratch instance is the reviewed
+//! profile in `server` (U8), and the instance's own file,
+//! `<data>/test-instance.toml` ([`TEST_INSTANCE_FILE`]), which the pass
+//! script writes and which holds only this:
+//!
+//! ```toml
+//! [test_instance]
+//! # The project accounts, by label (ruling 3): one or two (U1, RFD 0023's
+//! # O2). Created at the start that first finds each; permanent after.
+//! accounts = ["a", "b"]
+//!
+//! # At most one pass per account (U3.3), naming a declared label. Only the
+//! # pass's SHA-256 is here, never the pass (J3).
+//! [[test_instance.pass]]
+//! label = "a"
+//! hash = "<64 lowercase hex>"
+//! genesis = "inst-<32 base32>"   # the ledger's genesis it was made for
+//! not_after = 1765000000          # seconds since the Unix epoch
+//! ```
+//!
+//! The profile owns every other setting, and the instance's file sets none
+//! of them. The profile's only `[test_instance]` key is `profile`, never
+//! the instance's `accounts` or `pass`:
+//!
+//! ```toml
+//! [test_instance]
+//! # This configuration is a scratch-instance profile (RFD 0023 U8; J1):
+//! # plain `serve` refuses it outright, before anything is read, made or
+//! # bound, so it can never start the front door on an ordinary data
+//! # directory. Only `true` is accepted.
+//! profile = true
+//! ```
+//!
+//! Each is refused where it does not belong. No error quotes a value from the instance's file,
+//! and its parser's own message, which quotes the line, is not passed on;
+//! its `Debug` holds no hash. Plain `serve` refuses to start while the
+//! file exists (U2). The server reads it once, at start, as it reads the
+//! configuration: a file rewritten while the server runs takes effect at
+//! the next start.
 
 use std::path::{Path, PathBuf};
 
+use downdelving_store::enrolment::{DeclaredPass, is_instance_id, is_label, is_pass_hash};
 use toml::{Table, Value};
 
 use crate::allowlist::is_terms_version;
+
+/// A scratch test instance's own file's name in the data directory (RFD
+/// 0023; controller's ruling 2).
+pub const TEST_INSTANCE_FILE: &str = "test-instance.toml";
+
+/// The largest instance file read: far more than two accounts and two
+/// passes need.
+const TEST_INSTANCE_MAX: u64 = 64 * 1024;
 
 /// What the configuration file says.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -69,6 +122,25 @@ pub struct Config {
     pub mcp: Option<Mcp>,
     /// The policy file (RFD 0009 Y1), if one is named.
     pub policy: Option<PathBuf>,
+    /// `porter.terms`, the terms version in force, whether or not the
+    /// interface is on: a test instance's project accounts are created
+    /// with it, and a start under another version is refused (RFD 0023 U1;
+    /// controller's ruling 12).
+    pub terms: Option<String>,
+    /// `test_instance.profile`: this is a scratch-instance profile, which
+    /// only `serve --test-instance` may start with (RFD 0023 U8, J1).
+    pub test_instance_only: bool,
+}
+
+/// A scratch test instance's own file (RFD 0023 U1, U3): its project
+/// accounts by label, and their declared passes. Its `Debug` holds no hash
+/// or genesis identifier ([`DeclaredPass`]'s own).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TestInstance {
+    /// The project accounts' labels, one or two, in the file's order.
+    pub accounts: Vec<String>,
+    /// The declared passes, at most one per account.
+    pub passes: Vec<DeclaredPass>,
 }
 
 /// The MCP front door's settings, when it is on (RFD 0012 W2, W5).
@@ -103,13 +175,31 @@ pub fn parse(text: &str) -> Result<Config, String> {
     let t: Table = text
         .parse()
         .map_err(|e| format!("the configuration is not TOML: {e}"))?;
+    let mut config = Config::default();
+    if let Some(ti) = t.get("test_instance") {
+        // Only the profile's mark; the instance's own keys go in its file.
+        let ti = ti.as_table().ok_or("`test_instance` is not a table")?;
+        if ti.keys().any(|k| k != "profile") {
+            return Err(format!(
+                "`test_instance`'s accounts and passes are a scratch test instance's own, and go only in <data>/{TEST_INSTANCE_FILE}, never in this configuration (RFD 0023; controller's ruling 2)"
+            ));
+        }
+        match ti.get("profile") {
+            Some(Value::Boolean(true)) => config.test_instance_only = true,
+            _ => {
+                return Err(
+                    "`test_instance.profile` may only be true: it marks a scratch-instance profile (RFD 0023 U8)"
+                        .into(),
+                );
+            }
+        }
+    }
     if let Some(k) = t
         .keys()
-        .find(|k| !["ledger", "porter", "mcp", "policy"].contains(&k.as_str()))
+        .find(|k| !["ledger", "porter", "mcp", "policy", "test_instance"].contains(&k.as_str()))
     {
         return Err(format!("`{k}` is not a setting this server knows"));
     }
-    let mut config = Config::default();
     if let Some(ledger) = table(&t, "ledger", &["second"])? {
         let second = ledger
             .get("second")
@@ -128,6 +218,7 @@ pub fn parse(text: &str) -> Result<Config, String> {
             Some(Value::String(v)) if is_terms_version(v) => Some(v.clone()),
             Some(_) => return Err("`porter.terms` must be a terms version, such as \"1\"".into()),
         };
+        config.terms.clone_from(&terms);
         if on {
             let terms = terms.clone().ok_or(
                 "the porter's interface is on, and `porter.terms` names no terms version (RFD 0019 M13)",
@@ -181,11 +272,228 @@ fn switch(t: &Table, shown: &str, key: &str) -> Result<bool, String> {
     }
 }
 
+/// Parses a scratch test instance's own file's text (see the module's
+/// documentation). No error quotes a value from it.
+pub fn parse_test_instance(text: &str) -> Result<TestInstance, String> {
+    // The parser's message quotes the offending line, which may hold a
+    // hash: only where it is is kept.
+    let t: Table = text.parse().map_err(|e: toml::de::Error| {
+        let line = e
+            .span()
+            .map(|s| text[..s.start.min(text.len())].matches('\n').count() + 1);
+        match line {
+            Some(n) => format!("the test instance's file is not TOML, or repeats a key (line {n})"),
+            None => "the test instance's file is not TOML, or repeats a key".into(),
+        }
+    })?;
+    if let Some(k) = t.keys().find(|k| *k != "test_instance") {
+        return Err(
+            if ["ledger", "porter", "mcp", "policy"].contains(&k.as_str()) {
+                format!(
+                    "the test instance's file sets `{k}`, which the profile owns (controller's ruling 2)"
+                )
+            } else {
+                format!("`{k}` is not a setting this server knows")
+            },
+        );
+    }
+    if t.get("test_instance")
+        .and_then(Value::as_table)
+        .is_some_and(|ti| ti.contains_key("profile"))
+    {
+        return Err(
+            "the test instance's file sets `test_instance.profile`, which the profile owns (controller's ruling 2)"
+                .into(),
+        );
+    }
+    let ti = table(&t, "test_instance", &["accounts", "pass"])?
+        .ok_or("the test instance's file has no `test_instance` table")?;
+    let accounts = match ti.get("accounts") {
+        Some(Value::Array(a)) if (1..=2).contains(&a.len()) => a,
+        _ => {
+            return Err(
+                "`test_instance.accounts` must list one or two project accounts' labels (RFD 0023 U1)"
+                    .into(),
+            );
+        }
+    };
+    let mut labels: Vec<String> = Vec::new();
+    for v in accounts {
+        let label = v
+            .as_str()
+            .filter(|l| is_label(l))
+            .ok_or("a label in `test_instance.accounts` is not one to sixteen lowercase letters and digits, starting with a letter")?;
+        if labels.iter().any(|l| l == label) {
+            return Err("a label is given twice in `test_instance.accounts`".into());
+        }
+        labels.push(label.to_string());
+    }
+    let mut passes: Vec<DeclaredPass> = Vec::new();
+    let declared = match ti.get("pass") {
+        None => &[][..],
+        Some(Value::Array(a)) => &a[..],
+        Some(_) => return Err("`test_instance.pass` must be a list of tables".into()),
+    };
+    for (n, v) in declared.iter().enumerate() {
+        let at = format!("`test_instance.pass` number {}", n + 1);
+        let p = v.as_table().ok_or(format!("{at} is not a table"))?;
+        if let Some(k) = p
+            .keys()
+            .find(|k| !["label", "hash", "genesis", "not_after"].contains(&k.as_str()))
+        {
+            return Err(format!("{at}: `{k}` is not a setting this server knows"));
+        }
+        let label = p
+            .get("label")
+            .and_then(Value::as_str)
+            .filter(|l| is_label(l))
+            .ok_or(format!("{at}: its `label` is not a label"))?;
+        if !labels.iter().any(|l| l == label) {
+            return Err(format!(
+                "{at} names an account not declared in `test_instance.accounts`"
+            ));
+        }
+        let hash = p
+            .get("hash")
+            .and_then(Value::as_str)
+            .filter(|h| is_pass_hash(h))
+            .ok_or(format!(
+                "{at}: its `hash` is not a SHA-256 in 64 lowercase hex digits"
+            ))?;
+        let genesis = p
+            .get("genesis")
+            .and_then(Value::as_str)
+            .filter(|g| is_instance_id(g))
+            .ok_or(format!(
+                "{at}: its `genesis` is not an instance identifier (`inst-` and 32 base32 characters)"
+            ))?;
+        let not_after = match p.get("not_after") {
+            Some(Value::Integer(t)) => u64::try_from(*t).ok(),
+            _ => None,
+        }
+        .ok_or(format!(
+            "{at}: its `not_after` is not a whole number of seconds since the Unix epoch"
+        ))?;
+        if passes.iter().any(|q| q.label == label) {
+            return Err(format!(
+                "{at}: an account has at most one pass declared (RFD 0023 U3.3)"
+            ));
+        }
+        if passes.iter().any(|q| q.hash == hash) {
+            return Err(format!("{at}: two declared passes share a hash"));
+        }
+        passes.push(DeclaredPass {
+            label: label.to_string(),
+            hash: hash.to_string(),
+            genesis: genesis.to_string(),
+            not_after,
+        });
+    }
+    Ok(TestInstance {
+        accounts: labels,
+        passes,
+    })
+}
+
+/// Reads a scratch test instance's own file at `path`, or `None` if there
+/// is none. It must be a regular file, not a link, with no access for
+/// group or others (it is in the data directory, where every file is mode
+/// 0600), and no larger than any such file needs; what is read is what was
+/// looked at.
+pub fn read_test_instance(path: &Path) -> Result<Option<TestInstance>, String> {
+    use std::os::unix::fs::MetadataExt;
+    // The data directory's owner: the file must be its, as the directory
+    // (mode 0700) is the server's.
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let owner = match std::fs::metadata(dir) {
+        Ok(m) => m.uid(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("cannot inspect {}: {e}", dir.display())),
+    };
+    read_test_instance_owned_by(path, owner)
+}
+
+/// [`read_test_instance`], with the owner the file must have: the data
+/// directory's, as the opened handle's `fstat` gives it.
+fn read_test_instance_owned_by(path: &Path, owner: u32) -> Result<Option<TestInstance>, String> {
+    use std::io::Read;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let shown = path.display();
+    let looked = match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("cannot inspect {shown}: {e}")),
+        Ok(m) if !m.file_type().is_file() => {
+            return Err(format!(
+                "{shown} is not a regular file; a test instance's own file must be one"
+            ));
+        }
+        Ok(m) => m,
+    };
+    let mode = looked.permissions().mode() & 0o777;
+    if mode & 0o077 != 0 {
+        return Err(format!(
+            "{shown} is open to group or others (mode {mode:04o}); it must be mode 0600"
+        ));
+    }
+    if looked.len() > TEST_INSTANCE_MAX {
+        return Err(format!(
+            "{shown} is too large to be a test instance's own file"
+        ));
+    }
+    let file = std::fs::File::open(path).map_err(|e| format!("cannot open {shown}: {e}"))?;
+    let opened = file
+        .metadata()
+        .map_err(|e| format!("cannot inspect {shown}: {e}"))?;
+    if (opened.dev(), opened.ino()) != (looked.dev(), looked.ino()) {
+        return Err(format!("{shown} changed while it was being opened"));
+    }
+    if opened.uid() != owner {
+        return Err(format!(
+            "{shown} is not owned by the data directory's owner; a test instance's own file must be"
+        ));
+    }
+    let mut text = String::new();
+    file.take(TEST_INSTANCE_MAX + 1)
+        .read_to_string(&mut text)
+        .map_err(|e| format!("cannot read {shown}: {e}"))?;
+    if text.len() as u64 > TEST_INSTANCE_MAX {
+        return Err(format!(
+            "{shown} is too large to be a test instance's own file"
+        ));
+    }
+    parse_test_instance(&text)
+        .map(Some)
+        .map_err(|e| format!("{shown}: {e}"))
+}
+
 /// Reads and parses the configuration file at `path`.
+///
+/// A relative path in it (`ledger.second`, `policy.file`) is taken from the
+/// directory of the configuration file itself, every link in `path`
+/// resolved first, not from wherever the server was started nor from
+/// where a link to the file sits: the reviewed scratch-instance profile
+/// names its policy beside it (`deploy/scratch-agent.toml`, RFD 0023 U8),
+/// and so reads that policy, the one reviewed with it, whichever checkout
+/// or directory it is served from and by whatever link it is named.
 pub fn read(path: &Path) -> Result<Config, String> {
-    let text = std::fs::read_to_string(path)
+    let real = std::fs::canonicalize(path)
         .map_err(|e| format!("cannot read the configuration {}: {e}", path.display()))?;
-    parse(&text).map_err(|e| format!("configuration {}: {e}", path.display()))
+    let text = std::fs::read_to_string(&real)
+        .map_err(|e| format!("cannot read the configuration {}: {e}", path.display()))?;
+    let mut config = parse(&text).map_err(|e| format!("configuration {}: {e}", path.display()))?;
+    let here = real.parent().unwrap_or(Path::new("/"));
+    for p in [&mut config.ledger_second, &mut config.policy]
+        .into_iter()
+        .flatten()
+    {
+        if p.is_relative() {
+            *p = here.join(&*p);
+        }
+    }
+    Ok(config)
 }
 
 #[cfg(test)]
@@ -197,7 +505,10 @@ mod tests {
         assert_eq!(parse("").unwrap(), Config::default());
         assert_eq!(
             parse("[porter]\nterms = \"1\"\n").unwrap(),
-            Config::default()
+            Config {
+                terms: Some("1".into()),
+                ..Config::default()
+            }
         );
         let off =
             parse("[ledger]\nsecond = \"/s/ledger\"\n[porter]\ninterface = false\nterms = \"1\"\n")
@@ -281,5 +592,389 @@ mod tests {
         ] {
             assert!(parse(bad).is_err(), "{bad}");
         }
+    }
+
+    // --- RFD 0023: the test instance's own file (controller's ruling 2) ---
+
+    const GENESIS: &str = "inst-abcdefghijklmnopqrstuvwxyz234567";
+    const HASH_A: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const HASH_B: &str = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+
+    fn pass(label: &str, hash: &str) -> String {
+        format!(
+            "[[test_instance.pass]]\nlabel = \"{label}\"\nhash = \"{hash}\"\ngenesis = \"{GENESIS}\"\nnot_after = 1765000000\n"
+        )
+    }
+
+    fn instance(accounts: &str, passes: &[String]) -> String {
+        format!(
+            "[test_instance]\naccounts = {accounts}\n{}",
+            passes.join("")
+        )
+    }
+
+    #[test]
+    fn the_test_instance_file_parses() {
+        let t = parse_test_instance(&instance(
+            r#"["a", "b"]"#,
+            &[pass("a", HASH_A), pass("b", HASH_B)],
+        ))
+        .unwrap();
+        assert_eq!(t.accounts, ["a", "b"]);
+        assert_eq!(
+            t.passes,
+            vec![
+                DeclaredPass {
+                    label: "a".into(),
+                    hash: HASH_A.into(),
+                    genesis: GENESIS.into(),
+                    not_after: 1_765_000_000,
+                },
+                DeclaredPass {
+                    label: "b".into(),
+                    hash: HASH_B.into(),
+                    genesis: GENESIS.into(),
+                    not_after: 1_765_000_000,
+                },
+            ]
+        );
+        // Accounts with no pass yet, as before the script's first `issue`.
+        let t = parse_test_instance(&instance(r#"["a"]"#, &[])).unwrap();
+        assert_eq!(t.accounts, ["a"]);
+        assert!(t.passes.is_empty());
+    }
+
+    #[test]
+    fn a_malformed_test_instance_file_is_refused_without_quoting_it() {
+        let ok = pass("a", HASH_A);
+        let cases: Vec<(String, &str)> =
+            vec![
+            // Accounts: one or two labels, in their form, each once.
+            (instance("[]", &[]), "accounts"),
+            (instance(r#"["a", "b", "c"]"#, &[]), "accounts"),
+            (instance("2", &[]), "accounts"),
+            (instance("2.0", &[]), "accounts"),
+            (instance(r#"["a", "a"]"#, &[]), "twice"),
+            (instance(r#"["A"]"#, &[]), "label"),
+            (instance(r#"["\u0430"]"#, &[]), "label"),
+            (instance(r#"["a1234567890123456"]"#, &[]), "label"),
+            (instance("[1]", &[]), "label"),
+            ("[test_instance]\n".into(), "accounts"),
+            // Passes: each field in its form; each label and hash once; for
+            // a declared account.
+            (
+                instance(r#"["a"]"#, &[ok.replace(HASH_A, &HASH_A[1..])]),
+                "hash",
+            ),
+            (
+                instance(r#"["a"]"#, &[ok.replace(HASH_A, &HASH_A.to_uppercase())]),
+                "hash",
+            ),
+            (
+                instance(r#"["a"]"#, &[ok.replace(GENESIS, "inst-1")]),
+                "genesis",
+            ),
+            (
+                instance(r#"["a"]"#, &[ok.replace("1765000000", "-1")]),
+                "not_after",
+            ),
+            (
+                instance(r#"["a"]"#, &[ok.replace("1765000000", "1.5")]),
+                "not_after",
+            ),
+            (
+                instance(r#"["a"]"#, &[ok.replace("1765000000", "\"1765000000\"")]),
+                "not_after",
+            ),
+            (
+                instance(
+                    r#"["a"]"#,
+                    &[ok.replace(&format!("genesis = \"{GENESIS}\"\n"), "")],
+                ),
+                "genesis",
+            ),
+            (instance(r#"["a"]"#, &[ok.clone(), ok.clone()]), "one pass"),
+            (
+                instance(r#"["a", "b"]"#, &[ok.clone(), pass("b", HASH_A)]),
+                "share a hash",
+            ),
+            (instance(r#"["b"]"#, std::slice::from_ref(&ok)), "not declared"),
+            // Unknown keys, a DID first among them (RFD 0023 J2, J6).
+            (
+                instance(
+                    r#"["a"]"#,
+                    &[format!("{ok}did = \"did:plc:abcdefghijklmnopqrstuvwx\"\n")],
+                ),
+                "not a setting",
+            ),
+            (
+                "[test_instance]\naccounts = [\"a\"]\ndid = \"did:plc:abcdefghijklmnopqrstuvwx\"\n"
+                    .into(),
+                "not a setting",
+            ),
+            (
+                format!(
+                    "did = \"did:plc:abcdefghijklmnopqrstuvwx\"\n{}",
+                    instance(r#"["a"]"#, &[])
+                ),
+                "not a setting",
+            ),
+            (
+                instance(r#"["a"]"#, &[format!("{ok}account = \"acct-x\"\n")]),
+                "not a setting",
+            ),
+            // The profile's settings (ruling 2).
+            (
+                format!(
+                    "{}[ledger]\nsecond = \"/s/ledger\"\n",
+                    instance(r#"["a"]"#, &[])
+                ),
+                "profile",
+            ),
+            (
+                format!("{}[mcp]\ndoor = true\n", instance(r#"["a"]"#, &[])),
+                "profile",
+            ),
+            (
+                format!("[porter]\nterms = \"1\"\n{}", instance(r#"["a"]"#, &[])),
+                "profile",
+            ),
+            // Not TOML, or a key given twice; the parser's own message,
+            // which quotes the line, is not passed on.
+            (
+                format!(
+                    "{}hash = \"{HASH_A}\"\n",
+                    instance(r#"["a"]"#, std::slice::from_ref(&ok))
+                ),
+                "TOML",
+            ),
+            (format!("{ok}{HASH_A}"), "TOML"),
+            ("".into(), "test_instance"),
+        ];
+        for (text, says) in cases {
+            let e = parse_test_instance(&text)
+                .err()
+                .unwrap_or_else(|| panic!("must refuse: {text}"));
+            assert!(e.contains(says), "{e} (for {text})");
+            for value in [
+                HASH_A,
+                HASH_B,
+                &HASH_A[..16],
+                &HASH_A[1..17],
+                GENESIS,
+                "did:plc:",
+            ] {
+                assert!(!e.contains(value), "{e}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_test_instance_s_debug_holds_no_hash() {
+        let t = parse_test_instance(&instance(
+            r#"["a", "b"]"#,
+            &[pass("a", HASH_A), pass("b", HASH_B)],
+        ))
+        .unwrap();
+        let shown = format!("{t:?}");
+        for value in [HASH_A, HASH_B, GENESIS] {
+            assert!(!shown.contains(value), "{shown}");
+        }
+    }
+
+    #[test]
+    fn the_profile_owns_everything_but_the_test_instance() {
+        // `[test_instance]` is the instance's own file's, never the
+        // profile's: the configuration refuses it by name.
+        let e = parse(&instance(r#"["a"]"#, &[])).unwrap_err();
+        assert!(e.contains("test-instance.toml"), "{e}");
+        // The terms version is read whether or not the interface is on, as
+        // project accounts are created with it (ruling 12).
+        assert_eq!(
+            parse("[porter]\nterms = \"1\"\n").unwrap().terms.as_deref(),
+            Some("1")
+        );
+        assert_eq!(parse(DOOR_ON).unwrap().terms.as_deref(), Some("1"));
+        assert_eq!(parse("").unwrap().terms, None);
+    }
+
+    #[test]
+    fn the_test_instance_file_is_read_only_as_a_private_regular_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("dd-config-ti-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("test-instance.toml");
+        assert_eq!(read_test_instance(&path).unwrap(), None);
+        let text = instance(r#"["a"]"#, &[pass("a", HASH_A)]);
+        std::fs::write(&path, &text).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(read_test_instance(&path).unwrap().unwrap().accounts, ["a"]);
+        // Readable by others.
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+        assert!(read_test_instance(&path).unwrap_err().contains("0640"));
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        // A link, even to a good file; a directory.
+        let link = dir.join("link.toml");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        assert!(
+            read_test_instance(&link)
+                .unwrap_err()
+                .contains("regular file")
+        );
+        let sub = dir.join("sub.toml");
+        std::fs::create_dir(&sub).unwrap();
+        assert!(
+            read_test_instance(&sub)
+                .unwrap_err()
+                .contains("regular file")
+        );
+        // Owned by someone other than the data directory's owner. Making
+        // such a file needs root, so the owner expected is changed instead.
+        use std::os::unix::fs::MetadataExt;
+        let uid = std::fs::metadata(&path).unwrap().uid();
+        assert!(read_test_instance_owned_by(&path, uid).unwrap().is_some());
+        assert!(
+            read_test_instance_owned_by(&path, uid.wrapping_add(1))
+                .unwrap_err()
+                .contains("not owned by the data directory's owner")
+        );
+        // Too large to be one.
+        std::fs::write(&path, " ".repeat(70_000) + &text).unwrap();
+        assert!(read_test_instance(&path).unwrap_err().contains("large"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // --- RFD 0023 U8: the reviewed scratch-instance profile ----------------
+
+    fn deploy() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deploy")
+    }
+
+    /// U8, 0012 W2, 0019 M11: the profile turns the front door on and
+    /// nothing else; the porter's interface is off; the ledger's second
+    /// copies' root is his answer to O3; the terms version is set; and its
+    /// policy resolves to the file beside it in the repository, whichever
+    /// directory the server starts in.
+    #[test]
+    fn the_profile_turns_on_the_front_door_and_nothing_else() {
+        let path = deploy().join("scratch-agent.toml");
+        let text = std::fs::read_to_string(&path).unwrap();
+        let config = read(&path).unwrap();
+        assert_eq!(config.mcp, Some(Mcp { terms: "1".into() }));
+        assert_eq!(config.porter, None);
+        assert_eq!(config.terms.as_deref(), Some("1"));
+        assert_eq!(
+            config.ledger_second,
+            Some(PathBuf::from("/Volumes/dd-agent-ledger"))
+        );
+        let policy = config.policy.unwrap();
+        assert_eq!(
+            policy,
+            std::fs::canonicalize(deploy().join("scratch-agent.policy")).unwrap()
+        );
+        assert!(policy.is_file());
+        // Exactly these tables and keys: no `interface` (off by its
+        // absence), no `[test_instance]` key but the profile's mark, no
+        // allowlist.
+        let t: Table = text.parse().unwrap();
+        let mut keys: Vec<String> = t
+            .iter()
+            .flat_map(|(k, v)| {
+                v.as_table()
+                    .unwrap()
+                    .keys()
+                    .map(move |inner| format!("{k}.{inner}"))
+            })
+            .collect();
+        keys.sort();
+        assert_eq!(
+            keys,
+            [
+                "ledger.second",
+                "mcp.door",
+                "policy.file",
+                "porter.terms",
+                "test_instance.profile"
+            ]
+        );
+        // Marked as a profile, which plain `serve` refuses (J1).
+        assert!(config.test_instance_only);
+    }
+
+    /// RFD 0023 U8, J1: `test_instance.profile` marks a scratch-instance
+    /// profile; it may only be true, and the instance's own keys still
+    /// never go in the configuration, nor the profile's in the instance's
+    /// file (ruling 2).
+    #[test]
+    fn the_profile_mark_is_the_configuration_s_only_test_instance_key() {
+        assert!(!parse("").unwrap().test_instance_only);
+        assert!(
+            parse("[test_instance]\nprofile = true\n")
+                .unwrap()
+                .test_instance_only
+        );
+        for bad in [
+            "[test_instance]\nprofile = false\n",
+            "[test_instance]\nprofile = \"yes\"\n",
+            "[test_instance]\n",
+            "test_instance = true\n",
+        ] {
+            assert!(parse(bad).is_err(), "{bad}");
+        }
+        let e = parse("[test_instance]\nprofile = true\naccounts = [\"a\"]\n").unwrap_err();
+        assert!(e.contains("test-instance.toml"), "{e}");
+        let e = parse_test_instance(&format!("{}profile = true\n", instance(r#"["a"]"#, &[])))
+            .unwrap_err();
+        assert!(e.contains("profile owns"), "{e}");
+    }
+
+    /// U6: the profile's policy grants the base set's two `play` lines and
+    /// nothing more, the reviewed fixture's content.
+    #[test]
+    fn the_profile_s_policy_is_the_base_set_s_play_lines() {
+        use downdelving_core::policy::Policy;
+        let policy = Policy::load(&deploy().join("scratch-agent.policy")).unwrap();
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../core/tests/fixture/policy");
+        assert_eq!(policy, Policy::load(&fixture).unwrap());
+        assert_eq!(
+            policy,
+            Policy::parse(
+                "commands play look go attach detach wait\n\
+                 base play character own\n\
+                 base play character free\n"
+            )
+            .unwrap()
+        );
+    }
+
+    #[test]
+    fn a_relative_path_is_taken_from_the_configuration_s_directory() {
+        let dir = std::env::temp_dir().join(format!("dd-config-rel-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        let path = dir.join("sub/c.toml");
+        std::fs::write(
+            &path,
+            "[ledger]\nsecond = \"../second\"\n[policy]\nfile = \"p\"\n",
+        )
+        .unwrap();
+        let config = read(&path).unwrap();
+        let dir = std::fs::canonicalize(&dir).unwrap();
+        assert_eq!(config.ledger_second, Some(dir.join("sub/../second")));
+        assert_eq!(config.policy, Some(dir.join("sub/p")));
+        // Named by a link elsewhere, the file's own directory still
+        // decides, not the link's (the review of #51, N1).
+        std::fs::create_dir(dir.join("elsewhere")).unwrap();
+        let link = dir.join("elsewhere/c.toml");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        assert_eq!(read(&link).unwrap().policy, Some(dir.join("sub/p")));
+        // An absolute path is kept as it is.
+        std::fs::write(&path, "[policy]\nfile = \"/p/policy\"\n").unwrap();
+        assert_eq!(
+            read(&path).unwrap().policy,
+            Some(PathBuf::from("/p/policy"))
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

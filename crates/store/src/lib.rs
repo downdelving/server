@@ -10,6 +10,13 @@
 //! and revoked to be told of at their next opening (RFD 0008 G4; RFD 0012
 //! W7 step 4, W12; RFD 0019 M14).
 //!
+//! A scratch test instance's store also holds its *instance mark* (RFD
+//! 0023 U2): the instance identifier of its ledger's genesis record, set
+//! once at the instance's first start by [`SqliteStore::mark_instance`], so
+//! that `serve` can refuse a store from another ledger, or an unmarked one,
+//! beside a marked ledger, and refuse a marked store without
+//! `--test-instance` even when no ledger is configured.
+//!
 //! The world loop is the only caller. It holds live state in memory and hands
 //! every change to [`Store::commit`] before it replies, so a killed process
 //! never leaves a half-applied command (P20 a). [`Store`] is the whole
@@ -22,11 +29,11 @@ pub mod passes;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fs::{self, OpenOptions};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::time::Duration;
 
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 
 /// Live state as the store holds it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -131,6 +138,16 @@ const MIGRATIONS: &[&str] = &[
          account TEXT PRIMARY KEY,
          generation INTEGER NOT NULL
      );",
+    // 3 -> 4: a scratch test instance's mark, its ledger's genesis
+    // identifier (RFD 0023 U2). One row at most, set once. On the branch
+    // `front-door/agent-passes` only: if `main` takes another migration 3
+    // or 4 first, this one is renumbered after it by the rule above, and a
+    // test instance's store at this version is discarded with its
+    // instance.
+    "CREATE TABLE instance (
+         id INTEGER PRIMARY KEY CHECK (id = 1),
+         genesis TEXT NOT NULL
+     );",
 ];
 
 /// The SQLite store: one file in the data directory, opened by one process.
@@ -149,7 +166,29 @@ impl SqliteStore {
     /// The file, and the write-ahead log and shared-memory files SQLite keeps
     /// beside it, are made mode 0600 whatever the umask.
     pub fn open(path: &Path) -> Result<SqliteStore, StoreError> {
-        Self::open_inner(path).map_err(|e| match e {
+        Self::open_marking(path, None)
+    }
+
+    /// Creates the store at `path` as a scratch test instance's, marked
+    /// with its ledger's genesis identifier `genesis` in the same
+    /// transaction that gives it its schema (RFD 0023 U2), so that no crash
+    /// leaves it with a schema and no mark. Only a new store is taken:
+    /// nothing at `path`, or a file with no schema, as a crash before that
+    /// transaction leaves ([`StoreLook::Empty`]). A store with a schema,
+    /// marked or not, is refused and left as it was, with no copy made. An
+    /// identifier not in its form is refused before anything is created.
+    /// Errors hold no identifier.
+    pub fn create_marked(path: &Path, genesis: &str) -> Result<SqliteStore, StoreError> {
+        if !enrolment::is_instance_id(genesis) {
+            return Err(StoreError(
+                "store: an instance mark not in its form is refused".into(),
+            ));
+        }
+        Self::open_marking(path, Some(genesis))
+    }
+
+    fn open_marking(path: &Path, mark: Option<&str>) -> Result<SqliteStore, StoreError> {
+        Self::open_inner(path, mark).map_err(|e| match e {
             Opening::Sqlite(rusqlite::Error::SqliteFailure(f, _))
                 if matches!(
                     f.code,
@@ -166,7 +205,7 @@ impl SqliteStore {
         })
     }
 
-    fn open_inner(path: &Path) -> Result<SqliteStore, Opening> {
+    fn open_inner(path: &Path, mark: Option<&str>) -> Result<SqliteStore, Opening> {
         let other = |e: std::io::Error| {
             Opening::Other(StoreError(format!("store {}: {e}", path.display())))
         };
@@ -212,6 +251,14 @@ impl SqliteStore {
         // by a snapshot." A store that has a schema and is about to change
         // it is first copied whole, beside itself, before any migration.
         let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+        // A store born marked is a new one: refused, before any copy or
+        // migration, if it already has a schema.
+        if mark.is_some() && version != 0 {
+            return Err(Opening::Other(StoreError(format!(
+                "store {}: only a new store is marked as a test instance's, and this one has a schema already",
+                path.display()
+            ))));
+        }
         if let Ok(version) = usize::try_from(version)
             && version > 0
             && version < MIGRATIONS.len()
@@ -236,6 +283,19 @@ impl SqliteStore {
             tx.execute_batch(sql)?;
         }
         tx.pragma_update(None, "user_version", MIGRATIONS.len() as i64)?;
+        if let Some(genesis) = mark {
+            // Checked again under the transaction's lock.
+            if version != 0 {
+                return Err(Opening::Other(StoreError(format!(
+                    "store {}: only a new store is marked as a test instance's, and this one has a schema already",
+                    path.display()
+                ))));
+            }
+            tx.execute(
+                "INSERT INTO instance (id, genesis) VALUES (1, ?1)",
+                [genesis],
+            )?;
+        }
         tx.commit()?;
         for suffix in ["", "-wal", "-shm"] {
             let mut p = path.as_os_str().to_owned();
@@ -246,6 +306,173 @@ impl SqliteStore {
             }
         }
         Ok(SqliteStore { conn })
+    }
+}
+
+/// What a look at a store found, changing nothing in it (RFD 0023 U2;
+/// [`SqliteStore::look`]). Its `Debug` holds no identifier.
+#[derive(Clone, PartialEq, Eq)]
+pub enum StoreLook {
+    /// Nothing at the path.
+    Absent,
+    /// A file with no schema: a store whose first transaction never
+    /// committed.
+    Empty,
+    /// A store with a schema and no instance mark.
+    Unmarked,
+    /// A scratch test instance's store, marked with this genesis
+    /// identifier.
+    Marked(String),
+}
+
+impl fmt::Debug for StoreLook {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            StoreLook::Absent => "Absent",
+            StoreLook::Empty => "Empty",
+            StoreLook::Unmarked => "Unmarked",
+            StoreLook::Marked(_) => "Marked(..)",
+        })
+    }
+}
+
+impl SqliteStore {
+    /// Looks at the store at `path` without opening it as [`open`] does:
+    /// it creates nothing, migrates nothing, copies nothing and sets no
+    /// mode, so that `serve` can decide, before anything in the data
+    /// directory changes, whether this store may be served (RFD 0023 U2:
+    /// plain `serve` refuses a marked store; `--test-instance` refuses an
+    /// unmarked one, or one marked for another ledger).
+    ///
+    /// The file is opened for reading and writing, with the same exclusive
+    /// locking a server takes, so a store held by a running server is
+    /// refused here. It must be a regular file, not a link, both before and
+    /// after it is read. (SQLite's own refusal of links refuses any link in
+    /// the path, macOS's `/var` included, so it is not used.) Nothing is written. One
+    /// thing may change on disk, never in content: a write-ahead log left
+    /// by a crash is read, and SQLite folds it into the file and removes it
+    /// when this closes, as any open would.
+    ///
+    /// Refused: a link or anything but a regular file, a file that is not a
+    /// SQLite database, and a schema newer than this server knows.
+    ///
+    /// [`open`]: SqliteStore::open
+    pub fn look(path: &Path) -> Result<StoreLook, StoreError> {
+        let shown = path.display();
+        let looked = || match fs::symlink_metadata(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(StoreError(format!("store {shown}: {e}"))),
+            Ok(m) if !m.file_type().is_file() => {
+                Err(StoreError(format!("store {shown} is not a regular file")))
+            }
+            Ok(m) => Ok(Some((m.dev(), m.ino()))),
+        };
+        let Some(before) = looked()? else {
+            return Ok(StoreLook::Absent);
+        };
+        let found = Self::look_inner(path)?;
+        // What was read must be what was looked at: a link or another file
+        // put in its place meanwhile is refused.
+        if looked()? != Some(before) {
+            return Err(StoreError(format!(
+                "store {shown} changed while it was being looked at"
+            )));
+        }
+        Ok(found)
+    }
+
+    fn look_inner(path: &Path) -> Result<StoreLook, StoreError> {
+        let shown = path.display();
+        let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let fail = |e: rusqlite::Error| match e {
+            rusqlite::Error::SqliteFailure(f, _)
+                if matches!(
+                    f.code,
+                    rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+                ) =>
+            {
+                StoreError(format!(
+                    "store {shown} is in use by another process (is a server already running on this data directory?)"
+                ))
+            }
+            e => StoreError(format!("store {shown} cannot be read: {e}")),
+        };
+        let conn = Connection::open_with_flags(path, flags).map_err(fail)?;
+        conn.busy_timeout(Duration::from_millis(200))
+            .map_err(fail)?;
+        conn.pragma_update(None, "locking_mode", "EXCLUSIVE")
+            .map_err(fail)?;
+        let version: i64 = conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .map_err(fail)?;
+        if usize::try_from(version).map_or(true, |v| v > MIGRATIONS.len()) {
+            return Err(StoreError(format!(
+                "store {shown} has schema version {version}, newer than this server knows ({})",
+                MIGRATIONS.len()
+            )));
+        }
+        let tables: i64 = conn
+            .query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get(0))
+            .map_err(fail)?;
+        if version == 0 && tables == 0 {
+            return Ok(StoreLook::Empty);
+        }
+        let has_instance: bool = conn
+            .query_row(
+                "SELECT count(*) > 0 FROM sqlite_master WHERE type = 'table' AND name = 'instance'",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(fail)?;
+        if !has_instance {
+            return Ok(StoreLook::Unmarked);
+        }
+        let mark: Option<String> = conn
+            .query_row("SELECT genesis FROM instance WHERE id = 1", [], |r| {
+                r.get(0)
+            })
+            .optional()
+            .map_err(fail)?;
+        Ok(mark.map_or(StoreLook::Unmarked, StoreLook::Marked))
+    }
+
+    /// The instance mark: the genesis identifier of the test instance whose
+    /// store this is, or `None` for a store not marked (RFD 0023 U2).
+    pub fn instance(&self) -> Result<Option<String>, StoreError> {
+        Ok(self
+            .conn
+            .query_row("SELECT genesis FROM instance WHERE id = 1", [], |r| {
+                r.get(0)
+            })
+            .optional()?)
+    }
+
+    /// Marks the store as the test instance's whose genesis identifier is
+    /// `genesis`, durably, at the instance's first start. Refused on a store
+    /// already marked, whatever the mark, and for an identifier not in its
+    /// form. Errors hold no identifier.
+    pub fn mark_instance(&mut self, genesis: &str) -> Result<(), StoreError> {
+        if !enrolment::is_instance_id(genesis) {
+            return Err(StoreError(
+                "store: an instance mark not in its form is refused".into(),
+            ));
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Exclusive)?;
+        let marked: bool = tx.query_row("SELECT count(*) > 0 FROM instance", [], |r| r.get(0))?;
+        if marked {
+            return Err(StoreError(
+                "store: the store is already marked as a test instance's; a mark is set once"
+                    .into(),
+            ));
+        }
+        tx.execute(
+            "INSERT INTO instance (id, genesis) VALUES (1, ?1)",
+            [genesis],
+        )?;
+        tx.commit()?;
+        Ok(())
     }
 }
 
@@ -695,6 +922,35 @@ mod tests {
         assert!(!copy.exists());
     }
 
+    /// A store whose schema is newer than this server knows is refused and
+    /// left as it was: no migration, no copy, no version written back. A
+    /// build that has a later migration, such as one that marks a scratch
+    /// test instance's store (RFD 0023 U2), can therefore never have its
+    /// store served by an older build.
+    #[test]
+    fn a_newer_store_is_refused_and_left_alone() {
+        let dir = TempDir::new("newer");
+        let path = dir.0.join("live.sqlite");
+        drop(SqliteStore::open(&path).unwrap());
+        let newer = MIGRATIONS.len() as i64 + 2;
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.pragma_update(None, "user_version", newer).unwrap();
+        }
+        let before = std::fs::read(&path).unwrap();
+        let err = SqliteStore::open(&path).err().expect("must refuse");
+        assert!(err.0.contains("newer than this server knows"), "{err}");
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        for version in 0..=MIGRATIONS.len() + 2 {
+            assert!(!snapshot_path(&path, version).exists());
+        }
+        let conn = Connection::open(&path).unwrap();
+        let version: i64 = conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, newer);
+    }
+
     #[test]
     fn a_new_store_is_not_copied() {
         let dir = TempDir::new("fresh");
@@ -781,6 +1037,118 @@ mod tests {
         assert!(err.0.contains("negative"), "{err}");
     }
 
+    // --- RFD 0023: the store's instance mark --------------------------------
+
+    const INSTANCE: &str = "inst-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const OTHER: &str = "inst-zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz";
+
+    #[test]
+    fn a_new_store_has_no_instance_mark() {
+        let dir = TempDir::new("no-mark");
+        let store = SqliteStore::open(&dir.0.join("live.sqlite")).unwrap();
+        assert_eq!(store.instance().unwrap(), None);
+    }
+
+    #[test]
+    fn an_instance_mark_survives_reopening() {
+        let dir = TempDir::new("mark");
+        let path = dir.0.join("live.sqlite");
+        {
+            let mut store = SqliteStore::open(&path).unwrap();
+            store.mark_instance(INSTANCE).unwrap();
+            assert_eq!(store.instance().unwrap().as_deref(), Some(INSTANCE));
+        }
+        let store = SqliteStore::open(&path).unwrap();
+        assert_eq!(store.instance().unwrap().as_deref(), Some(INSTANCE));
+    }
+
+    #[test]
+    fn a_second_instance_mark_is_refused() {
+        let dir = TempDir::new("mark-twice");
+        let path = dir.0.join("live.sqlite");
+        let mut store = SqliteStore::open(&path).unwrap();
+        store.mark_instance(INSTANCE).unwrap();
+        for genesis in [INSTANCE, OTHER] {
+            let err = store.mark_instance(genesis).unwrap_err();
+            assert!(err.0.contains("already marked"), "{err}");
+            assert!(!err.0.contains(INSTANCE) && !err.0.contains(OTHER), "{err}");
+        }
+        drop(store);
+        let store = SqliteStore::open(&path).unwrap();
+        assert_eq!(store.instance().unwrap().as_deref(), Some(INSTANCE));
+    }
+
+    #[test]
+    fn an_instance_mark_not_in_its_form_is_refused() {
+        let dir = TempDir::new("mark-form");
+        let mut store = SqliteStore::open(&dir.0.join("live.sqlite")).unwrap();
+        for bad in ["", "inst-1", "acct-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"] {
+            let err = store.mark_instance(bad).unwrap_err();
+            assert!(err.0.contains("not in its form"), "{err}");
+        }
+        assert_eq!(store.instance().unwrap(), None);
+    }
+
+    #[test]
+    fn a_version_3_store_migrates_with_no_mark() {
+        let dir = TempDir::new("migrate-3");
+        let path = dir.0.join("live.sqlite");
+        {
+            let conn = Connection::open(&path).unwrap();
+            for sql in &MIGRATIONS[..3] {
+                conn.execute_batch(sql).unwrap();
+            }
+            conn.execute(
+                "INSERT INTO found (account, generation) VALUES ('acct-a', 1)",
+                [],
+            )
+            .unwrap();
+            conn.pragma_update(None, "user_version", 3).unwrap();
+        }
+        let mut store = SqliteStore::open(&path).unwrap();
+        assert_eq!(MIGRATIONS.len(), 4);
+        assert_eq!(store.instance().unwrap(), None);
+        assert_eq!(store.load().unwrap().found["acct-a"], 1);
+        // Its copy, kept before the migration, is version 3 and has no
+        // instance table: copied back, it opens unmarked, which `serve`
+        // refuses beside a marked ledger as a store from another ledger.
+        let old = Connection::open(snapshot_path(&path, 3)).unwrap();
+        let tables: i64 = old
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE name = 'instance'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(tables, 0);
+        // A mark can then be set, once.
+        store.mark_instance(INSTANCE).unwrap();
+        assert_eq!(store.instance().unwrap().as_deref(), Some(INSTANCE));
+    }
+
+    #[test]
+    fn the_instance_table_holds_one_row_of_the_genesis_identifier() {
+        let dir = TempDir::new("mark-table");
+        let path = dir.0.join("live.sqlite");
+        let mut store = SqliteStore::open(&path).unwrap();
+        store.mark_instance(INSTANCE).unwrap();
+        drop(store);
+        let conn = Connection::open(&path).unwrap();
+        let columns: Vec<String> = conn
+            .prepare("SELECT name FROM pragma_table_info('instance') ORDER BY cid")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(columns, ["id", "genesis"]);
+        // The schema itself refuses a second row.
+        assert!(
+            conn.execute("INSERT INTO instance (id, genesis) VALUES (2, ?1)", [OTHER])
+                .is_err()
+        );
+    }
+
     #[test]
     fn a_second_opener_is_refused() {
         let dir = TempDir::new("lock");
@@ -790,5 +1158,157 @@ mod tests {
             .err()
             .expect("second open must fail");
         assert!(err.0.contains("in use by another process"), "{err}");
+    }
+
+    // --- RFD 0023 B2: looking before opening, and a store born marked -------
+
+    #[test]
+    fn a_look_at_a_store_changes_nothing() {
+        let dir = TempDir::new("look");
+        let path = dir.0.join("live.sqlite");
+        // Nothing there: nothing is created.
+        assert_eq!(SqliteStore::look(&path).unwrap(), StoreLook::Absent);
+        assert!(!path.exists());
+        // An empty file, as a crash before the first transaction leaves.
+        std::fs::write(&path, b"").unwrap();
+        assert_eq!(SqliteStore::look(&path).unwrap(), StoreLook::Empty);
+        std::fs::remove_file(&path).unwrap();
+        // Unmarked, then marked; each left byte for byte.
+        drop(SqliteStore::open(&path).unwrap());
+        let before = std::fs::read(&path).unwrap();
+        assert_eq!(SqliteStore::look(&path).unwrap(), StoreLook::Unmarked);
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        let mut store = SqliteStore::open(&path).unwrap();
+        store.mark_instance(INSTANCE).unwrap();
+        drop(store);
+        let before = std::fs::read(&path).unwrap();
+        assert_eq!(
+            SqliteStore::look(&path).unwrap(),
+            StoreLook::Marked(INSTANCE.into())
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        // Its `Debug` holds no identifier.
+        let shown = format!("{:?}", StoreLook::Marked(INSTANCE.into()));
+        assert!(!shown.contains(INSTANCE), "{shown}");
+    }
+
+    #[test]
+    fn a_look_at_an_older_store_migrates_nothing() {
+        // `main`'s version 2, and this branch's version 3 (its snapshot):
+        // unmarked, and neither migrated nor copied by the look.
+        for version in [1usize, 2, 3] {
+            let dir = TempDir::new("look-old");
+            let path = dir.0.join("live.sqlite");
+            {
+                let conn = Connection::open(&path).unwrap();
+                for sql in &MIGRATIONS[..version] {
+                    conn.execute_batch(sql).unwrap();
+                }
+                conn.pragma_update(None, "user_version", version as i64)
+                    .unwrap();
+            }
+            let before = std::fs::read(&path).unwrap();
+            assert_eq!(SqliteStore::look(&path).unwrap(), StoreLook::Unmarked);
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+            assert!(!snapshot_path(&path, version).exists());
+        }
+    }
+
+    #[test]
+    fn a_look_refuses_what_is_not_a_store_it_knows() {
+        let dir = TempDir::new("look-bad");
+        let path = dir.0.join("live.sqlite");
+        std::fs::write(&path, b"not a database, and long enough to say so").unwrap();
+        assert!(SqliteStore::look(&path).is_err());
+        std::fs::remove_file(&path).unwrap();
+        // A link, even to a real store.
+        let real = dir.0.join("real.sqlite");
+        drop(SqliteStore::open(&real).unwrap());
+        std::os::unix::fs::symlink(&real, &path).unwrap();
+        assert!(SqliteStore::look(&path).is_err());
+        std::fs::remove_file(&path).unwrap();
+        // Newer than this server knows.
+        drop(SqliteStore::open(&path).unwrap());
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.pragma_update(None, "user_version", MIGRATIONS.len() as i64 + 1)
+                .unwrap();
+        }
+        let err = SqliteStore::look(&path).unwrap_err();
+        assert!(err.0.contains("newer"), "{err}");
+        // Held by a running server.
+        std::fs::remove_file(&path).unwrap();
+        let _held = SqliteStore::open(&path).unwrap();
+        let err = SqliteStore::look(&path).unwrap_err();
+        assert!(err.0.contains("in use by another process"), "{err}");
+    }
+
+    #[test]
+    fn a_store_born_marked_has_its_mark_from_its_first_transaction() {
+        let dir = TempDir::new("born");
+        let path = dir.0.join("live.sqlite");
+        let store = SqliteStore::create_marked(&path, INSTANCE).unwrap();
+        assert_eq!(store.instance().unwrap().as_deref(), Some(INSTANCE));
+        drop(store);
+        assert_eq!(
+            SqliteStore::look(&path).unwrap(),
+            StoreLook::Marked(INSTANCE.into())
+        );
+        // Over an empty file, as a crash before that transaction leaves.
+        let path = dir.0.join("empty.sqlite");
+        std::fs::write(&path, b"").unwrap();
+        drop(SqliteStore::create_marked(&path, INSTANCE).unwrap());
+        assert_eq!(
+            SqliteStore::look(&path).unwrap(),
+            StoreLook::Marked(INSTANCE.into())
+        );
+    }
+
+    #[test]
+    fn a_store_with_a_schema_is_never_born_marked() {
+        // Unmarked or marked, a store that has a schema is not new: it is
+        // refused and left alone, with no migration copy made.
+        let dir = TempDir::new("born-old");
+        let path = dir.0.join("live.sqlite");
+        drop(SqliteStore::open(&path).unwrap());
+        let before = std::fs::read(&path).unwrap();
+        for genesis in [INSTANCE, OTHER] {
+            let err = SqliteStore::create_marked(&path, genesis)
+                .err()
+                .expect("must refuse");
+            assert!(err.0.contains("only a new store"), "{err}");
+            assert!(!err.0.contains(genesis), "{err}");
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert_eq!(SqliteStore::look(&path).unwrap(), StoreLook::Unmarked);
+        // A mark not in its form is refused before anything is made.
+        let path = dir.0.join("new.sqlite");
+        assert!(SqliteStore::create_marked(&path, "inst-1").is_err());
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn a_version_2_store_migrates_through_3_and_4_with_no_mark() {
+        // `main`'s store, at its version 2, opened by this branch: both of
+        // the branch's migrations in one open, one copy kept, no mark.
+        let dir = TempDir::new("migrate-2");
+        let path = dir.0.join("live.sqlite");
+        {
+            let conn = Connection::open(&path).unwrap();
+            for sql in &MIGRATIONS[..2] {
+                conn.execute_batch(sql).unwrap();
+            }
+            conn.pragma_update(None, "user_version", 2).unwrap();
+        }
+        let store = SqliteStore::open(&path).unwrap();
+        assert_eq!(store.instance().unwrap(), None);
+        drop(store);
+        assert!(snapshot_path(&path, 2).exists());
+        assert!(!snapshot_path(&path, 3).exists());
+        let conn = Connection::open(&path).unwrap();
+        let version: i64 = conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, 4);
     }
 }
