@@ -81,8 +81,7 @@
 //! - a pass record in a marked ledger names a project account created
 //!   before it, carries that account's creation terms, and expires no more
 //!   than [`PROJECT_PASS_LIFETIME`] after its entry's time, as
-//!   [`Enrolment::settle_project_passes`] writes it, so the day's cap rests
-//!   on no forgery short of rewriting the chain;
+//!   [`Enrolment::settle_project_passes`] writes it;
 //! - a marked ledger holds no acceptance: `admit` is refused there, and a
 //!   project account's terms are in its creation record.
 //!
@@ -98,9 +97,32 @@
 //!   Q4), whichever record comes first, in one entry or in two;
 //! - no project account is created after a pass record naming its
 //!   identifier, which could otherwise carry any expiry;
-//! - on an unmarked ledger, a project account's pass record expires no more
-//!   than [`PROJECT_PASS_CEILING`], seven days, after its entry's time (RFD
-//!   0025 K6.3). A DID account's passes are not held to it.
+//! - on an unmarked ledger, a project account's pass record carries the
+//!   account's creation terms and expires no more than
+//!   [`PROJECT_PASS_CEILING`], seven days, after its entry's time (RFD 0025
+//!   K6.3). A DID account's passes are not held to it.
+//!
+//! *The server's clock at replay* (the review of #59). An entry's time is
+//! only what was written: a chain-valid entry appended by hand may carry
+//! any time, and a cap measured from it alone caps nothing. So
+//! [`Enrolment::start`] takes the server's clock, and keeps the server shut,
+//! by name:
+//!
+//! - on any entry, of any account, dated more than [`CLOCK_SKEW`], five
+//!   minutes, after that clock;
+//! - on any project account's pass record expiring more than its cap after
+//!   that clock: [`PROJECT_PASS_LIFETIME`] on a test instance,
+//!   [`PROJECT_PASS_CEILING`] on a served world. A record this code wrote,
+//!   at a time no later than the clock, never does; one that does is forged
+//!   or broken, and is not trimmed.
+//!
+//! The cost: a clock set back further than the skew, or than a pass's
+//! slack, keeps the start shut until the clock is right. Entry times going
+//! backwards are *not* refused: this code writes each entry at the clock as
+//! it reads it, so a clock stepped back between two writes writes one
+//! earlier than the last, and refusing that would shut a world on records
+//! this code wrote. With the two rules above, an earlier time gains a
+//! forger nothing: every cap is measured from the clock as well.
 //!
 //! `admit` on a marked ledger is refused before anything is written, as
 //! defence in depth: on a test instance the porter's interface is refused
@@ -142,8 +164,8 @@
 //! the account was created with.
 //!
 //! *Ending them* (RFD 0025 K7 off). [`Enrolment::revoke_project_passes`]
-//! writes one entry revoking every live pass of every project account, and
-//! nothing when none is live. A DID account's passes are untouched.
+//! writes one entry revoking every pass of every project account not yet
+//! revoked, expired or not, and nothing when there is none. A DID account's passes are untouched.
 //!
 //! No error or `Debug` here holds a DID or a hash. Account identifiers
 //! appear in answers and in the interface's log (M7, M11).
@@ -160,6 +182,11 @@ use crate::ledger::{
     TEST_INSTANCE_MARK,
 };
 use crate::passes::{Lookup, PassTable, Refusal, Revoked};
+
+/// How far ahead of the server's clock a ledger entry may be dated at
+/// replay: five minutes, for a clock stepped back a little since the entry
+/// was written (see the module's documentation).
+pub const CLOCK_SKEW: u64 = 5 * 60;
 
 /// How long a pass lives: 30 days, RFD 0008 I4's guess, which M14 keeps.
 pub const PASS_LIFETIME: u64 = 30 * 24 * 60 * 60;
@@ -372,7 +399,7 @@ impl fmt::Display for ProjectPassError {
                 "the project pass lifetime is none, or longer than this ledger allows: seven days on a served world (RFD 0025 K6), 24 hours on a test instance (RFD 0023 U3)",
             ),
             ProjectPassError::NotAProjectAccount { .. } => {
-                f.write_str("names no project account of this test instance")
+                f.write_str("names no project account of this ledger")
             }
             ProjectPassError::Invalid { .. } => {
                 f.write_str("has a hash that is not a SHA-256 in lowercase hex")
@@ -560,10 +587,20 @@ impl fmt::Debug for Enrolment {
 }
 
 impl Enrolment {
-    /// Replays every entry the ledger opened with. An error means the
-    /// ledger holds records this server cannot read with certainty, and the
-    /// server stays shut (A6).
-    pub fn start(ledger: Ledger, entries: &[Entry]) -> Result<Enrolment, LedgerError> {
+    /// Replays every entry the ledger opened with, at `now` by the server's
+    /// clock. An error means the ledger holds records this server cannot
+    /// read with certainty, or dated beyond that clock (see the module's
+    /// documentation), and the server stays shut (A6).
+    pub fn start(ledger: Ledger, entries: &[Entry], now: u64) -> Result<Enrolment, LedgerError> {
+        if let Some(entry) = entries
+            .iter()
+            .find(|entry| entry.time > now.saturating_add(CLOCK_SKEW))
+        {
+            return Err(LedgerError(format!(
+                "ledger entry {} is dated more than five minutes after this server's clock: the clock is behind, or the ledger is forged; the server stays shut",
+                entry.seq
+            )));
+        }
         let mut e = Enrolment {
             ledger,
             passes: PassTable::replay(entries)?,
@@ -578,7 +615,34 @@ impl Enrolment {
             e.apply_project(entry)?;
             e.apply_accounts(entry)?;
         }
+        e.check_project_expiries(entries, now)?;
         Ok(e)
+    }
+
+    /// Keeps the server shut on a project account's pass record expiring
+    /// more than its cap after `now` (see the module's documentation).
+    fn check_project_expiries(&self, entries: &[Entry], now: u64) -> Result<(), LedgerError> {
+        let (cap, said) = match self.instance {
+            Some(_) => (PROJECT_PASS_LIFETIME, "24 hours (RFD 0023 U3)"),
+            None => (PROJECT_PASS_CEILING, "seven days (RFD 0025 K6)"),
+        };
+        let latest = now.saturating_add(cap);
+        for entry in entries {
+            for record in &entry.records {
+                if let Record::Pass {
+                    account, expires, ..
+                } = record
+                    && *expires > latest
+                    && self.project_account_of(account).is_some()
+                {
+                    return Err(LedgerError(format!(
+                        "ledger entry {}: a project account's pass record expires more than {said} after this server's clock: the clock is behind, or the ledger is forged; the server stays shut",
+                        entry.seq
+                    )));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Takes in an entry's genesis and project accounts, holding a marked
@@ -696,11 +760,18 @@ impl Enrolment {
                     passed_here.insert(account);
                 }
                 Record::Pass {
-                    account, expires, ..
+                    account,
+                    terms,
+                    expires,
+                    ..
                 } => {
-                    if project.iter().any(|p| &p.account == account)
-                        && *expires > entry.time.saturating_add(PROJECT_PASS_CEILING)
-                    {
+                    let p = project.iter().find(|p| &p.account == account);
+                    if p.is_some_and(|p| *terms != p.terms) {
+                        return shut(
+                            "a project account's pass record carries terms other than its creation terms",
+                        );
+                    }
+                    if p.is_some() && *expires > entry.time.saturating_add(PROJECT_PASS_CEILING) {
                         return shut(
                             "a project account's pass record expires more than seven days after it was issued (RFD 0025 K6)",
                         );
@@ -1092,9 +1163,12 @@ impl Enrolment {
         Ok(settled)
     }
 
-    /// RFD 0025 K7 off: revokes, at `now`, every live pass of every project
-    /// account, in one entry, and returns how many. Writes nothing when none
-    /// is live. A DID account's passes are untouched.
+    /// RFD 0025 K7 off: revokes, at `now`, every pass of every project
+    /// account not yet revoked in the ledger, expired or not, as
+    /// [`Enrolment::settle_project_passes`] does, in one entry, and returns
+    /// how many; so none is live again however the clock moves. Writes
+    /// nothing when every one is revoked already. A DID account's passes are
+    /// untouched.
     ///
     /// If the ledger refuses the entry, each pass is held revoked in memory
     /// until the server restarts, and the error says so; the caller keeps
@@ -1104,7 +1178,7 @@ impl Enrolment {
             .project
             .iter()
             .flat_map(|p| self.passes.hashes_of(&p.account))
-            .filter(|h| matches!(self.passes.lookup_hash(h, now), Lookup::Live(_)))
+            .filter(|h| !self.passes.revoked_in_ledger(h))
             .map(str::to_string)
             .collect();
         hashes.sort_unstable();

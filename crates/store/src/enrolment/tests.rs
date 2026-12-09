@@ -11,6 +11,9 @@ use std::io;
 use std::path::PathBuf;
 
 const DAY: u64 = 86_400;
+/// The clock most tests replay at: after every entry they write, so that
+/// replay's clock checks pass and the test is about something else.
+const CLOCK: u64 = u64::MAX;
 const DID_A: &str = "did:plc:abcdefghijklmnopqrstuvwx";
 const DID_B: &str = "did:plc:zyxwvutsrqponmlkjihgfedc";
 
@@ -38,7 +41,13 @@ impl Dir {
     /// Opens the ledger and replays it, as a start does.
     fn start(&self) -> Enrolment {
         let opened = self.opened();
-        Enrolment::start(opened.ledger, &opened.entries).unwrap()
+        Enrolment::start(opened.ledger, &opened.entries, CLOCK).unwrap()
+    }
+
+    /// As [`Dir::start`], with the server's clock at `now`.
+    fn start_at(&self, now: u64) -> Enrolment {
+        let opened = self.opened();
+        Enrolment::start(opened.ledger, &opened.entries, now).unwrap()
     }
 
     /// The data directory's copy, read as it stands, without the lock an
@@ -268,7 +277,7 @@ fn a_refused_ledger_write_gives_no_pass() {
     {
         let mut opened = d.opened();
         opened.ledger.set_sink(1, Box::new(Failing));
-        let mut e = Enrolment::start(opened.ledger, &opened.entries).unwrap();
+        let mut e = Enrolment::start(opened.ledger, &opened.entries, CLOCK).unwrap();
         let err = e.admit(1_000, DID_A, Some("1"), "1", &hash(1)).unwrap_err();
         assert!(matches!(err, AdmitError::Ledger(_)));
         holds_no_did_or_hash(&format!("{err:?} {err}"));
@@ -479,7 +488,7 @@ fn one_did_bound_twice_keeps_the_server_shut() {
                 .unwrap();
         }
         let opened = d.opened();
-        let err = Enrolment::start(opened.ledger, &opened.entries).expect_err("shut");
+        let err = Enrolment::start(opened.ledger, &opened.entries, CLOCK).expect_err("shut");
         assert!(err.0.contains("stays shut"), "{err}");
         holds_no_did_or_hash(&err.0);
         assert!(!err.0.contains("acct-"), "{err}");
@@ -538,7 +547,7 @@ impl Dir {
     /// Opens and replays the ledger, as a start does.
     fn replay(&self) -> Result<Enrolment, LedgerError> {
         let opened = self.opened();
-        Enrolment::start(opened.ledger, &opened.entries)
+        Enrolment::start(opened.ledger, &opened.entries, CLOCK)
     }
 
     /// Replays a forged ledger, which must keep the server shut, and checks
@@ -1695,7 +1704,7 @@ fn a_settling_entry_left_behind_is_replayed_and_not_repeated() {
         "{:?}",
         opened.notes
     );
-    let mut e = Enrolment::start(opened.ledger, &opened.entries).unwrap();
+    let mut e = Enrolment::start(opened.ledger, &opened.entries, CLOCK).unwrap();
     assert_eq!(live_account(&e, 1, NOW + 1), Some(a));
     let len = d.entries().len();
     assert_eq!(
@@ -2070,18 +2079,20 @@ fn served_with_passes(d: &Dir) {
 }
 
 #[test]
-fn revoke_project_passes_takes_only_live_project_passes_in_one_entry() {
-    // RFD 0025 K7 off: every live project pass is revoked at start.
+fn revoke_project_passes_takes_every_unrevoked_project_pass_in_one_entry() {
+    // RFD 0025 K7 off: every project pass not yet revoked is revoked at
+    // start, the expired one included, as `settle` does, so that none is
+    // live again whatever the clock does later (review of #59, point 3).
     let d = dir("served-revoke");
     served_with_passes(&d);
     let mut e = d.start();
     let len = d.entries().len();
-    assert_eq!(e.revoke_project_passes(NOW), Ok(2));
+    assert_eq!(e.revoke_project_passes(NOW), Ok(3));
     let entries = d.entries();
     assert_eq!(entries.len(), len + 1);
     let last = entries.last().unwrap();
     assert_eq!(last.time, NOW);
-    let mut want: Vec<Record> = [hash(1), hash(2)]
+    let mut want: Vec<Record> = [hash(1), hash(2), hash(3)]
         .into_iter()
         .map(|hash| Record::Revocation {
             hash_fn: "sha-256".into(),
@@ -2103,7 +2114,7 @@ fn revoke_project_passes_takes_only_live_project_passes_in_one_entry() {
     drop(e);
     let mut e = d.start();
     check(&e);
-    // None is live now: nothing is written.
+    // None is left unrevoked now: nothing is written.
     assert_eq!(e.revoke_project_passes(NOW + 2), Ok(0));
     assert_eq!(d.entries().len(), len + 1);
 }
@@ -2159,4 +2170,183 @@ fn the_new_errors_show_no_hash_or_genesis() {
     let shown = format!("{p:?} {:?}", declare_served("a", 1, NOW + 60));
     holds_no_did_or_hash(&shown);
     assert!(!shown.contains(INSTANCE), "{shown}");
+}
+
+// --- Review of #59: replay against the server's clock ---------------------------
+
+impl Dir {
+    /// Writes each entry at the time given, through the ledger, which
+    /// checks no values: a forged ledger with a correct chain.
+    fn forge_at(&self, entries: Vec<(u64, Vec<Record>)>) {
+        let mut opened = self.opened();
+        for (time, records) in entries {
+            opened.ledger.append(time, records).unwrap();
+        }
+    }
+
+    /// Replays the ledger with the server's clock at `now`.
+    fn replay_at(&self, now: u64) -> Result<Enrolment, LedgerError> {
+        let opened = self.opened();
+        Enrolment::start(opened.ledger, &opened.entries, now)
+    }
+
+    /// As [`Dir::replay_at`], which must keep the server shut; the error,
+    /// checked to name no identifier.
+    fn shut_at(&self, now: u64) -> String {
+        let err = self
+            .replay_at(now)
+            .expect_err("the server must stay shut")
+            .0;
+        assert!(err.contains("stays shut"), "{err}");
+        for value in [INSTANCE, ACCT_A, ACCT_B, ACCT_C, "did:plc:"] {
+            assert!(!err.contains(value), "{err}");
+        }
+        holds_no_did_or_hash(&err);
+        err
+    }
+}
+
+const SKEW: u64 = 5 * 60;
+
+#[test]
+fn the_clock_skew_replay_allows_is_five_minutes() {
+    assert_eq!(CLOCK_SKEW, SKEW);
+}
+
+#[test]
+fn a_project_pass_dated_in_the_future_keeps_the_server_shut() {
+    // The review's probe: one appended entry, dated ten years on, whose
+    // pass sits within the ceiling of its own entry's time. Marked and
+    // unmarked ledgers alike.
+    let far = 100 + 10 * 365 * DAY;
+    let d = dir("clock-far-served");
+    d.forge_at(vec![
+        (100, vec![account(ACCT_A, "a")]),
+        (far, vec![a_pass(ACCT_A, 1, "1", far + CEILING)]),
+    ]);
+    let err = d.shut_at(200);
+    assert!(err.contains("ledger entry 1"), "{err}");
+    let d = dir("clock-far-marked");
+    d.forge_at(vec![
+        (100, vec![genesis()]),
+        (100, vec![account(ACCT_A, "a")]),
+        (far, vec![a_pass(ACCT_A, 1, "1", far + LIFE)]),
+    ]);
+    d.shut_at(200);
+    // At the end of the clock too.
+    let d = dir("clock-max");
+    d.forge_at(vec![
+        (100, vec![account(ACCT_A, "a")]),
+        (u64::MAX - 10, vec![a_pass(ACCT_A, 1, "1", u64::MAX)]),
+    ]);
+    d.shut_at(200);
+}
+
+#[test]
+fn an_entry_beyond_the_skew_keeps_any_ledger_shut() {
+    // Ruling (b): any entry more than five minutes ahead of the server's
+    // clock, a DID account's included, refuses the start by name.
+    let now = 10_000;
+    let d = dir("clock-skew-did");
+    d.forge_at(vec![
+        (100, vec![a_binding(ACCT_C)]),
+        (now + SKEW + 1, vec![a_pass(ACCT_C, 1, "1", now + DAY)]),
+    ]);
+    let err = d.shut_at(now);
+    assert!(err.contains("ledger entry 1"), "{err}");
+    assert!(err.contains("five minutes"), "{err}");
+    // Five minutes ahead exactly replays.
+    let d = dir("clock-skew-did-ok");
+    d.forge_at(vec![
+        (100, vec![a_binding(ACCT_C)]),
+        (now + SKEW, vec![a_pass(ACCT_C, 1, "1", now + DAY)]),
+    ]);
+    assert!(d.replay_at(now).is_ok());
+}
+
+#[test]
+fn a_project_pass_beyond_the_cap_from_now_keeps_the_server_shut() {
+    // Ruling (a): within the skew, an entry's own ceiling could still put a
+    // pass past now + cap; replay refuses it by name. Exactly now + cap
+    // replays. Seven days on a served world, a day on a test instance.
+    let now = 10_000;
+    for (tag, marked, cap) in [
+        ("clock-cap-served", false, CEILING),
+        ("clock-cap-marked", true, LIFE),
+    ] {
+        for (expires, ok) in [(now + cap, true), (now + cap + 1, false)] {
+            let d = dir(&format!("{tag}-{ok}"));
+            let mut entries = Vec::new();
+            if marked {
+                entries.push((100, vec![genesis()]));
+            }
+            entries.push((100, vec![account(ACCT_A, "a")]));
+            entries.push((now + SKEW, vec![a_pass(ACCT_A, 1, "1", expires)]));
+            d.forge_at(entries);
+            if ok {
+                let e = d.replay_at(now).unwrap();
+                assert_eq!(live_account(&e, 1, now), Some(ACCT_A.into()));
+            } else {
+                let err = d.shut_at(now);
+                assert!(err.contains("this server's clock"), "{tag}: {err}");
+            }
+        }
+    }
+}
+
+#[test]
+fn entry_times_going_backwards_still_replay() {
+    // Ruling (b), its second half, kept as a finding: this code writes
+    // each entry at the server's clock as it reads it, so a clock stepped
+    // back between two writes, at a run or across a restart within the
+    // skew, writes an entry earlier than the one before. Refusing that
+    // would shut a world on records this code wrote. Pinned as it stands.
+    let d = dir("clock-backwards");
+    d.forge_at(vec![
+        (500, vec![a_binding(ACCT_C)]),
+        (400, vec![a_pass(ACCT_C, 1, "1", 400 + DAY)]),
+    ]);
+    assert!(d.replay_at(1_000).is_ok());
+    // And this code writes one so, given such a clock.
+    let d = dir("clock-backwards-written");
+    let mut e = d.start_at(1_000);
+    e.admit(1_000, DID_A, Some("1"), "1", &hash(1)).unwrap();
+    e.admit(900, DID_A, None, "1", &hash(2)).unwrap();
+    drop(e);
+    let times: Vec<u64> = d.entries().iter().map(|e| e.time).collect();
+    assert_eq!(times, [1_000, 900]);
+    assert!(d.replay_at(1_000).is_ok());
+}
+
+#[test]
+fn a_revoked_pass_stays_revoked_however_the_clock_moves() {
+    // Review of #59, point 3: K7 off at 400 finds pass 3 expired at 150 and
+    // revokes it all the same; a restart with the clock back at 140, within
+    // the skew of every entry, does not bring it back.
+    let d = dir("clock-revoked");
+    d.forge_at(vec![
+        (100, vec![account(ACCT_A, "a")]),
+        (101, vec![a_pass(ACCT_A, 3, "1", 150)]),
+    ]);
+    let mut e = d.start_at(400);
+    assert_eq!(e.revoke_project_passes(400), Ok(1));
+    drop(e);
+    let e = d.start_at(140);
+    assert_eq!(live_account(&e, 3, 140), None);
+}
+
+#[test]
+fn a_project_pass_with_other_terms_keeps_an_unmarked_ledger_shut() {
+    // Review of #59, point 2: as on a marked ledger.
+    let err = dir("served-terms").shut(vec![
+        vec![account(ACCT_A, "a")],
+        vec![a_pass(ACCT_A, 1, "zzz", 101 + 60)],
+    ]);
+    assert!(err.contains("terms"), "{err}");
+}
+
+#[test]
+fn a_label_for_no_project_account_is_not_said_to_be_a_test_instance_s() {
+    let shown = ProjectPassError::NotAProjectAccount { label: "c".into() }.to_string();
+    assert!(!shown.contains("test instance"), "{shown}");
 }

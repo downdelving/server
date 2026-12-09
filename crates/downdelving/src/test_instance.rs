@@ -551,7 +551,7 @@ fn mark_new(data: &Path, root: &Path, id: &str, now: u64) -> Result<Enrolment, S
                     .to_string(),
             );
         }
-        let mut enrolment = Enrolment::start(opened.ledger, &opened.entries)
+        let mut enrolment = Enrolment::start(opened.ledger, &opened.entries, now)
             .map_err(|e| format!("the ledger cannot be replayed, so the server stays shut: {e}"))?;
         mark_durably(&mut enrolment, data, &own, id, now)?;
         Ok(enrolment)
@@ -684,7 +684,7 @@ pub fn reopen(
     for note in &opened.notes {
         say(format!("ledger: {note}"));
     }
-    let mut enrolment = Enrolment::start(opened.ledger, &opened.entries)
+    let mut enrolment = Enrolment::start(opened.ledger, &opened.entries, now)
         .map_err(|e| format!("the ledger cannot be replayed, so the server stays shut: {e}"))?;
     if enrolment.instance() != Some(instance.as_str()) {
         return Err(

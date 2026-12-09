@@ -894,7 +894,8 @@ fn a_marked_ledger_opens_unchanged_and_shows_its_mark() {
     let opened = d.open().unwrap();
     assert!(opened.notes.is_empty());
     assert!(is_marked(&opened.entries));
-    let e = crate::enrolment::Enrolment::start(opened.ledger, &opened.entries).unwrap();
+    let e =
+        crate::enrolment::Enrolment::start(opened.ledger, &opened.entries, 1_766_000_000).unwrap();
     assert_eq!(e.instance(), Some("inst-abcdefghijklmnopqrstuvwxyz234567"));
     assert_eq!(e.project_accounts().len(), 2);
     drop(e);
@@ -924,7 +925,8 @@ fn a_project_account_in_an_unmarked_ledger_replays_unmarked() {
     write_lines(&d.second(), &ls);
     let opened = d.open().unwrap();
     assert!(!is_marked(&opened.entries));
-    let e = crate::enrolment::Enrolment::start(opened.ledger, &opened.entries).unwrap();
+    let e =
+        crate::enrolment::Enrolment::start(opened.ledger, &opened.entries, 1_766_000_000).unwrap();
     assert_eq!(e.instance(), None);
     assert_eq!(e.project_accounts().len(), 1);
 }

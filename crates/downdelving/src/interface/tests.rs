@@ -636,7 +636,17 @@ fn a_revocation_through_the_interface_is_seen_by_a_second_holder() {
     };
     let opened =
         downdelving_store::ledger::open(&d.0.join("ledger"), &second.0.join("ledger")).unwrap();
-    let table = share(Enrolment::start(opened.ledger, &opened.entries).unwrap());
+    let table = share(
+        Enrolment::start(
+            opened.ledger,
+            &opened.entries,
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs(),
+        )
+        .unwrap(),
+    );
     let door = table.clone();
     let mut h = Handler::new(table, &d.0, "1");
 
