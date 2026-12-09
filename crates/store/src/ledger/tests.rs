@@ -894,7 +894,8 @@ fn a_marked_ledger_opens_unchanged_and_shows_its_mark() {
     let opened = d.open().unwrap();
     assert!(opened.notes.is_empty());
     assert!(is_marked(&opened.entries));
-    let e = crate::enrolment::Enrolment::start(opened.ledger, &opened.entries).unwrap();
+    let e =
+        crate::enrolment::Enrolment::start(opened.ledger, &opened.entries, 1_766_000_000).unwrap();
     assert_eq!(e.instance(), Some("inst-abcdefghijklmnopqrstuvwxyz234567"));
     assert_eq!(e.project_accounts().len(), 2);
     drop(e);
@@ -912,9 +913,10 @@ fn a_marked_ledger_opens_unchanged_and_shows_its_mark() {
 }
 
 #[test]
-fn a_project_account_in_an_unmarked_ledger_does_not_replay() {
-    // An `account` record after an ordinary entry opens as a ledger entry,
-    // and replay refuses it at its own entry.
+fn a_project_account_in_an_unmarked_ledger_replays_unmarked() {
+    // RFD 0022 S6: an `account` record after an ordinary entry opens as a
+    // ledger entry and replays, as a served world's project account; the
+    // ledger stays unmarked.
     let d = dir("account-later");
     let first = written(&d, 1).remove(0);
     let mut ls = lines(&d.primary());
@@ -923,11 +925,10 @@ fn a_project_account_in_an_unmarked_ledger_does_not_replay() {
     write_lines(&d.second(), &ls);
     let opened = d.open().unwrap();
     assert!(!is_marked(&opened.entries));
-    let err = crate::enrolment::Enrolment::start(opened.ledger, &opened.entries)
-        .expect_err("an account record in an unmarked ledger must not replay");
-    assert!(err.0.contains("ledger entry 1"), "{err}");
-    assert!(err.0.contains("stays shut"), "{err}");
-    assert!(!err.0.contains("acct-"), "{err}");
+    let e =
+        crate::enrolment::Enrolment::start(opened.ledger, &opened.entries, 1_766_000_000).unwrap();
+    assert_eq!(e.instance(), None);
+    assert_eq!(e.project_accounts().len(), 1);
 }
 
 // --- A ledger `serve` does not open (RFD 0023 J1) ---------------------------

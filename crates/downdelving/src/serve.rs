@@ -195,7 +195,7 @@ pub fn run(
                     }
                     let entries = opened.entries.len();
                     let enrolment =
-                        Enrolment::start(opened.ledger, &opened.entries).map_err(|e| {
+                        Enrolment::start(opened.ledger, &opened.entries, now).map_err(|e| {
                             format!("the ledger cannot be replayed, so the server stays shut: {e}")
                         })?;
                     // Looked at above already; replay says it again.
