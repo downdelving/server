@@ -110,17 +110,20 @@
 //!
 //! - on any entry, of any account, dated more than [`CLOCK_SKEW`], five
 //!   minutes, after that clock;
-//! - on any project account's pass record expiring more than its cap and
-//!   [`CLOCK_SKEW`] after that clock: [`PROJECT_PASS_LIFETIME`] on a test
-//!   instance, [`PROJECT_PASS_CEILING`] on a served world. A record this
-//!   code wrote, at a time no later than the clock and the skew, never
-//!   does; one that does is forged or broken, and is not trimmed. The skew
-//!   is allowed here as for entries (controller's ruling after #59), so a
+//! - on any project account's pass record expiring more than its cap
+//!   after that clock: [`PROJECT_PASS_LIFETIME`] on a test instance, with
+//!   no skew (RFD 0023 U3 step 2, "more than 24 hours off"; the
+//!   controller's ruling on #62); [`PROJECT_PASS_CEILING`] and
+//!   [`CLOCK_SKEW`] on a served world. On a served world the skew is
+//!   allowed here as for entries (controller's ruling after #59), so a
 //!   pass issued at its full cap does not keep a restart shut whose clock
-//!   is seconds behind; a forged pass record so lives at most its cap and
-//!   five minutes. With the entry check and the replay ceilings above,
-//!   which bound a pass to the same instant, this check is a second,
-//!   independent bound.
+//!   is seconds behind, and a forged pass record so lives at most its cap
+//!   and five minutes; a record this code wrote never trips it. On a test
+//!   instance a pass issued at its full day does keep a restart shut
+//!   whose clock has gone back since, as before #59's ruling, and a forged
+//!   record lives at most the day. With the entry check and the replay
+//!   ceilings above, which bound a pass to the same instant on a served
+//!   world, this check is a second, independent bound.
 //!
 //! Each refusal names, in UTC, the server's clock, the entry's time or the
 //! pass's expiry, and the gap, so that a boot before time sync (a gap of
@@ -731,11 +734,15 @@ impl Enrolment {
             Some(_) => (PROJECT_PASS_LIFETIME, "24 hours (RFD 0023 U3)"),
             None => (PROJECT_PASS_CEILING, "seven days (RFD 0025 K6)"),
         };
-        // The skew the entry check allows, allowed here too, so that a pass
-        // issued at its full cap does not keep a restart shut whose clock is
-        // a little behind (controller's ruling after #59). A forged pass
-        // record so lives at most the cap and the skew.
-        let latest = now.saturating_add(CLOCK_SKEW).saturating_add(cap);
+        // On a served world, the skew the entry check allows is allowed here
+        // too, so that a pass issued at its full cap does not keep a restart
+        // shut whose clock is a little behind (controller's ruling after
+        // #59); a forged pass record so lives at most the cap and the skew.
+        // On a test instance there is none: RFD 0023 U3 step 2 refuses a
+        // `not_after` "more than 24 hours off", replayed as declared (the
+        // controller's ruling on #62).
+        let skew = declared_skew(self.instance.is_some());
+        let latest = now.saturating_add(skew).saturating_add(cap);
         for entry in entries {
             for record in &entry.records {
                 if let Record::Pass {
@@ -745,9 +752,10 @@ impl Enrolment {
                     && self.project_account_of(account).is_some()
                 {
                     return Err(LedgerError(format!(
-                        "ledger entry {}: a project account's pass record expires at {} (UTC), more than {said} and five minutes after this server's clock, {} (UTC), by {}: the clock is behind, or the ledger is forged; the server stays shut",
+                        "ledger entry {}: a project account's pass record expires at {} (UTC), more than {said}{} after this server's clock, {} (UTC), by {}: the clock is behind, or the ledger is forged; the server stays shut",
                         entry.seq,
                         utc(*expires),
+                        if skew > 0 { " and five minutes" } else { "" },
                         utc(now),
                         gap(*expires - latest)
                     )));
