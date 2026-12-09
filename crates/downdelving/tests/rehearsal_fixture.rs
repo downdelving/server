@@ -23,8 +23,10 @@
 //! - all three paths are absolute, with no `..`;
 //! - nothing at all is at `<data>` or at the second copy's path, not even a
 //!   link, so it can never write into an existing ledger;
-//! - `<pass-dir>` lies outside `<data>`, links resolved, is no link itself,
-//!   and holds no `fake-did.pass`;
+//! - `<pass-dir>` lies outside `<data>`, links resolved and compared by
+//!   the directories' identity and the name without letter case, so a
+//!   case-folding file system cannot hide it; is no link itself; and holds
+//!   no `fake-did.pass`;
 //! - `<data>`'s directory and the second copy's directory (or, if that is
 //!   to be made, its parent) exist, and are on different devices (RFD 0006
 //!   P32), so an unmounted image is refused, not written to the boot disk.
@@ -37,6 +39,10 @@
 //! prints neither the pass, its hash nor the DID. The DID is a constant of
 //! the fake set the tree uses (RFD 0019 M17); nothing here reads the
 //! allowlist, `registry/allowlist.toml` or the owner record.
+//!
+//! A failure after the checks (a refused write, say) can leave `<data>`
+//! and the second copy's directory made; delete both by hand before
+//! running it again, since it then refuses them as existing.
 //!
 //! The normal tests below pin the refusals, with temporary directories
 //! only, and that a refusal changes nothing. The write itself is run only
@@ -118,7 +124,7 @@ fn prepare(data: &Path, second: &Path, pass_dir: &Path) -> Result<Checked, Strin
     }
     let data_real = resolve(data)?;
     let pass_real = resolve(pass_dir)?;
-    if pass_real.starts_with(&data_real) {
+    if within(&pass_real, &data_real) {
         return Err(format!(
             "the pass directory {} lies inside the data directory {} (RFD 0023 U3)",
             pass_dir.display(),
@@ -221,6 +227,34 @@ fn resolve(p: &Path) -> Result<PathBuf, String> {
     })?;
     real.extend(rest.iter().rev());
     Ok(real)
+}
+
+/// Whether `pass` is the new data directory `data`, or lies inside it,
+/// both resolved by [`resolve`]. `data` does not exist yet, so it is known
+/// by its parent's identity and its name: `pass` is within it if any of
+/// its ancestors, itself included, sits in a directory with the same
+/// `(dev, ino)` as `data`'s parent under the same name, letter case aside
+/// (the review of #63). A file system that folds case (macOS's default)
+/// shows one directory under many spellings; one that does not is refused
+/// a little more than it must be.
+fn within(pass: &Path, data: &Path) -> bool {
+    if pass.starts_with(data) {
+        return true;
+    }
+    let (Some(parent), Some(name)) = (data.parent(), data.file_name()) else {
+        return false;
+    };
+    let Ok(parent) = fs::metadata(parent) else {
+        return false;
+    };
+    let name = name.to_string_lossy().to_lowercase();
+    pass.ancestors().any(|a| {
+        let (Some(up), Some(n)) = (a.parent(), a.file_name()) else {
+            return false;
+        };
+        n.to_string_lossy().to_lowercase() == name
+            && fs::metadata(up).is_ok_and(|m| (m.dev(), m.ino()) == (parent.dev(), parent.ino()))
+    })
 }
 
 /// `p` exists and is a directory, links followed.
@@ -437,7 +471,7 @@ fn an_existing_second_copy_in_any_form_is_refused() {
 
 #[test]
 fn a_pass_directory_inside_the_data_directory_is_refused() {
-    let t = Tmp::new("inside");
+    let t = Tmp::new("within");
     let data = t.0.join("data");
     let second = t.0.join("second/ledger");
     // Inside, by its own path.
@@ -448,6 +482,16 @@ fn a_pass_directory_inside_the_data_directory_is_refused() {
     // Inside, through a link in its path: `<t>/alias` is `<t>`.
     symlink(&t.0, t.0.join("alias")).unwrap();
     refused(&t.0, &data, &second, &t.0.join("alias/data/pass"), "inside");
+    // Through a link higher up, and in another letter case (the review of
+    // #63): compared by the directory's identity, and its name without
+    // case, so a case-folding file system (macOS's default) cannot hide
+    // it. On one that does not fold case this refuses a little more than
+    // it must.
+    refused(&t.0, &data, &second, &t.0.join("alias/DATA/pass"), "inside");
+    refused(&t.0, &data, &second, &t.0.join("DATA/pass"), "inside");
+    refused(&t.0, &data, &second, &t.0.join("Data"), "inside");
+    let upper = t.0.join("DATA");
+    refused(&t.0, &upper, &second, &data.join("pass"), "inside");
     // The pass directory a link, here one that would land inside.
     symlink(data.join("pass"), t.0.join("pass-link")).unwrap();
     refused(&t.0, &data, &second, &t.0.join("pass-link"), "is a link");
@@ -464,7 +508,7 @@ fn a_pass_directory_inside_the_data_directory_is_refused() {
 
 #[test]
 fn a_second_copy_on_the_data_directory_s_device_is_refused() {
-    let t = Tmp::new("device");
+    let t = Tmp::new("samedisk");
     let data = t.0.join("data");
     let pass = t.0.join("pass");
     // Its directory to be made, and already there.

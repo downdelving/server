@@ -138,18 +138,24 @@ declaration and leaves its pass's file; the server revokes the pass at
 its next start (Z17; ruling 10).
 
 Both refuse, before writing anything: a configuration with K7 off or
-malformed, a `did` or other unknown key in it, a scratch-instance profile
+malformed, a `did` or other unknown key at its top level or in
+`[project_accounts]` (the server's parser checks the other tables' keys at
+start), a scratch-instance profile
 or the porter's interface on (Q4); a label K7 does not name; a data
 directory that is a link, open to others or a scratch instance's (its
 `test-instance.toml` in any form, or a ledger whose first entry is a
 genesis record, whole or torn); a `--pass-dir` that is a link, or is or
-lies inside the data directory, links in its path resolved; and a pass
+lies inside the data directory, compared by the directories' identity
+(device and inode), so neither a link in its path nor another letter case
+on a case-folding file system hides it; and a pass
 file the server would refuse (not a private regular file of its own, a
 `did` or other unknown key, a label not in K7's, two passes for a label
 or a hash, a value out of form). Neither opens the ledger's second copy,
 the allowlist or the porter. Neither takes effect until plain `serve` is
-restarted, and the script says so: rotate only while no non-project
-session is open (Z18). Runs on one world are serialised by a lock on
+restarted, and the script says so. A rotation waits: rotate only while
+no non-project session is open (Z18). A withdrawal does not: revoking a
+leaked pass, like K7's off-switch, restarts at once (Z18; RFD 0008 G4).
+Runs on one world are serialised by a lock on
 `<data>`.
 
 *Not proved.* Anything running as this user can read the pass files
@@ -1119,6 +1125,31 @@ class World:
         write_new(self.data, WORLD_FILE, "\n".join(out).encode("ascii"))
 
 
+def inside_dir(path, top):
+    """Whether `path` is the directory `top` or lies inside it, compared by
+    identity, not by the paths' text (the review of #63): on a file system
+    that folds letter case (macOS's default) `<r>/DATA` is `<r>/data`. From
+    `path`'s nearest existing ancestor, links resolved, every directory up
+    to the root is compared with `top` by `(st_dev, st_ino)`. Parts of
+    `path` not yet made cannot be `top`."""
+    want = os.stat(top)
+    here = os.path.abspath(path)
+    while lstat_or_none(here) is None:
+        up = os.path.dirname(here)
+        if up == here:
+            return False
+        here = up
+    here = os.path.realpath(here)
+    while True:
+        st = os.stat(here)
+        if (st.st_dev, st.st_ino) == (want.st_dev, want.st_ino):
+            return True
+        up = os.path.dirname(here)
+        if up == here:
+            return False
+        here = up
+
+
 def world_pass_dir(path, data):
     """`--pass-dir`: never a link, never the data directory or inside it,
     links in its path resolved (RFD 0022 S6; RFD 0023 U3). If it exists it
@@ -1128,9 +1159,7 @@ def world_pass_dir(path, data):
     st = lstat_or_none(path)
     if st is not None and stat.S_ISLNK(st.st_mode):
         raise Refused(f"the pass directory {path} is a link, and is refused")
-    real_data = os.path.realpath(data)
-    here = os.path.realpath(path)
-    if here == real_data or here.startswith(real_data + os.sep):
+    if inside_dir(path, data):
         raise Refused(
             f"the pass directory {path} lies inside the data directory {data} "
             "(RFD 0022 S6; RFD 0023 U3)"
@@ -1151,10 +1180,16 @@ def world_hours(args, lifetime):
     return hours
 
 
-RESTART = (
+RESTART_ISSUE = (
     "restart plain `serve` for it to take effect (RFD 0022 S6): the server reads the pass "
-    "file only at start, and a running server serves the old passes until then. Restart "
-    "only while no non-project session is open (RFD 0025 Z18)"
+    "file only at start, and a running server serves the old pass until then. A rotation "
+    "waits: rotate only while no non-project session is open (RFD 0025 Z18)"
+)
+
+RESTART_WITHDRAW = (
+    "restart plain `serve` at once for it to take effect (RFD 0022 S6): a running server "
+    "serves the withdrawn pass until then. Revoking a leaked pass, like K7's off-switch, "
+    "does not wait for open sessions (RFD 0025 Z18; RFD 0008 G4)"
 )
 
 
@@ -1184,7 +1219,7 @@ def world_issue(args):
         world.release()
     print(
         f"a new pass for {args.label} is in {os.path.join(pass_dir, args.label + '.pass')}, "
-        f"not after {expires}; {RESTART}"
+        f"not after {expires}; {RESTART_ISSUE}"
     )
     return 0
 
@@ -1203,7 +1238,7 @@ def world_withdraw(args):
         world.release()
     print(
         f"the pass for {args.label} is withdrawn; at the next start the server revokes it "
-        f"(RFD 0025 Z17); {RESTART}"
+        f"(RFD 0025 Z17); {RESTART_WITHDRAW}"
     )
     return 0
 

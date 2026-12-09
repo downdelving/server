@@ -1097,6 +1097,12 @@ fn world_issue_writes_a_pass_that_plain_serve_opens_a_session_for() {
     let said = String::from_utf8_lossy(&out.stdout);
     assert!(said.contains("restart"), "{said}");
     assert!(said.contains("Z18"), "{said}");
+    // Rotation waits for no non-project session (Z18); a withdrawal does
+    // not wait (the review of #63).
+    assert!(
+        said.contains("rotate only while no non-project session is open"),
+        "{said}"
+    );
     // The directories and files, and their modes (S6; U3).
     assert_eq!(mode_of(&w.pass_dir()), 0o700);
     assert_eq!(mode_of(&w.passes_file()), 0o600);
@@ -1189,7 +1195,12 @@ fn world_issue_rotates_and_world_withdraw_removes_a_declaration() {
     // Withdrawn: the declaration goes, the pass's file stays.
     let out = w.withdraw("b");
     ok(&out);
-    assert!(String::from_utf8_lossy(&out.stdout).contains("restart"));
+    // Revoking a leaked pass does not wait (RFD 0025 Z18; RFD 0008 G4):
+    // restart at once, with no word of waiting for sessions.
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(said.contains("restart plain `serve` at once"), "{said}");
+    assert!(said.contains("does not wait"), "{said}");
+    assert!(!said.contains("only while"), "{said}");
     assert!(w.declared().iter().all(|d| d.0 != "b"));
     assert_eq!(w.pass("b").unwrap(), old_b);
     assert_eq!(mode_of(&w.passes_file()), 0o600);
@@ -1275,6 +1286,49 @@ fn world_modes_refuse_a_scratch_instance_and_unsafe_places() {
     check("inside the data directory", &|| {
         w.issue_with(&w.config(), &alias, "a", &[])
     });
+    // Through a link higher up: `<root>/up` is `<root>`.
+    symlink(&w.s.root, w.s.root.join("up")).unwrap();
+    let up = w.s.root.join("up/data/pass");
+    check("inside the data directory", &|| {
+        w.issue_with(&w.config(), &up, "a", &[])
+    });
+    // Letter case, where the file system folds it (macOS's default; the
+    // review of #63): the same directory by another spelling is still
+    // inside, whichever of the two paths is spelt differently. Compared by
+    // identity, not by the paths' text.
+    let folds = fs::metadata(w.s.root.join("DATA"))
+        .is_ok_and(|m| m.ino() == fs::metadata(w.data()).unwrap().ino());
+    if folds {
+        for pass_dir in [
+            w.s.root.join("DATA/pass"),
+            w.s.root.join("DATA"),
+            w.s.root.join("Data/a/b"),
+            w.s.root.join("up/DATA/pass"),
+        ] {
+            check("inside the data directory", &|| {
+                w.issue_with(&w.config(), &pass_dir, "a", &[])
+            });
+        }
+        let upper = w.s.root.join("DATA");
+        let inside = w.data().join("pass2");
+        let before = tree(&w.s.root);
+        let out = w.run(&[
+            "world-issue",
+            "--config",
+            w.config().to_str().unwrap(),
+            "--data",
+            upper.to_str().unwrap(),
+            "--pass-dir",
+            inside.to_str().unwrap(),
+            "--label",
+            "a",
+        ]);
+        world_refused(&w, out, "inside the data directory", &before);
+    } else {
+        eprintln!(
+            "this file system does not fold letter case; the case variants are not inside here"
+        );
+    }
     // The pass directory a link, even to a private directory outside.
     let pass_moved = w.s.root.join("pass-moved");
     fs::rename(w.pass_dir(), &pass_moved).unwrap();
