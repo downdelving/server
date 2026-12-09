@@ -979,6 +979,81 @@ async fn the_tool_list_is_the_tables_and_the_same_for_every_session() {
     assert_eq!(tools[1]["inputSchema"]["required"], json!(["exit"]));
 }
 
+/// RFD 0011 Z5 and RFD 0022 S2: what `doors` prints of the front door is
+/// what it serves. For each tool `doors` prints on the front row: the same
+/// name in `tools/list`, the same arguments, each printed type matching its
+/// served schema (`identifier` a string with the identifier pattern,
+/// `integer` an integer), and `required = false` exactly where the schema
+/// does not require it.
+#[tokio::test]
+async fn doors_prints_what_the_front_door_serves() {
+    let printed: toml::Table = crate::doors::table().parse().unwrap();
+    let front = printed["door"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["id"].as_str() == Some(crate::doors::MCP_FRONT_DOOR.id))
+        .unwrap();
+    let printed_tools = front["tool"].as_array().unwrap();
+
+    let f = fixture("doors", limits());
+    f.passes.set(&pass(1), Ok(ACCOUNT));
+    let mut c = f.open(&pass(1)).await;
+    let served = c.request(2, "tools/list", json!({})).await["result"]["tools"].clone();
+    let served = served.as_array().unwrap();
+
+    let mut printed_names: Vec<&str> = printed_tools
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    let mut served_names: Vec<&str> = served.iter().map(|t| t["name"].as_str().unwrap()).collect();
+    printed_names.sort_unstable();
+    served_names.sort_unstable();
+    assert_eq!(printed_names, served_names);
+
+    for tool in printed_tools {
+        let name = tool["name"].as_str().unwrap();
+        let schema = &served.iter().find(|t| t["name"] == name).unwrap()["inputSchema"];
+        let properties = schema["properties"].as_object().unwrap();
+        let arguments = tool["arguments"].as_array().unwrap();
+        assert_eq!(arguments.len(), properties.len(), "{name}: {schema}");
+        let mut printed_required = Vec::new();
+        for a in arguments {
+            let arg = a["name"].as_str().unwrap();
+            let property = &properties[arg];
+            match a["type"].as_str().unwrap() {
+                "identifier" => {
+                    assert_eq!(property["type"], "string", "{name}.{arg}");
+                    assert_eq!(
+                        property["pattern"],
+                        crate::mcp::IDENTIFIER_PATTERN,
+                        "{name}.{arg}"
+                    );
+                }
+                "integer" => assert_eq!(property["type"], "integer", "{name}.{arg}"),
+                other => panic!("{name}.{arg}: a type this test does not know: {other}"),
+            }
+            if a.get("required").and_then(toml::Value::as_bool) != Some(false) {
+                printed_required.push(arg);
+            }
+        }
+        let served_required: Vec<&str> = schema
+            .get("required")
+            .map(|r| {
+                r.as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|v| v.as_str().unwrap())
+                    .collect()
+            })
+            .unwrap_or_default();
+        printed_required.sort_unstable();
+        let mut served_required = served_required;
+        served_required.sort_unstable();
+        assert_eq!(printed_required, served_required, "{name}: {schema}");
+    }
+}
+
 /// W7 step 4: what an opening session is told, in the server's voice, comes
 /// with its first call: an older terms version, its state and the command
 /// names; and only once.
