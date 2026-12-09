@@ -1,11 +1,12 @@
 //! The policy (RFD 0009, Y1): the file that says which act each front-door
 //! command is under, and which lines allow an act.
 //!
-//! Y1 puts the policy in `server`'s reviewed deployment files (0008 I18). None
-//! exists yet. The configuration names one (`[policy] file`, read by the
-//! `downdelving` binary) on the branch that carries the front door (RFD 0012
-//! W1); the one policy file in the repository is a test fixture,
-//! `tests/fixture/policy`, holding 0009 Y4's two `play` lines.
+//! Y1 puts the policy in `server`'s reviewed deployment files (0008 I18). The
+//! configuration names one (`[policy] file`, read by the `downdelving`
+//! binary) on the branch that carries the front door (RFD 0012 W1). The one
+//! deployment policy is the scratch-instance profile's,
+//! `deploy/scratch-agent.policy` (RFD 0023 U6, U8); the test fixture,
+//! `tests/fixture/policy`, holds the same 0009 Y4 two `play` lines.
 //!
 //! # The file
 //!

@@ -1,0 +1,20 @@
+# The policy (RFD 0009 Y1) of the scratch-instance profile,
+# deploy/scratch-agent.toml, which names it. A deployment file (RFD 0008
+# I18): his to review, as everything under deploy/ is. Read once, at start.
+#
+# What a project account may do (RFD 0023 U6): the base set and nothing
+# more. RFD 0023 grants nothing; a grant follows RFD 0009 R1 and Y11, and
+# changes this file. The base set's other two lines (Y4), for releasing a
+# personal character and keeping a draft, are left out: a project account
+# plays pooled characters only, never binds a personal character, and
+# makes no submission (U6). Its content is that of the reviewed test
+# fixture, crates/core/tests/fixture/policy.
+
+# The commands under each act (Y1, Y2): every command of the front door's
+# table, under the act RFD 0012 W11 lists it under. `quit`, and `wait`
+# while unattached, are not commands (W10) and pass no check.
+commands play look go attach detach wait
+
+# The base set (RFD 0009 Y4): its two lines for `play`.
+base play character own
+base play character free

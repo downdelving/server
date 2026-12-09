@@ -124,6 +124,12 @@ pub fn run(
     config: Config,
     test_instance: bool,
 ) -> Result<(), String> {
+    // A scratch-instance profile (`[test_instance] profile = true`, RFD
+    // 0023 U8) is never plain `serve`'s, whatever the data directory holds:
+    // refused first, before anything is read, made or bound (J1).
+    if config.test_instance_only && !test_instance {
+        return Err(test_instance::PROFILE_PLAIN.into());
+    }
     let (world, findings) = World::load(&world_dir).map_err(|errors| {
         say_problems("error", &errors);
         format!(

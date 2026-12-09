@@ -102,6 +102,10 @@ use crate::uselog::sync_dir;
 /// J1, U2). Names no instance or account.
 pub const MARKED_PLAIN: &str = "the data directory is a scratch test instance's (RFD 0023 U2): its ledger is marked, and plain `serve` never serves a test instance (J1); start it with `--test-instance`, or use another data directory. The server stays shut";
 
+/// Why plain `serve` refuses a scratch-instance profile
+/// (`[test_instance] profile = true`, RFD 0023 U8), on any data directory.
+pub const PROFILE_PLAIN: &str = "the configuration is a scratch-instance profile (`[test_instance] profile = true`, RFD 0023 U8), and plain `serve` never starts with one (J1); start it with `--test-instance`, or use another configuration. The server stays shut";
+
 /// Why plain `serve` refuses a scratch test instance's store.
 const MARKED_STORE_PLAIN: &str = "the data directory is a scratch test instance's (RFD 0023 U2): its store is marked, and plain `serve` never serves a test instance (J1); start it with `--test-instance`, or use another data directory. The server stays shut";
 

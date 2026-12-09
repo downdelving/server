@@ -30,5 +30,14 @@ rustfmt.toml                @ndouglas
 clippy.toml                 @ndouglas
 .clippy.toml                @ndouglas
 
-# Deployment files are his too (T6). None exist yet; whoever adds the first
-# adds its path here in the same pull request, which is therefore his to review.
+# Deployment files are his too (T6). The first are the scratch-instance profile,
+# deploy/scratch-agent.toml, and its policy (RFD 0023 U8; RFD 0012 W2), added
+# with this line on the front door's branch. The ruleset binds only `main`, so
+# his review of them is asked for in the pull request that brings that branch
+# on (RFD 0023 U8), and is enforced only once they reach `main`. Every file
+# under deploy/ is a deployment file; put new ones there.
+/deploy/                    @ndouglas
+# The scratch-instance script decides what an instance holds: its accounts,
+# each pass's not_after, and its bootstrap (RFD 0023 U3, U4). Deployment
+# tooling under T6, so his too.
+/scripts/project-pass       @ndouglas
