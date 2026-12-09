@@ -110,17 +110,20 @@
 //!
 //! - on any entry, of any account, dated more than [`CLOCK_SKEW`], five
 //!   minutes, after that clock;
-//! - on any project account's pass record expiring more than its cap and
-//!   [`CLOCK_SKEW`] after that clock: [`PROJECT_PASS_LIFETIME`] on a test
-//!   instance, [`PROJECT_PASS_CEILING`] on a served world. A record this
-//!   code wrote, at a time no later than the clock and the skew, never
-//!   does; one that does is forged or broken, and is not trimmed. The skew
-//!   is allowed here as for entries (controller's ruling after #59), so a
+//! - on any project account's pass record expiring more than its cap
+//!   after that clock: [`PROJECT_PASS_LIFETIME`] on a test instance, with
+//!   no skew (RFD 0023 U3 step 2, "more than 24 hours off"; the
+//!   controller's ruling on #62); [`PROJECT_PASS_CEILING`] and
+//!   [`CLOCK_SKEW`] on a served world. On a served world the skew is
+//!   allowed here as for entries (controller's ruling after #59), so a
 //!   pass issued at its full cap does not keep a restart shut whose clock
-//!   is seconds behind; a forged pass record so lives at most its cap and
-//!   five minutes. With the entry check and the replay ceilings above,
-//!   which bound a pass to the same instant, this check is a second,
-//!   independent bound.
+//!   is seconds behind, and a forged pass record so lives at most its cap
+//!   and five minutes; a record this code wrote never trips it. On a test
+//!   instance a pass issued at its full day does keep a restart shut
+//!   whose clock has gone back since, as before #59's ruling, and a forged
+//!   record lives at most the day. With the entry check and the replay
+//!   ceilings above, which bound a pass to the same instant on a served
+//!   world, this check is a second, independent bound.
 //!
 //! Each refusal names, in UTC, the server's clock, the entry's time or the
 //! pass's expiry, and the gap, so that a boot before time sync (a gap of
@@ -156,10 +159,11 @@
 //! checks every one before it writes anything, by the server's own clock
 //! (M14; controller's ruling 5). It refuses, so that the server stays shut,
 //! a declaration whose hash is revoked, in the ledger or in memory; whose
-//! `not_after` is at or before now, or more than the lifetime and
-//! [`CLOCK_SKEW`] after it (the skew as at replay, so that a restart whose
-//! clock is a little behind is not refused; the pass issued is still capped
-//! at the lifetime, with no skew);
+//! `not_after` is at or before now, or more than the lifetime after it
+//! (on a served world, the lifetime and [`CLOCK_SKEW`], the skew as at
+//! replay, so that a restart whose clock is a little behind is not
+//! refused; on a test instance no skew, as RFD 0023 U3 step 2 says; the
+//! pass issued is capped at the lifetime, with no skew, on both);
 //! whose genesis is not this ledger's, or is given on an unmarked ledger,
 //! or missing on a marked one; whose label names no project account; which
 //! shares an account or hash with another; whose hash is another account's
@@ -403,8 +407,13 @@ pub enum ProjectPassError {
     /// has expired.
     Expired { label: String },
     /// Its `not_after` is more than `lifetime` seconds, the configured pass
-    /// lifetime, after now.
-    TooLong { label: String, lifetime: u64 },
+    /// lifetime, and `skew` seconds after now: [`CLOCK_SKEW`] on a served
+    /// world, none on a test instance (see [`check_declared_time`]).
+    TooLong {
+        label: String,
+        lifetime: u64,
+        skew: u64,
+    },
     /// The hash is revoked, in the ledger or in memory.
     Revoked { label: String },
     /// The hash is already another account's pass.
@@ -467,13 +476,18 @@ impl fmt::Display for ProjectPassError {
             ProjectPassError::Expired { .. } => {
                 f.write_str("has expired, or its not_after is not after now by this server's clock")
             }
-            ProjectPassError::TooLong { lifetime, .. } => {
+            ProjectPassError::TooLong { lifetime, skew, .. } => {
                 if lifetime % 3_600 == 0 {
                     write!(f, "has a not_after more than {} hours", lifetime / 3_600)?;
                 } else {
                     write!(f, "has a not_after more than {lifetime} seconds")?;
                 }
-                f.write_str(" and five minutes after now by this server's clock")
+                match skew {
+                    0 => {}
+                    s if *s == CLOCK_SKEW => f.write_str(" and five minutes")?,
+                    s => write!(f, " and {s} seconds")?,
+                }
+                f.write_str(" after now by this server's clock")
             }
             ProjectPassError::Revoked { .. } => {
                 f.write_str("is revoked; make a new one, or remove the declaration")
@@ -490,32 +504,46 @@ impl fmt::Display for ProjectPassError {
 impl std::error::Error for ProjectPassError {}
 
 /// The checks of a declared pass that need only the server's clock: its
-/// `not_after` is after `now`, and no more than `lifetime` and
-/// [`CLOCK_SKEW`] after it. The skew is allowed here as at replay (the
-/// controller's ruling on #60), so that a pass declared at its full
-/// lifetime does not keep a restart shut whose clock is a little behind;
-/// the pass issued is still capped at `lifetime` after `now`, with no skew
-/// ([`project_pass_expiry`]). `serve` runs this on a served world's pass
-/// file before anything is created, and
+/// `not_after` is after `now`, and no more than `lifetime` and `skew` after
+/// it.
+///
+/// `skew` is [`declared_skew`]'s: [`CLOCK_SKEW`] on a served world, as at
+/// replay (the controller's ruling on #60), so that a pass declared at its
+/// full lifetime does not keep a restart shut whose clock is a little
+/// behind; none on a test instance, whose `not_after` RFD 0023 U3 step 2
+/// refuses when "more than 24 hours off" (the controller's ruling after #60
+/// merged). The pass issued is capped at `lifetime` after `now` either way,
+/// with no skew ([`project_pass_expiry`]). `serve` runs this on a served
+/// world's pass file before anything is created, and
 /// [`Enrolment::check_project_passes`] runs it again, with the checks that
 /// need the ledger.
 pub fn check_declared_time(
     now: u64,
     d: &DeclaredPass,
     lifetime: u64,
+    skew: u64,
 ) -> Result<(), ProjectPassError> {
     if d.not_after <= now {
         return Err(ProjectPassError::Expired {
             label: shown_label(&d.label),
         });
     }
-    if d.not_after > now.saturating_add(lifetime).saturating_add(CLOCK_SKEW) {
+    if d.not_after > now.saturating_add(lifetime).saturating_add(skew) {
         return Err(ProjectPassError::TooLong {
             label: shown_label(&d.label),
             lifetime,
+            skew,
         });
     }
     Ok(())
+}
+
+/// The skew [`check_declared_time`] allows a declared `not_after`: none on
+/// a test instance, whose ledger is marked (RFD 0023 U3 step 2: "more than
+/// 24 hours off"), and [`CLOCK_SKEW`] on a served world, whose ledger is not
+/// (the controller's ruling on #60).
+pub fn declared_skew(marked: bool) -> u64 {
+    if marked { 0 } else { CLOCK_SKEW }
 }
 
 /// What settling the declared passes wrote. Its `Debug` shows account
@@ -706,11 +734,15 @@ impl Enrolment {
             Some(_) => (PROJECT_PASS_LIFETIME, "24 hours (RFD 0023 U3)"),
             None => (PROJECT_PASS_CEILING, "seven days (RFD 0025 K6)"),
         };
-        // The skew the entry check allows, allowed here too, so that a pass
-        // issued at its full cap does not keep a restart shut whose clock is
-        // a little behind (controller's ruling after #59). A forged pass
-        // record so lives at most the cap and the skew.
-        let latest = now.saturating_add(CLOCK_SKEW).saturating_add(cap);
+        // On a served world, the skew the entry check allows is allowed here
+        // too, so that a pass issued at its full cap does not keep a restart
+        // shut whose clock is a little behind (controller's ruling after
+        // #59); a forged pass record so lives at most the cap and the skew.
+        // On a test instance there is none: RFD 0023 U3 step 2 refuses a
+        // `not_after` "more than 24 hours off", replayed as declared (the
+        // controller's ruling on #62).
+        let skew = declared_skew(self.instance.is_some());
+        let latest = now.saturating_add(skew).saturating_add(cap);
         for entry in entries {
             for record in &entry.records {
                 if let Record::Pass {
@@ -720,9 +752,10 @@ impl Enrolment {
                     && self.project_account_of(account).is_some()
                 {
                     return Err(LedgerError(format!(
-                        "ledger entry {}: a project account's pass record expires at {} (UTC), more than {said} and five minutes after this server's clock, {} (UTC), by {}: the clock is behind, or the ledger is forged; the server stays shut",
+                        "ledger entry {}: a project account's pass record expires at {} (UTC), more than {said}{} after this server's clock, {} (UTC), by {}: the clock is behind, or the ledger is forged; the server stays shut",
                         entry.seq,
                         utc(*expires),
+                        if skew > 0 { " and five minutes" } else { "" },
                         utc(now),
                         gap(*expires - latest)
                     )));
@@ -1125,7 +1158,7 @@ impl Enrolment {
                 (None, Some(_)) => return Err(ProjectPassError::Genesis { label: label() }),
                 _ => {}
             }
-            check_declared_time(now, d, lifetime)?;
+            check_declared_time(now, d, lifetime, declared_skew(instance.is_some()))?;
             let account = at.map(|at| self.project[at].account.as_str());
             let new = match self.passes.lookup_hash(&d.hash, now) {
                 Lookup::Refused(Refusal::Revoked) => {

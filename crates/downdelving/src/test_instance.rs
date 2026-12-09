@@ -100,8 +100,8 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use downdelving_store::enrolment::{
-    DeclaredPass, Enrolment, PROJECT_PASS_LIFETIME, Settled, check_declared_time, is_instance_id,
-    new_instance,
+    DeclaredPass, Enrolment, PROJECT_PASS_LIFETIME, Settled, check_declared_time, declared_skew,
+    is_instance_id, new_instance,
 };
 use downdelving_store::ledger::{self, FirstEntry, Looked, Record};
 use downdelving_store::{SqliteStore, StoreLook};
@@ -263,8 +263,10 @@ fn decide_plain(data: &Path, config: &Config, now: u64) -> Result<Start, String>
         Some(k7) => {
             let declared = project_passes::read(&data.join(PROJECT_PASSES_FILE), &k7.labels)
                 .map_err(|e| format!("{e}. The server stays shut, and nothing was changed"))?;
+            // Plain `serve` refuses a marked ledger, so this is a served
+            // world's pass file, and has the served world's skew.
             for d in &declared {
-                check_declared_time(now, d, k7.lifetime)
+                check_declared_time(now, d, k7.lifetime, declared_skew(false))
                     .map_err(|e| format!("{e}. The server stays shut, and nothing was changed"))?;
             }
             Some(declared)
@@ -858,31 +860,7 @@ mod tests {
     //! through the binary, in `tests/test_instance.rs`.
 
     use super::*;
-
-    /// A directory on a device other than the temporary directory's, as
-    /// the integration tests find one; `None` where there is none, and a
-    /// panic in CI.
-    fn second_device(tag: &str) -> Option<PathBuf> {
-        let base = std::env::var_os("DD_TEST_SECOND_DEVICE")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("/dev/shm"));
-        let here = fs::metadata(std::env::temp_dir()).ok().map(|m| m.dev());
-        let found = fs::metadata(&base)
-            .ok()
-            .filter(|m| Some(m.dev()) != here)
-            .map(|_| base.join(format!("dd-unit-second-{tag}-{}", std::process::id())));
-        if found.is_none() {
-            assert!(
-                std::env::var_os("CI").is_none(),
-                "no directory on a second device in CI; this test must run there"
-            );
-            eprintln!("skipped: no directory on a second device");
-        }
-        let dir = found?;
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        Some(dir)
-    }
+    use crate::test_support::second_device;
 
     const ID: &str = "inst-abcdefghijklmnopqrstuvwxyz234567";
 
@@ -900,9 +878,10 @@ mod tests {
         // `begin` makes the store only after this returns: both copies
         // then hold the genesis, alone and whole, the second in its own
         // private directory, and nothing else of the instance is written.
-        let Some(root) = second_device("begin") else {
+        let Some(second) = second_device("begin") else {
             return;
         };
+        let root = second.0.clone();
         let base = std::env::temp_dir().join(format!("dd-begin-{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
         let data = base.join("data");
@@ -926,7 +905,6 @@ mod tests {
         assert!(err.contains("never shares one"), "{err}");
         assert!(!other.exists());
         let _ = fs::remove_dir_all(&base);
-        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

@@ -63,9 +63,25 @@
 //! pass file (`crate::project_passes`). Plain `serve` still refuses a
 //! marked ledger, a marked store and a test instance's own file (U2).
 //! [`Front::project_only`] carries the accounts the door may open a session
-//! for, set at every start that binds it; the check at the pass, which
-//! refuses every other account as an unknown pass, is RFD 0022 S7.1's "Q4
-//! at the door", the next step on this branch.
+//! for, set at every start that binds it, plain or `--test-instance`.
+//!
+//! *Q4 at the door* (RFD 0022 S7.1, Q4). Once a pass line's hash matches
+//! a live pass record, the door opens a session only if the record's
+//! account is in that set: a project account, `for = "project-sessions"`,
+//! whose label has a pass in the pass file (`crate::project_passes::gate`).
+//! Any other account, a DID-bound one's or a local one's with no account
+//! record, is refused exactly as an unknown pass is: the same [`REFUSED`]
+//! bytes, after the same delay from the line, with the same strike against
+//! the address and the same count of wrong lines on the connection, and
+//! the same close. It is logged `failed`, with the class `not-project`
+//! (RFD 0022, Ambiguity 5) and, as for every class, no account or hash.
+//! The check is in [`Front::lookup`], so it runs inside the lookup's time
+//! window and on every re-check of an open session's pass alike: the pass
+//! line and a session's pass are held to one gate. It is a lookup in a set
+//! in memory, so it adds nothing a delay could show. Every start that
+//! binds the door sets the set, so on plain `serve` no DID-bound pass
+//! opens a session through this door. Only this module's tests build a
+//! door with none, which checks nothing.
 //!
 //! The hash is looked up in the run's one live-pass table,
 //! [`crate::interface::SharedEnrolment`], the table the porter's interface
@@ -143,7 +159,13 @@
 //! timeout. A future
 //! suspension (RFD 0009 Y14) that sets `play` aside must end a wait in
 //! flight too, "with the reason" (W16): when that record exists, the door
-//! watches it here as it watches the pass.
+//! watches it here as it watches the pass. The watch point is `call`'s
+//! `select!` on the pass's lapse (`pass_lapses`, which re-reads the run's
+//! one live-pass table every [`RECHECK`]): a pass revoked in that table
+//! mid-`wait`, by the interface or by W12, ends the wait with [`ENDED`],
+//! and a Y14 record would join that watch (RFD 0022 S7.1; Ambiguity 11:
+//! no suspension code yet). K7's restart ends a wait otherwise: the stop
+//! ends it with [`STOPPED`], and the start after it revokes the pass.
 //!
 //! Requests are taken *one at a time* (W5, W16): a request is read only once
 //! the previous one is answered, which `WorldHandle::request` and `wait`
@@ -343,10 +365,13 @@ pub const CLOSE_DRAIN: Duration = Duration::from_secs(1);
 pub const REFUSAL_CODE: i64 = -32001;
 
 /// The answer to every failed pass line, whatever failed (I13): fixed
-/// bytes, ending in `\n`, holding nothing of the line.
+/// bytes, ending in `\n`, holding nothing of the line. Its last sentence,
+/// as [`ENDED`]'s and [`HELD_A_PASS`]'s, is true of every session alike: a
+/// project pass comes from whoever runs the instance or world, not from a
+/// sign-in (server #55; RFD 0022 S7.1, Ambiguity 7).
 pub const REFUSED: &str = concat!(
     r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32001,"message":"#,
-    r#""That was not a live pass, and nothing was done. Send a live pass alone on the first line; a new pass comes only from a new sign-in.""#,
+    r#""That was not a live pass, and nothing was done. Send a live pass alone on the first line; a new pass comes only from whoever issued this one.""#,
     "}}\n"
 );
 
@@ -355,7 +380,7 @@ pub const BUSY: &str = "Too many connections are waiting to present a pass, and 
 
 /// What a session is told when its pass is no longer live (I4). The words
 /// do not say whether it expired or was revoked (I13).
-pub const ENDED: &str = "This session has ended, because its pass is no longer live. Nothing else changed: its character, if any, is away and still held. A new pass comes only from a new sign-in.";
+pub const ENDED: &str = "This session has ended, because its pass is no longer live. Nothing else changed: its character, if any, is away and still held. A new pass comes only from whoever issued this one.";
 
 /// What a request past [`PER_SECOND`] or [`PER_MINUTE`] is told (W22).
 pub const TOO_MANY: &str = "Too many requests: at most 5 in any second and 60 in any minute. Nothing was done; send it again in a moment.";
@@ -376,7 +401,7 @@ pub const PASS_PREFIX: &str = "ddpass1_";
 
 /// What a message holding [`PASS_PREFIX`] is told (W12). It says the same
 /// whether a pass was live, and repeats nothing of the message.
-pub const HELD_A_PASS: &str = "That message held the beginning of a pass, and nothing was done with it. A pass is sent only alone, on a connection's first line; anywhere else it is refused, and a live one is revoked at once. A new pass comes only from a new sign-in.";
+pub const HELD_A_PASS: &str = "That message held the beginning of a pass, and nothing was done with it. A pass is sent only alone, on a connection's first line; anywhere else it is refused, and a live one is revoked at once. A new pass comes only from whoever issued this one.";
 
 /// What a session is told when the server stops while it waits (W16: a
 /// wait ends "when the session ends, with the reason").
@@ -481,6 +506,11 @@ impl Passes for Mutex<Enrolment> {
         Found { account, recorded }
     }
 }
+
+/// The class logged for a live pass whose account is not in the gate set
+/// (RFD 0022 S7.1, Q4 at the door; Ambiguity 5): `failed`, as every pass
+/// failure, never `refused`, and with no account.
+pub const NOT_PROJECT: &str = "not-project";
 
 /// A lookup, as the door answers it.
 pub fn classify(lookup: Lookup) -> Result<Proved, &'static str> {
@@ -731,9 +761,10 @@ pub struct Front {
     pub terms: String,
     /// The gate set (RFD 0022 Q4, S6, S7.1): the project accounts a session
     /// may open for, by `crate::project_passes::gate`. `serve` sets it at
-    /// every start that binds the door, plain or `--test-instance`. The
-    /// check at the pass is the next step of RFD 0022 S7.1 ("Q4 at the
-    /// door"); until it lands this field is carried, not yet checked.
+    /// every start that binds the door, plain or `--test-instance`;
+    /// [`Front::lookup`] refuses every other account as an unknown pass
+    /// ("Q4 at the door" in the module's documentation). `None`, which
+    /// only this module's tests give, checks nothing.
     pub project_only: Option<HashSet<String>>,
     unproved: AtomicUsize,
     strikes: Mutex<Strikes>,
@@ -782,12 +813,26 @@ impl Front {
         }
     }
 
-    /// Looks `hash` up, off the runtime's thread.
+    /// Looks `hash` up, off the runtime's thread, and holds the account it
+    /// proves to the gate set (RFD 0022 Q4 at the door): one outside it is
+    /// [`NOT_PROJECT`], a failure like any other. Both the pass line and
+    /// every re-check of a session's pass come here.
     async fn lookup(&self, hash: String) -> Result<Proved, &'static str> {
         let passes = self.passes.clone();
         tokio::task::spawn_blocking(move || passes.live(&hash, unix_now()))
             .await
             .unwrap_or(Err("unavailable"))
+            .and_then(|proved| self.gate(proved))
+    }
+
+    /// The gate (RFD 0022 Q4, S7.1): `proved` if its account is in
+    /// [`Front::project_only`], or no set is given; [`NOT_PROJECT`]
+    /// otherwise. A lookup in memory, with nothing to tell by its time.
+    fn gate(&self, proved: Proved) -> Result<Proved, &'static str> {
+        match &self.project_only {
+            Some(accounts) if !accounts.contains(&proved.account) => Err(NOT_PROJECT),
+            _ => Ok(proved),
+        }
     }
 
     /// W12's reading of `message`, sent or drained: `None` if it holds no
