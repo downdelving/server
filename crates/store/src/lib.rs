@@ -16,6 +16,11 @@ pub mod enrolment;
 pub mod ledger;
 pub mod passes;
 
+/// Crash-consistency tests: kill loops, and LazyFS on Linux (P20 a, and the
+/// ordering half of P20 b).
+#[cfg(test)]
+mod crash;
+
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fs::{self, OpenOptions};
