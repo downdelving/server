@@ -336,6 +336,42 @@ fn a_missing_second_copy_keeps_serve_shut() {
 }
 
 #[test]
+fn an_empty_second_copy_beside_a_one_entry_ledger_keeps_serve_shut() {
+    // Server issue #64: a slip of `--data` naming a one-entry ledger beside
+    // an empty file at `[ledger] second`. The file is not filled from the
+    // ledger, and neither copy is changed. The entry is forged with a
+    // correct chain, so that no interface is opened to write it.
+    use downdelving_store::ledger::{Entry, GENESIS, Record, checksum};
+    let Some(second) = second_device("empty-second") else {
+        return;
+    };
+    let s = Scratch::new("iface-empty-second");
+    let records = vec![Record::Binding {
+        account: "acct-1".into(),
+        did: DID.into(),
+    }];
+    let entry = Entry {
+        seq: 0,
+        time: 1_765_000_000,
+        sum: checksum(GENESIS, 0, 1_765_000_000, &records),
+        records,
+    };
+    let line = format!("{}\n", serde_json::to_string(&entry).unwrap());
+    let primary = s.data().join("ledger");
+    let copy = second.0.join("ledger");
+    fs::write(&primary, &line).unwrap();
+    fs::write(&copy, b"").unwrap();
+    for f in [&primary, &copy] {
+        fs::set_permissions(f, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let path = config(&s, &format!("[ledger]\nsecond = \"{}\"\n", copy.display()));
+    stays_shut(&s, &path, "holds no entry while");
+    assert!(!s.server_log().contains(DID), "{}", s.server_log());
+    assert_eq!(fs::read_to_string(&primary).unwrap(), line);
+    assert_eq!(fs::read(&copy).unwrap(), b"");
+}
+
+#[test]
 fn a_marked_ledger_keeps_plain_serve_shut() {
     // RFD 0023 J1, U2: a scratch test instance's ledger, marked by its
     // genesis record, is never served by plain `serve`, with or without the
