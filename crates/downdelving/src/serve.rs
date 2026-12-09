@@ -175,13 +175,14 @@ pub fn run(
     // data directory is still checked, changing nothing: a marked one, or
     // any this server cannot read with certainty, keeps the server shut
     // (J1; A6). With `[ledger]`, both copies are looked at and held, and
-    // opened only below.
-    let start = test_instance::decide(&data_dir, &config, test_instance)?;
-    // The server's own clock (RFD 0019 M14), for a test instance's records.
+    // opened only below. The server's own clock (RFD 0019 M14) is read
+    // first, for a test instance's records and a served world's declared
+    // passes, whose `not_after` `decide` checks before anything is made.
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|_| "the clock is before 1970; the server stays shut".to_string())?
         .as_secs();
+    let start = test_instance::decide(&data_dir, &config, test_instance, now)?;
 
     // A new test instance makes its own data directory, refusing one that
     // appeared since `decide` looked (`test_instance::begin`).

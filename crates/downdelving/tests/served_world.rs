@@ -9,8 +9,12 @@
 //! - a first start with K7 creates `a` and `b`, `for = "project-sessions"`,
 //!   and issues the declared passes, `not_after` recorded as is; one more
 //!   than the lifetime (and two minutes) ahead is refused;
+//! - a `not_after` within the lifetime and five minutes accepted, issued
+//!   capped at the lifetime; past it, or past now, refused before any
+//!   ledger file is made;
 //! - the pass file refused by name, changing nothing: open to others, a
-//!   link, a `did` key, a label K7 does not name, two passes for one label,
+//!   link, a `did` key, keys shaped as a pass or a hash (never quoted), a
+//!   label K7 does not name, two passes for one label,
 //!   a past `not_after`, a revoked hash, a DID account's pass's hash; and a
 //!   third label in K7's setting;
 //! - K7 removed: every project pass revoked at that start, the pass file
@@ -34,7 +38,7 @@ mod common;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt, symlink};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -57,6 +61,10 @@ base play character free
 ";
 
 const HOUR: u64 = 3600;
+
+/// RFD 0022's skew at start (`CLOCK_SKEW`, the controller's rulings on #59
+/// and #60).
+const SKEW: u64 = 5 * 60;
 
 fn now() -> u64 {
     SystemTime::now()
@@ -460,19 +468,48 @@ fn a_first_start_with_k7_creates_the_accounts_and_issues_the_declared_passes() {
     // A dangling link where the allowlist would be: reading it would fail.
     symlink(s.root.join("nothing"), s.data().join("allowlist")).unwrap();
 
-    // Over-long by two minutes: refused, and no entry is written.
+    // Over-long, past the lifetime and the five minutes' skew (the
+    // controller's ruling on #60): refused before anything is created, so
+    // no ledger copy is made (the review of #60).
     let at = now();
     declare_passes(
         &s.data(),
         &[
-            ("a", &pass(1), at + 24 * HOUR + 120),
+            ("a", &pass(1), at + 24 * HOUR + SKEW + 30),
             ("b", &pass(2), at + HOUR),
         ],
     );
-    let log = refused(&s, &path, "more than 24 hours");
+    let log = refused(&s, &path, "more than 24 hours and five minutes");
     assert!(log.contains("project account a"), "{log}");
-    assert!(ledger_records(&s.data()).is_empty());
+    assert!(!s.data().join("ledger").exists());
+    assert!(!second_copy(&second).exists());
     assert!(!s.data().join("live.sqlite").exists());
+    // A past one too.
+    declare_passes(&s.data(), &[("a", &pass(1), at - 1)]);
+    refused(&s, &path, "has expired");
+    assert!(!s.data().join("ledger").exists());
+    assert!(!second_copy(&second).exists());
+
+    // Within the skew, a full lifetime and five minutes ahead by this
+    // test's clock: accepted, and issued capped at the lifetime by the
+    // server's own clock, with no skew.
+    let at = now();
+    declare_passes(&s.data(), &[("a", &pass(1), at + 24 * HOUR + SKEW)]);
+    stop(start_front(&s, &served(&s, &second, "[\"a\"]")));
+    let records = pass_records(&s);
+    assert_eq!(records.len(), 1);
+    let issued = records[0].2;
+    assert!(
+        issued >= at + 24 * HOUR && issued <= now() + 24 * HOUR,
+        "{issued}"
+    );
+    assert!(issued < at + 24 * HOUR + SKEW);
+    // The rest of this test starts on a fresh ledger.
+    fs::remove_dir_all(s.data()).unwrap();
+    fs::DirBuilder::new().mode(0o700).create(s.data()).unwrap();
+    fs::remove_file(second_copy(&second)).unwrap();
+    symlink(s.root.join("nothing"), s.data().join("allowlist")).unwrap();
+    let path = served(&s, &second, K7_AB);
 
     let a_until = now() + HOUR;
     let b_until = now() + 20 * HOUR;
@@ -615,6 +652,16 @@ fn a_bad_pass_file_is_refused_by_name_changing_nothing() {
         (
             "`did` is not a setting",
             Box::new(|| write(&format!("{good}did = \"{FAKE_DID}\"\n"), 0o600)),
+        ),
+        // A key shaped as a pass, and one as a hash: named by line, never
+        // quoted (the review of #60; `refused` checks the log).
+        (
+            "the key on line 9",
+            Box::new(|| write(&format!("{good}{} = 1\n", pass(6)), 0o600)),
+        ),
+        (
+            "the key on line 1",
+            Box::new(|| write(&format!("{} = 1\n{good}", pass_hash(&pass(5))), 0o600)),
         ),
         (
             "not in `project_accounts.labels`",

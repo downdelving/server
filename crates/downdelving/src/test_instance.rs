@@ -100,7 +100,8 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use downdelving_store::enrolment::{
-    DeclaredPass, Enrolment, PROJECT_PASS_LIFETIME, Settled, is_instance_id, new_instance,
+    DeclaredPass, Enrolment, PROJECT_PASS_LIFETIME, Settled, check_declared_time, is_instance_id,
+    new_instance,
 };
 use downdelving_store::ledger::{self, FirstEntry, Looked, Record};
 use downdelving_store::{SqliteStore, StoreLook};
@@ -173,18 +174,23 @@ fn path_exists(path: &Path) -> Result<bool, String> {
 
 /// Decides how `serve` starts, changing nothing (see the module's
 /// documentation).
-pub fn decide(data: &Path, config: &Config, test_instance: bool) -> Result<Start, String> {
+pub fn decide(
+    data: &Path,
+    config: &Config,
+    test_instance: bool,
+    now: u64,
+) -> Result<Start, String> {
     if test_instance {
         if config.project_accounts.is_some() {
             return Err(K7_TEST_INSTANCE.into());
         }
         decide_test_instance(data, config)
     } else {
-        decide_plain(data, config)
+        decide_plain(data, config, now)
     }
 }
 
-fn decide_plain(data: &Path, config: &Config) -> Result<Start, String> {
+fn decide_plain(data: &Path, config: &Config, now: u64) -> Result<Start, String> {
     let own = data.join(TEST_INSTANCE_FILE);
     if path_exists(&own)? {
         return Err(format!(
@@ -248,12 +254,21 @@ fn decide_plain(data: &Path, config: &Config) -> Result<Start, String> {
     // RFD 0022 S6: the pass file is read only with K7's setting on, and
     // refused in its form here, before anything is changed. With K7 off it
     // is never opened, whatever it holds.
+    // So are the checks that need only the server's clock, a `not_after`
+    // past or too far ahead, so that a refused first start creates no
+    // ledger file (the review of #60). `Enrolment::check_project_passes`
+    // makes them again after replay, with the checks that need the ledger.
     let declared = match &config.project_accounts {
         None => None,
-        Some(k7) => Some(
-            project_passes::read(&data.join(PROJECT_PASSES_FILE), &k7.labels)
-                .map_err(|e| format!("{e}. The server stays shut, and nothing was changed"))?,
-        ),
+        Some(k7) => {
+            let declared = project_passes::read(&data.join(PROJECT_PASSES_FILE), &k7.labels)
+                .map_err(|e| format!("{e}. The server stays shut, and nothing was changed"))?;
+            for d in &declared {
+                check_declared_time(now, d, k7.lifetime)
+                    .map_err(|e| format!("{e}. The server stays shut, and nothing was changed"))?;
+            }
+            Some(declared)
+        }
     };
     Ok(Start::Plain { looked, declared })
 }

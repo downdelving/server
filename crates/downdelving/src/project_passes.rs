@@ -15,8 +15,10 @@
 //! It is refused, and the server stays shut, unless it is a regular file,
 //! not a link, mode 0600, owned by the data directory's owner (the server's
 //! user, whose directory is mode 0700), at most [`MAX_LEN`] bytes, and holds
-//! only these keys, each in its form: a DID, a genesis or any other key is
-//! refused by name. A label not in `project_accounts.labels`, a label given
+//! only these keys, each in its form: any other key is refused, by name if
+//! it is a DID, a genesis or an account and by its line otherwise, never
+//! quoted, since a key too could be a pass or a hash. A file with another
+//! hard link is refused. A label not in `project_accounts.labels`, a label given
 //! twice and a hash given twice are refused too. It is opened without
 //! following a link and without blocking, and what is read is checked
 //! against what was looked at, so neither a link nor a FIFO put in its place
@@ -65,7 +67,8 @@ pub fn parse(text: &str, labels: &[String]) -> Result<Vec<DeclaredPass>, String>
     })?;
     if let Some(k) = t.keys().find(|k| *k != "pass") {
         return Err(format!(
-            "`{k}` is not a setting this server knows; the pass file holds only `[[pass]]` tables"
+            "{}; the pass file holds only `[[pass]]` tables",
+            unknown_key(text, k)
         ));
     }
     let declared = match t.get("pass") {
@@ -81,7 +84,7 @@ pub fn parse(text: &str, labels: &[String]) -> Result<Vec<DeclaredPass>, String>
             .keys()
             .find(|k| !["label", "hash", "not_after"].contains(&k.as_str()))
         {
-            return Err(format!("{at}: `{k}` is not a setting this server knows"));
+            return Err(format!("{at}: {}", unknown_key(text, k)));
         }
         let label = p
             .get("label")
@@ -123,6 +126,44 @@ pub fn parse(text: &str, labels: &[String]) -> Result<Vec<DeclaredPass>, String>
         });
     }
     Ok(passes)
+}
+
+/// Keys refused by name: a DID or another world's or account's identifier,
+/// which have no place here (RFD 0023 J2, J6; RFD 0022 Ambiguity 3). The
+/// name shown is this constant, never the file's text.
+const NAMED: [&str; 3] = ["did", "genesis", "account"];
+
+/// What a refusal says of an unknown key `k` of the pass file's `text`:
+/// its name only if it is one of [`NAMED`], and otherwise the line it is
+/// on. Never the key as written, which could be a pass or a hash (the
+/// review of #60).
+fn unknown_key(text: &str, k: &str) -> String {
+    if let Some(named) = NAMED.iter().find(|n| **n == k) {
+        return format!("`{named}` is not a setting this server knows");
+    }
+    match line_of(text, k) {
+        Some(n) => format!("the key on line {n} is not a setting this server knows"),
+        None => "a key is not a setting this server knows".into(),
+    }
+}
+
+/// The first line of `text` on which `k` stands as a key, bare or quoted,
+/// before `=` or `.`, or as a table's name.
+fn line_of(text: &str, k: &str) -> Option<usize> {
+    text.lines()
+        .position(|line| {
+            let rest = line.trim_start().trim_start_matches('[').trim_start();
+            let rest = ["\"", "'"]
+                .iter()
+                .find_map(|q| {
+                    rest.strip_prefix(q)
+                        .and_then(|r| r.strip_prefix(k))
+                        .and_then(|r| r.strip_prefix(q))
+                })
+                .or_else(|| rest.strip_prefix(k));
+            rest.is_some_and(|r| matches!(r.trim_start().chars().next(), Some('=' | '.' | ']')))
+        })
+        .map(|i| i + 1)
 }
 
 /// Reads the pass file at `path`, given K7's labels: no declarations if it
@@ -171,6 +212,9 @@ fn read_owned_by(path: &Path, owner: u32, labels: &[String]) -> Result<Vec<Decla
     let mode = opened.permissions().mode() & 0o7777;
     if mode != 0o600 {
         return refuse(&format!("is mode {mode:04o}; it must be mode 0600"));
+    }
+    if opened.nlink() != 1 {
+        return refuse("has another hard link; it must be the data directory's own file");
     }
     if opened.uid() != owner {
         return refuse("is not owned by the data directory's owner, the server's user");
@@ -355,6 +399,29 @@ mod tests {
         );
     }
 
+    /// The review of #60: an unknown key is never quoted, even one shaped
+    /// as a pass or a hash, bare or quoted, at the top or in a pass.
+    #[test]
+    fn an_unknown_key_is_named_by_its_line_never_quoted() {
+        let pass_key = "ddpass1_0000000000000000000000000000000000000000000000000007";
+        let ok = pass("a", HASH_A);
+        for (text, line) in [
+            (format!("{pass_key} = 1\n{ok}"), 1),
+            (format!("{HASH_B} = 1\n{ok}"), 1),
+            (format!("\"{pass_key}\" = 1\n{ok}"), 1),
+            (format!("{ok}{pass_key} = 1\n"), 5),
+            (format!("{ok}{HASH_B} = \"x\"\n"), 5),
+            (format!("{ok}'{HASH_B}' = 1\n"), 5),
+            (format!("{ok}[{pass_key}]\nx = 1\n"), 5),
+        ] {
+            let e = parse(&text, &labels()).unwrap_err();
+            assert!(e.contains(&format!("the key on line {line}")), "{e}");
+            for value in [pass_key, "ddpass1", HASH_B, &HASH_B[..16], &HASH_B[20..36]] {
+                assert!(!e.contains(value), "{e}");
+            }
+        }
+    }
+
     #[test]
     fn a_malformed_pass_file_is_refused_without_quoting_it() {
         let ok = pass("a", HASH_A);
@@ -378,7 +445,7 @@ mod tests {
             ),
             (
                 "[project_accounts]\non = true\n".into(),
-                "`project_accounts` is not a setting",
+                "the key on line 1",
             ),
             ("pass = 1\n".into(), "list of tables"),
             ("pass = [1]\n".into(), "not a table"),
@@ -478,6 +545,12 @@ mod tests {
                 .unwrap_err()
                 .contains("not owned by the data directory's owner")
         );
+        // A second hard link, wherever it is.
+        let other = dir.join("other.toml");
+        fs::hard_link(&path, &other).unwrap();
+        assert!(read(&path, &labels()).unwrap_err().contains("hard link"));
+        fs::remove_file(&other).unwrap();
+        assert!(read(&path, &labels()).is_ok());
         // Too large to be one.
         write(&path, &(" ".repeat(17_000) + &text), 0o600);
         assert!(read(&path, &labels()).unwrap_err().contains("too large"));

@@ -365,6 +365,8 @@ fn a_project_pass_opens_a_session_and_a_pass_in_the_clear_is_revoked() {
             .starts_with("That message held the beginning of a pass"),
         "{r}"
     );
+    // The session that sent it is still live (the review of #60).
+    assert_eq!(door.request(12, "ping")["result"], json!({}));
     let mut found = Door::connect(&s);
     found.send(&pass(3));
     assert_eq!(found.line(), REFUSED);
