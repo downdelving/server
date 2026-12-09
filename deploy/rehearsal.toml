@@ -1,0 +1,69 @@
+# The rehearsal profile (RFD 0022 S7.2, phase two; the controller's ruling
+# on Ambiguity 17): the served-world configuration that plain `serve` reads
+# for the S7.2 rehearsal, and for nothing else. It stands for his world: an
+# unmarked ledger, the porter's interface off, RFD 0025 K7's setting and the
+# MCP front door on. His world's own deployment file is not this one; it
+# comes with S5's later pull request, quoting his recorded word as K7 says.
+# A deployment file (RFD 0008 I18; RFD 0017 T6): `.github/CODEOWNERS` sends
+# every change to it, and to anything else under deploy/, to his review.
+#
+# How it is used (S7.2):
+#
+#   scripts/project-pass world-issue --config deploy/rehearsal.toml \
+#       --data <r>/data --pass-dir <r>/pass --label a      (then b)
+#   downdelving serve --config deploy/rehearsal.toml --world <world> \
+#       --data <r>/data
+#
+# `<r>` is a throwaway directory in the session's scratchpad, deleted after
+# the rehearsal with this file's second copy's directory and nothing else
+# on the share. Nothing copies or rewrites this file. The passes' hashes
+# and `not_after` are in `<r>/data/project-passes.toml`, which the script
+# writes (S6), never here.
+#
+# It is not a scratch-instance profile: it has no `[test_instance]`, so
+# `serve --test-instance` refuses it (K7 there is refused, S6), and plain
+# `serve` refuses a scratch instance's data directory with it (RFD 0023
+# U2). Removing `[project_accounts]` and `[mcp]` from a copy of it is the
+# way back that S7.2 rehearses: every project pass is revoked at that
+# start, and the milestone's door is bound again (RFD 0025 K7; S5).
+
+[ledger]
+# The ledger's second copy (RFD 0006 P32), a file: on Lefford, in the
+# separate disk image used only for agent test worlds (RFD 0023 O3), in a
+# directory of its own that the rehearsal deletes afterwards. He mounts
+# the share; the session attaches that image and touches nothing else on
+# the share. With the image not attached the path does not exist, and the
+# server refuses a data directory whose own copy has entries.
+second = "/Volumes/dd-agent-ledger/rehearsal/ledger"
+
+[porter]
+# The terms version in force (RFD 0019 M13), as AGENTS.md names it: the
+# project accounts are created with it (RFD 0025 Z17).
+#
+# No `interface` key: the porter's interface is off by its absence (M11).
+# Do not add it. With K7's setting on the server does not start with it
+# (RFD 0022 Q4), so no allowlist is read and no binding is written.
+terms = "1"
+
+[mcp]
+# The MCP front door (RFD 0012 W2, W5), at `<data>/mcp/mcp.sock`. On plain
+# `serve` it is on only while K7's setting is (S5), and opens a session
+# only for a project account whose label has a pass in the pass file (Q4).
+# With it on, the milestone's door is not bound.
+door = true
+
+[project_accounts]
+# RFD 0025 K7's setting, on for this rehearsal instance, as RFD 0022 S6
+# (J1, narrowed) and S7.2 allow. This file is not his recorded word for his
+# world: that goes in S5's pull request. Any project session may remove it
+# and restart (K7).
+on = true
+# Z17; his O6: two project accounts, `a` and `b`.
+labels = ["a", "b"]
+# Z18; his O7: a pass lives at most 24 hours from its issue.
+lifetime_hours = 24
+
+[policy]
+# The scratch profile's policy, beside this file (RFD 0009 Y1; RFD 0023
+# U6): the base set's two `play` lines and nothing more.
+file = "scratch-agent.policy"
