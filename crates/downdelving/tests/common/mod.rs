@@ -243,11 +243,16 @@ impl Client {
     /// `connect --pass-file <pass_file>`, to the MCP front door (RFD 0012
     /// W5), its standard error written to `stderr`.
     pub fn start_front(s: &Scratch, pass_file: &Path, stderr: &Path) -> Client {
+        Client::start_front_at(&s.data(), pass_file, stderr)
+    }
+
+    /// [`Client::start_front`], for the data directory `data`.
+    pub fn start_front_at(data: &Path, pass_file: &Path, stderr: &Path) -> Client {
         let log = fs::File::create(stderr).unwrap();
         let mut cmd = Command::new(bin());
         cmd.arg("connect")
             .arg("--data")
-            .arg(s.data())
+            .arg(data)
             .arg("--pass-file")
             .arg(pass_file);
         Client::spawn(cmd.stderr(log))
