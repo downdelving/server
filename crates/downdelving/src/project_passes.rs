@@ -1,6 +1,6 @@
 //! A served world's pass file, `<data>/project-passes.toml` (RFD 0022 S6,
-//! carrying out RFD 0025 Z18): the hash and `not_after` of each project
-//! account's pass, by label. The reviewed script writes it; the server
+//! carrying out RFD 0025 Z18): the hash, `issued` time and `not_after` of
+//! each project account's pass, by label. The reviewed script writes it; the server
 //! reads it once, at start, and only while RFD 0025 K7's setting,
 //! `[project_accounts]`, is on (`crate::config`). With K7 off it is never
 //! opened, whatever it holds: a malformed one does not stop the start.
@@ -9,8 +9,16 @@
 //! [[pass]]
 //! label = "a"                 # in `project_accounts.labels`; one per label
 //! hash = "<64 lowercase hex>" # the pass's SHA-256, never the pass (J3)
+//! issued = 1764913600         # when it was made, seconds since the epoch
 //! not_after = 1765000000      # seconds since the Unix epoch
 //! ```
+//!
+//! `not_after` is held to `issued`, not to the server's clock: no earlier,
+//! and no more than K7's lifetime later (`Enrolment::check_project_passes`;
+//! the controller's ruling superseding the skew rulings for project
+//! passes). A pass with no `issued` time is refused by a fixed message:
+//! every pass `scripts/project-pass world-issue` writes has one, and none
+//! was issued before it did.
 //!
 //! It is refused, and the server stays shut, unless it is a regular file,
 //! not a link, mode 0600, owned by the data directory's owner (the server's
@@ -82,7 +90,7 @@ pub fn parse(text: &str, labels: &[String]) -> Result<Vec<DeclaredPass>, String>
         let p = v.as_table().ok_or(format!("{at} is not a table"))?;
         if let Some(k) = p
             .keys()
-            .find(|k| !["label", "hash", "not_after"].contains(&k.as_str()))
+            .find(|k| !["label", "hash", "issued", "not_after"].contains(&k.as_str()))
         {
             return Err(format!("{at}: {}", unknown_key(text, k)));
         }
@@ -103,11 +111,17 @@ pub fn parse(text: &str, labels: &[String]) -> Result<Vec<DeclaredPass>, String>
             .ok_or(format!(
                 "{at}: its `hash` is not a SHA-256 in 64 lowercase hex digits"
             ))?;
-        let not_after = match p.get("not_after") {
+        let time = |key: &str| match p.get(key) {
             Some(Value::Integer(t)) => u64::try_from(*t).ok(),
             _ => None,
+        };
+        if !p.contains_key("issued") {
+            return Err(format!("{at}: {NO_ISSUED}"));
         }
-        .ok_or(format!(
+        let issued = time("issued").ok_or(format!(
+            "{at}: its `issued` is not a whole number of seconds since the Unix epoch"
+        ))?;
+        let not_after = time("not_after").ok_or(format!(
             "{at}: its `not_after` is not a whole number of seconds since the Unix epoch"
         ))?;
         if passes.iter().any(|q| q.label == label) {
@@ -122,11 +136,16 @@ pub fn parse(text: &str, labels: &[String]) -> Result<Vec<DeclaredPass>, String>
             label: label.to_string(),
             hash: hash.to_string(),
             genesis: None,
+            issued: Some(issued),
             not_after,
         });
     }
     Ok(passes)
 }
+
+/// What the server says of a pass with no `issued` time: fixed, quoting
+/// nothing from the file.
+pub const NO_ISSUED: &str = "it has no `issued` time, so its `not_after` cannot be held to the seven-day cap from when it was made (RFD 0025 K6.3); make the pass again with `scripts/project-pass world-issue`";
 
 /// Keys refused by name: a DID or another world's or account's identifier,
 /// which have no place here (RFD 0023 J2, J6; RFD 0022 Ambiguity 3). The
@@ -362,7 +381,9 @@ mod tests {
     }
 
     fn pass(label: &str, hash: &str) -> String {
-        format!("[[pass]]\nlabel = \"{label}\"\nhash = \"{hash}\"\nnot_after = 1765000000\n")
+        format!(
+            "[[pass]]\nlabel = \"{label}\"\nhash = \"{hash}\"\nissued = 1764913600\nnot_after = 1765000000\n"
+        )
     }
 
     #[test]
@@ -379,12 +400,14 @@ mod tests {
                     label: "a".into(),
                     hash: HASH_A.into(),
                     genesis: None,
+                    issued: Some(1_764_913_600),
                     not_after: 1_765_000_000,
                 },
                 DeclaredPass {
                     label: "b".into(),
                     hash: HASH_B.into(),
                     genesis: None,
+                    issued: Some(1_764_913_600),
                     not_after: 1_765_000_000,
                 },
             ]
@@ -409,10 +432,10 @@ mod tests {
             (format!("{pass_key} = 1\n{ok}"), 1),
             (format!("{HASH_B} = 1\n{ok}"), 1),
             (format!("\"{pass_key}\" = 1\n{ok}"), 1),
-            (format!("{ok}{pass_key} = 1\n"), 5),
-            (format!("{ok}{HASH_B} = \"x\"\n"), 5),
-            (format!("{ok}'{HASH_B}' = 1\n"), 5),
-            (format!("{ok}[{pass_key}]\nx = 1\n"), 5),
+            (format!("{ok}{pass_key} = 1\n"), 6),
+            (format!("{ok}{HASH_B} = \"x\"\n"), 6),
+            (format!("{ok}'{HASH_B}' = 1\n"), 6),
+            (format!("{ok}[{pass_key}]\nx = 1\n"), 6),
         ] {
             let e = parse(&text, &labels()).unwrap_err();
             assert!(e.contains(&format!("the key on line {line}")), "{e}");
@@ -461,6 +484,15 @@ mod tests {
             (ok.replace("1765000000", "1.5"), "not_after"),
             (ok.replace("1765000000", "\"1765000000\""), "not_after"),
             (ok.replace("not_after = 1765000000\n", ""), "not_after"),
+            (ok.replace("1764913600", "-1"), "`issued` is not"),
+            (ok.replace("1764913600", "1.5"), "`issued` is not"),
+            (
+                ok.replace("1764913600", "\"1764913600\""),
+                "`issued` is not",
+            ),
+            // No `issued` time: the fixed message (the controller's ruling
+            // superseding the skew rulings for project passes).
+            (ok.replace("issued = 1764913600\n", ""), NO_ISSUED),
             (ok.replace(&format!("hash = \"{HASH_A}\"\n"), ""), "hash"),
             // Not TOML, or a key given twice.
             (format!("{ok}hash = \"{HASH_A}\"\n"), "TOML"),

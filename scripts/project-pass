@@ -114,24 +114,29 @@ naming another genesis, as a copied file would.
 Runs on one instance are serialised by a lock on `<instance>` itself.
 
 *A served world* (RFD 0022 S6, S7.2; RFD 0025 Z17, Z18). Plain `serve`
-with K7's setting, `[project_accounts]`, reads the hash and `not_after`
-of each project account's pass from `<data>/project-passes.toml`, once,
+with K7's setting, `[project_accounts]`, reads the hash, `issued` time and
+`not_after` of each project account's pass from `<data>/project-passes.toml`, once,
 at start; with K7 off it never reads it and revokes every project pass.
 The reviewed configuration (`--config`, such as `deploy/rehearsal.toml`)
 names the labels and the lifetime; this script writes only the passes:
 
     <data>/                     the served world's data directory, mode 0700
-        project-passes.toml     mode 0600: [[pass]] label, hash, not_after
+        project-passes.toml     mode 0600: [[pass]] label, hash, issued, not_after
         ledger                  unmarked: no genesis record (RFD 0023 U2)
     <pass-dir>/                 mode 0700, outside <data>, never a link
         <label>.pass            one pass, mode 0600
 
 *world-issue* makes a new pass for a label K7's setting names, into
 `<pass-dir>/<label>.pass` (made, mode 0700, if absent and its parent
-exists), and its hash and `not_after = now + hours * 3600` into the pass
-file, in place of the label's old ones. `--hours` is 1 to the
-configuration's `lifetime_hours`, which it defaults to; the server caps
-the pass at its own clock's `now + lifetime` anyway. The pass and the
+exists), and its hash, `issued = now` and `not_after = issued + hours *
+3600` into the pass file, in place of the label's old ones. `--hours` is 1
+to the configuration's `lifetime_hours`, which it defaults to. The server
+refuses a `not_after` before `issued` or more than the lifetime after it,
+whatever its own clock says, so a restart whose clock lags this script's
+is not refused; it caps the pass at its own clock's `now + lifetime`
+anyway (RFD 0025 K6.3; the controller's ruling superseding the skew
+rulings for project passes). It refuses a pass with no `issued`, as a
+pass file written before this script wrote one would be; none was. The pass and the
 pass file are written as above, the pass taking the old one's place
 only once the pass file is written. *world-withdraw* removes a label's
 declaration and leaves its pass's file; the server revokes the pass at
@@ -210,6 +215,15 @@ STOP_TIMEOUT = 30
 # large as the server reads one (`project_passes::MAX_LEN`).
 WORLD_FILE = "project-passes.toml"
 WORLD_FILE_MAX = 16 * 1024
+# A pass's keys in it, as the server reads them (`project_passes::parse`),
+# and what both say of a pass with no `issued` time
+# (`project_passes::NO_ISSUED`).
+WORLD_KEYS = ("label", "hash", "issued", "not_after")
+NO_ISSUED = (
+    "it has no `issued` time, so its `not_after` cannot be held to the seven-day cap "
+    "from when it was made (RFD 0025 K6.3); make the pass again with "
+    "`scripts/project-pass world-issue`"
+)
 # The configuration's tables the server knows (`config::parse`), and the
 # most it is read.
 CONFIG_TABLES = ("ledger", "porter", "mcp", "policy", "test_instance", "project_accounts")
@@ -1052,7 +1066,7 @@ class World:
             self.lock = None
 
     def read(self, labels):
-        """The pass file as [(label, hash, not_after)], in its order, or []
+        """The pass file as [(label, hash, issued, not_after)], in its order, or []
         if there is none. Refuses anything the server's parser
         (`crates/downdelving/src/project_passes.rs`) would refuse, so a
         rewrite never drops a key or carries a bad one."""
@@ -1095,22 +1109,26 @@ class World:
             if not isinstance(p, dict):
                 raise Refused(f"{at} is not a table")
             for key in p:
-                if key not in ("label", "hash", "not_after"):
+                if key not in WORLD_KEYS:
                     raise unknown_key(key, at)
-            if set(p) != {"label", "hash", "not_after"}:
-                raise Refused(f"{at} does not hold `label`, `hash` and `not_after`")
-            label, h, na = p["label"], p["hash"], p["not_after"]
+            if "issued" not in p:
+                raise Refused(f"{at}: {NO_ISSUED}")
+            if set(p) != set(WORLD_KEYS):
+                raise Refused(f"{at} does not hold `label`, `hash`, `issued` and `not_after`")
+            label, h, issued, na = p["label"], p["hash"], p["issued"], p["not_after"]
             if not (isinstance(label, str) and LABEL.fullmatch(label) and label in labels):
                 raise Refused(f"{at} names a label not in `project_accounts.labels` (RFD 0025 Z17)")
             if not (isinstance(h, str) and HASH.fullmatch(h)):
                 raise Refused(f"{at}: its `hash` is not a SHA-256 in 64 lowercase hex digits")
+            if type(issued) is not int or not 0 <= issued < 2**63:
+                raise Refused(f"{at}: its `issued` is not a whole number of seconds")
             if type(na) is not int or not 0 <= na < 2**63:
                 raise Refused(f"{at}: its `not_after` is not a whole number of seconds")
             if any(label == q[0] for q in passes):
                 raise Refused(f"{at}: an account has at most one pass declared (RFD 0025 K6.3)")
             if any(h == q[1] for q in passes):
                 raise Refused(f"{at}: two declared passes share a hash")
-            passes.append((label, h, na))
+            passes.append((label, h, issued, na))
         return passes
 
     def write(self, labels, passes):
@@ -1119,9 +1137,16 @@ class World:
         real_dir(self.data, "the data directory")
         out = []
         for label in labels:
-            for (l, h, na) in passes:
+            for (l, h, issued, na) in passes:
                 if l == label:
-                    out += [f"[[pass]]", f'label = "{l}"', f'hash = "{h}"', f"not_after = {na}", ""]
+                    out += [
+                        "[[pass]]",
+                        f'label = "{l}"',
+                        f'hash = "{h}"',
+                        f"issued = {issued}",
+                        f"not_after = {na}",
+                        "",
+                    ]
         write_new(self.data, WORLD_FILE, "\n".join(out).encode("ascii"))
 
 
@@ -1208,11 +1233,14 @@ def world_issue(args):
             os.mkdir(pass_dir, 0o700)
             sync_dir(os.path.dirname(pass_dir))
             real_dir(pass_dir, "the pass directory")
-        expires = int(time.time()) + hours * 3600
+        # One reading of the clock for both: the server holds `not_after`
+        # to `issued`, not to its own clock.
+        issued = int(time.time())
+        expires = issued + hours * 3600
 
         def declare(digest):
             rest = [p for p in passes if p[0] != args.label]
-            world.write(labels, rest + [(args.label, digest, expires)])
+            world.write(labels, rest + [(args.label, digest, issued, expires)])
 
         make_pass_in(pass_dir, args.label, declare)
     finally:

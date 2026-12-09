@@ -473,14 +473,25 @@ macro_rules! second_device_or_skip {
 pub const PROJECT_PASSES: &str = "project-passes.toml";
 
 /// Writes `<data>/project-passes.toml`, mode 0600, declaring each
-/// `(label, pass, not_after)` by the pass's hash only, as the reviewed
-/// script writes it (RFD 0022 S6). The pass itself stays with the caller.
+/// `(label, pass, not_after)` by the pass's hash only, made now by this
+/// test's clock, as the reviewed script writes it (RFD 0022 S6). The pass
+/// itself stays with the caller.
 pub fn declare_passes(data: &Path, passes: &[(&str, &str, u64)]) {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    declare_passes_issued(data, now, passes);
+}
+
+/// As [`declare_passes`], each pass made at `issued`, the time the server
+/// holds its `not_after` to.
+pub fn declare_passes_issued(data: &Path, issued: u64, passes: &[(&str, &str, u64)]) {
     let text: String = passes
         .iter()
         .map(|(label, pass, not_after)| {
             format!(
-                "[[pass]]\nlabel = \"{label}\"\nhash = \"{}\"\nnot_after = {not_after}\n",
+                "[[pass]]\nlabel = \"{label}\"\nhash = \"{}\"\nissued = {issued}\nnot_after = {not_after}\n",
                 pass_hash(pass)
             )
         })

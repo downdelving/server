@@ -1036,8 +1036,9 @@ impl World {
             .map(|t| t.trim_end_matches('\n').to_string())
     }
 
-    /// The pass file, parsed tolerantly: each `(label, hash, not_after)`.
-    fn declared(&self) -> Vec<(String, String, u64)> {
+    /// The pass file, parsed tolerantly: each `(label, hash, not_after,
+    /// issued)`.
+    fn declared(&self) -> Vec<(String, String, u64, u64)> {
         let Ok(text) = fs::read_to_string(self.passes_file()) else {
             return Vec::new();
         };
@@ -1053,6 +1054,7 @@ impl World {
                     p.get("label")?.as_str()?.to_string(),
                     p.get("hash")?.as_str()?.to_string(),
                     p.get("not_after")?.as_integer()? as u64,
+                    p.get("issued")?.as_integer()? as u64,
                 ))
             })
             .collect()
@@ -1082,8 +1084,9 @@ fn rehearsal_profile() -> PathBuf {
 }
 
 /// RFD 0022 S6, S7.2: `world-issue` writes each pass into its own file and
-/// only its hash and `not_after` into the pass file, and plain `serve` with
-/// K7 and the door on opens a session for it.
+/// only its hash, `issued` time and `not_after`, `issued` and the hours
+/// after it, into the pass file, and plain `serve` with K7 and the door on
+/// opens a session for it.
 #[test]
 fn world_issue_writes_a_pass_that_plain_serve_opens_a_session_for() {
     let Some(second) = common::second_device("pp-world") else {
@@ -1112,9 +1115,10 @@ fn world_issue_writes_a_pass_that_plain_serve_opens_a_session_for() {
         assert_eq!(mode_of(&w.pass_file(label)), 0o600);
         let p = w.pass(label).unwrap();
         assert!(is_pass(&p), "not in the porter's form");
-        let (_, h, not_after) = declared.iter().find(|d| d.0 == label).unwrap();
+        let (_, h, not_after, issued) = declared.iter().find(|d| d.0 == label).unwrap();
         assert_eq!(&pass_hash(&p), h);
-        assert!(*not_after >= before + hours * 3600 && *not_after <= now() + hours * 3600);
+        assert!(*issued >= before && *issued <= now());
+        assert_eq!(*not_after, *issued + hours * 3600);
     }
     // Nothing but the pass file in the data directory: no ledger, no pass.
     let names: Vec<_> = fs::read_dir(w.data())
@@ -1152,7 +1156,7 @@ fn world_issue_writes_a_pass_that_plain_serve_opens_a_session_for() {
     let records = common::ledger_records(&w.data());
     for label in ["a", "b"] {
         let account = common::project_account(&w.data(), label);
-        let (_, h, not_after) = declared.iter().find(|d| d.0 == label).unwrap();
+        let (_, h, not_after, _) = declared.iter().find(|d| d.0 == label).unwrap();
         assert!(records.iter().any(|r| matches!(
             r,
             downdelving_store::ledger::Record::Pass { account: a, hash, expires, .. }
@@ -1493,6 +1497,17 @@ fn world_modes_refuse_a_pass_file_the_server_would_refuse() {
     check("at most one pass");
     rewrite(&good.replace("hash = \"", "hash = \"X"), 0o600);
     check("hash");
+    // No `issued` time: the server's fixed message, and one out of form
+    // (the controller's ruling superseding the skew rulings).
+    let issued_line = good
+        .lines()
+        .find(|l| l.starts_with("issued = "))
+        .expect("world-issue writes an issued time")
+        .to_string();
+    rewrite(&good.replace(&format!("{issued_line}\n"), ""), 0o600);
+    check("has no `issued` time");
+    rewrite(&good.replace(&issued_line, "issued = -1"), 0o600);
+    check("`issued` is not");
     rewrite(&format!("{}\nnot toml [", good.trim_end()), 0o600);
     check("does not parse");
     rewrite(&good, 0o600);
