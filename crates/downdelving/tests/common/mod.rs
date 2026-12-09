@@ -14,6 +14,7 @@ use std::sync::mpsc::{Receiver, channel};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use downdelving_store::ledger::{self, Record};
 use downdelving_store::passes::pass_hash;
 use serde_json::{Value, json};
 
@@ -453,4 +454,52 @@ macro_rules! second_device_or_skip {
             None => return,
         }
     };
+}
+
+/// The served world's pass file's name in the data directory (RFD 0022 S6;
+/// `crate::project_passes`).
+pub const PROJECT_PASSES: &str = "project-passes.toml";
+
+/// Writes `<data>/project-passes.toml`, mode 0600, declaring each
+/// `(label, pass, not_after)` by the pass's hash only, as the reviewed
+/// script writes it (RFD 0022 S6). The pass itself stays with the caller.
+pub fn declare_passes(data: &Path, passes: &[(&str, &str, u64)]) {
+    let text: String = passes
+        .iter()
+        .map(|(label, pass, not_after)| {
+            format!(
+                "[[pass]]\nlabel = \"{label}\"\nhash = \"{}\"\nnot_after = {not_after}\n",
+                pass_hash(pass)
+            )
+        })
+        .collect();
+    let path = data.join(PROJECT_PASSES);
+    let _ = fs::remove_file(&path);
+    fs::write(&path, text).unwrap();
+    fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+}
+
+/// The data directory's ledger copy's records, in order, read without
+/// opening or locking it.
+pub fn ledger_records(data: &Path) -> Vec<Record> {
+    ledger::check_unopened(&data.join("ledger"))
+        .unwrap()
+        .entries
+        .into_iter()
+        .flat_map(|e| e.records)
+        .collect()
+}
+
+/// The identifier of the project account labelled `label` in the data
+/// directory's ledger.
+pub fn project_account(data: &Path, label: &str) -> String {
+    ledger_records(data)
+        .into_iter()
+        .find_map(|r| match r {
+            Record::Account {
+                account, label: l, ..
+            } if l == label => Some(account),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("no project account {label}"))
 }

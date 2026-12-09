@@ -26,6 +26,7 @@ mod doors;
 mod front;
 mod interface;
 mod mcp;
+mod project_passes;
 mod serve;
 mod test_instance;
 mod uselog;

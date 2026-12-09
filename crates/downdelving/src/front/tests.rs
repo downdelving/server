@@ -150,6 +150,7 @@ fn fixture_for(tag: &str, limits: Limits, own_uid: Option<u32>) -> Fixture {
         own_uid.unwrap_or_else(|| own.unwrap()),
         "1",
         limits,
+        None,
     ));
     let (stop, stopping) = watch::channel(false);
     Fixture {
