@@ -518,7 +518,7 @@ impl fmt::Display for ProjectPassError {
                 }
             }
             ProjectPassError::NoIssued { .. } => f.write_str(
-                "names no issued time, and this ledger is a served world's, whose passes are capped from the time they were made; make the pass again with scripts/project-pass world-issue",
+                "names no issued time, and this ledger is a served world's, whose passes are capped from the time they were made; scripts/project-pass refuses such a pass file too, so remove its declaration from the pass file by hand, then make the pass again with scripts/project-pass world-issue",
             ),
             ProjectPassError::Issued { .. } => f.write_str(
                 "names an issued time, and this ledger is a test instance's, whose passes are capped from now (RFD 0023 U3)",

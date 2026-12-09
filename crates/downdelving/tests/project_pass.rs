@@ -1506,6 +1506,9 @@ fn world_modes_refuse_a_pass_file_the_server_would_refuse() {
         .to_string();
     rewrite(&good.replace(&format!("{issued_line}\n"), ""), 0o600);
     check("has no `issued` time");
+    // The script refuses this file as the server does, so the way out is by
+    // hand (issue #67).
+    check("remove this pass's `[[pass]]` table from the pass file by hand");
     rewrite(&good.replace(&issued_line, "issued = -1"), 0o600);
     check("`issued` is not");
     rewrite(&format!("{}\nnot toml [", good.trim_end()), 0o600);

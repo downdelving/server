@@ -618,6 +618,22 @@ fn a_first_start_with_k7_creates_the_accounts_and_issues_the_declared_passes() {
     for name in ["use.log", "door.log"] {
         assert!(s.data().join(name).exists(), "{name}");
     }
+
+    // RFD 0025 K8.1: the door's log names each project session's label
+    // beside its account identifier.
+    let door_log = fs::read_to_string(s.data().join("door.log")).unwrap();
+    let mut named = 0;
+    for line in door_log.lines() {
+        let v: serde_json::Value = serde_json::from_str(line).unwrap();
+        let Some(account) = v.get("account").and_then(|a| a.as_str()) else {
+            continue;
+        };
+        let label = if account == a { "a" } else { "b" };
+        assert!(account == a || account == b, "{line}");
+        assert_eq!(v["label"], label, "{line}");
+        named += 1;
+    }
+    assert!(named >= 2, "{door_log}");
 }
 
 /// A refusal expected, and what makes the pass file refused.

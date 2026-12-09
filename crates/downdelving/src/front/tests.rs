@@ -133,7 +133,7 @@ fn fixture_with(
     limits: Limits,
     own_uid: Option<u32>,
     table: Option<Arc<dyn Passes>>,
-    gate: Option<HashSet<String>>,
+    gate: Option<Gate>,
 ) -> Fixture {
     let dir = std::env::temp_dir().join(format!("dd-front-{tag}-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
@@ -1808,7 +1808,7 @@ fn real(tag: &str, limits: Limits) -> Option<Real> {
     let e = Enrolment::start(opened.ledger, &opened.entries, now).unwrap();
     let labels = ["a".to_string(), "b".to_string()];
     let gate = crate::project_passes::gate(&e, &labels, &[declared("a", 1)]);
-    assert_eq!(gate, HashSet::from([project[0].clone()]));
+    assert_eq!(gate, Gate::from([(project[0].clone(), "a".to_string())]));
     // Every pass but 1 is live in the table: only the gate refuses it.
     for n in 2..=6 {
         assert!(
@@ -2019,7 +2019,7 @@ async fn a_session_s_recheck_is_held_to_the_gate_too() {
         limits(),
         None,
         None,
-        Some(HashSet::from([ACCOUNT.to_string()])),
+        Some(Gate::from([(ACCOUNT.to_string(), "a".to_string())])),
     );
     f.passes.set(&pass(1), Ok(ACCOUNT));
     f.passes.set(&pass(2), Ok(OTHER));
@@ -2109,4 +2109,58 @@ fn no_text_the_door_sends_says_a_new_pass_comes_from_a_sign_in() {
         }
         assert!(!code.contains("sign-in"), "front.rs line {}: {line}", n + 1);
     }
+}
+
+/// RFD 0025 K8.1, "a door's log names its label": every line that names a
+/// project account's identifier names its label beside it, from the gate
+/// set; a line for an account with no label (only this module's tests open
+/// one, with no gate set) names none. Never a pass or its hash.
+#[tokio::test]
+async fn a_project_session_s_log_lines_name_its_label() {
+    let f = fixture_with(
+        "k8-label",
+        limits(),
+        None,
+        None,
+        Some(Gate::from([(ACCOUNT.to_string(), "a".to_string())])),
+    );
+    f.passes.set(&pass(1), Ok(ACCOUNT));
+    let c = f.open(&pass(1)).await;
+    let opened = f.logged("opened").await;
+    assert_eq!(opened["account"], ACCOUNT);
+    assert_eq!(opened["label"], "a");
+    drop(c);
+    let closed = f.logged("closed").await;
+    assert_eq!(closed["account"], ACCOUNT);
+    assert_eq!(closed["label"], "a");
+
+    // A session ended by its pass lapsing names the label too.
+    f.passes.set(&pass(2), Ok(ACCOUNT));
+    let mut c = f.open(&pass(2)).await;
+    f.passes.set(&pass(2), Err("revoked"));
+    let r = c.request(2, "ping", json!({})).await;
+    assert_eq!(r["error"]["message"], ENDED, "{r}");
+    let ended = f.logged("ended").await;
+    assert_eq!(ended["account"], ACCOUNT);
+    assert_eq!(ended["label"], "a");
+
+    // Every line naming the account names its label; none holds a pass or
+    // its hash.
+    let log = f.log();
+    for r in f.records() {
+        if r.get("account").is_some() {
+            assert_eq!(r["label"], "a", "{r}");
+        }
+    }
+    for p in [pass(1), pass(2)] {
+        assert!(!log.contains(&p) && !log.contains(&pass_hash(&p)), "{log}");
+    }
+
+    // With no gate set, no label is named.
+    let g = fixture("k8-nolabel", limits());
+    g.passes.set(&pass(1), Ok(ACCOUNT));
+    drop(g.open(&pass(1)).await);
+    let closed = g.logged("closed").await;
+    assert_eq!(closed["account"], ACCOUNT);
+    assert!(closed.get("label").is_none(), "{closed}");
 }

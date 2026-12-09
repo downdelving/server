@@ -14,6 +14,20 @@
 #   downdelving serve --config deploy/rehearsal.toml --world <world> \
 #       --data <r>/data
 #
+# `world-issue` refuses a `<r>/data` that does not exist: it must already be
+# a directory owned by this user, no link, mode 0700. In S7.2 phase one the
+# O3 fixture (`tests/rehearsal_fixture.rs`) makes it, mode 0700, so the
+# fixture runs first; the fixture in turn needs `<r>`, the data directory's
+# parent, to exist already, and nothing at all at `<r>/data`.
+#
+# Turning K7 off (removing `[project_accounts]` and `[mcp]`, below) revokes
+# every project pass at that start, and the pass file still declares their
+# hashes, so a start with K7 on again is refused ("... is revoked; make a
+# new one, or remove the declaration"). Before the start that turns K7 on
+# again, reissue each label's pass with `world-issue` (or remove it with
+# `world-withdraw`), given this file with K7 on: the script refuses a
+# configuration with K7 off.
+#
 # `<r>` is a throwaway directory in the session's scratchpad, deleted after
 # the rehearsal with this file's second copy's directory and nothing else
 # on the share. Nothing copies or rewrites this file. The passes' hashes

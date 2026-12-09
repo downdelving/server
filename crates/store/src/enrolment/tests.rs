@@ -2547,6 +2547,9 @@ fn a_served_world_s_declaration_without_an_issued_time_is_refused() {
         ..declare_served("a", 1, NOW + 60)
     };
     let want = ProjectPassError::NoIssued { label: "a".into() };
+    // The script refuses such a file too, so the way out is by hand (issue
+    // #67).
+    assert!(want.to_string().contains("by hand"), "{want}");
     assert_eq!(
         check_declared_time(NOW, &decl, LIFE, false),
         Err(ProjectPassError::NoIssued { label: "a".into() })

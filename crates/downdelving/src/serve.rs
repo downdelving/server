@@ -72,7 +72,6 @@
 //! the loop owns the ledger and the interface goes through it, or both take
 //! one lock (RFD 0006 A1). That is for the step that adds those records.
 
-use std::collections::HashSet;
 use std::fs;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -119,7 +118,7 @@ struct PorterInterface {
 struct FrontDoor {
     enrolment: SharedEnrolment,
     terms: String,
-    project_only: Option<HashSet<String>>,
+    project_only: Option<project_passes::Gate>,
 }
 
 /// How long connections are given, at a stop, to finish the calls already
@@ -265,7 +264,7 @@ pub fn run(
                 "a new scratch test instance, {instance}, is marked (RFD 0023 U2); it has no project accounts until its own file declares them"
             ));
             // No project account yet: the door opens no session.
-            (Some(enrolment), store, Some(HashSet::new()))
+            (Some(enrolment), store, Some(project_passes::Gate::new()))
         }
         test_instance::Start::Reopen(r) => {
             let (enrolment, store, line, gate) = test_instance::reopen(*r, &data_dir, now, say)?;
@@ -455,7 +454,10 @@ async fn listen(
                 "serving {} on {}, the MCP front door, for project accounts only ({} holding a declared pass), terms version {}; the milestone's door is not bound in this run",
                 world_dir.display(),
                 socket.display(),
-                shared.project_only.as_ref().map_or(0, HashSet::len),
+                shared
+                    .project_only
+                    .as_ref()
+                    .map_or(0, project_passes::Gate::len),
                 shared.terms
             ));
             (None, Some((listener, shared, socket)))
