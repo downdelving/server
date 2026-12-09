@@ -72,9 +72,11 @@
 //!
 //! *Residual:* if a cut back also fails, the refused entry may remain in
 //! either copy, and the next start catches the other copy up from it, so it
-//! takes effect then. The error says so when this happens. The likelier case
-//! is the second copy's: a device that fails its sync is likely to fail the
-//! truncate that follows, so this is not an independent second failure. The
+//! takes effect then, unless the refused entry was entry 0, which keeps the
+//! server shut (server issue #64; below). The error says so when this
+//! happens. The likelier case is the second copy's: a device that fails its
+//! sync is likely to fail the truncate that follows, so this is not an
+//! independent second failure. The
 //! data directory's copy is then cut back and the second copy keeps the
 //! entry (server issue #12). Closing this would take a durable record of the
 //! refusal; catching up a copy one behind is still needed, or an answered
@@ -125,9 +127,9 @@
 //! copies that disagree, copies more than one entry apart, a missing copy
 //! beside one that has entries (perhaps the second device is not mounted),
 //! or an empty one, or one holding only a torn line, beside one that has
-//! entries (perhaps `--data` names the wrong ledger).
-//! Mending those is for a person; this module offers no command to do it
-//! (RFD 0011).
+//! entries (perhaps `--data` names the wrong ledger, or a crash came while
+//! entry 0 was written). Mending those is for a person; this module offers
+//! no command to do it (RFD 0011).
 //!
 //! P32 also has each snapshot record the ledger's length, and a copy shorter
 //! than the snapshot beside it is not whole. There are no snapshots yet
@@ -1010,7 +1012,7 @@ fn look_inner(primary: &Path, second: &Path, devices: bool) -> Result<Looked, Le
     // is refused with it: the two cannot be told apart (RFD 0006 A6).
     if entries[short].is_empty() && !entries[long].is_empty() {
         return err(format!(
-            "{} of the ledger, {}, holds no entry while {} has entries; an empty copy shares nothing to check the other against, so it is not filled from it. Is the right data directory or second copy named? The server stays shut",
+            "{} of the ledger, {}, holds no entry while {} has entries; an empty copy shares nothing to check the other against, so it is not filled from it. Is the right data directory or second copy named? If so, a crash while writing entry 0, which was never answered, leaves the same. The server stays shut",
             NAMES[short],
             paths[short].display(),
             NAMES[long]

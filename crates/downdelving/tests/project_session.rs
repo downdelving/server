@@ -18,7 +18,8 @@
 //! - each account attaches, plays and waits; neither can take the other's
 //!   character, learn the other's account, or end the other's session, and
 //!   each is refused alike (U1's reason for two accounts; U6);
-//! - `door.log` names the project accounts only (U7);
+//! - `door.log` names the project accounts only (U7), each by its label
+//!   beside its identifier (RFD 0025 K8.1);
 //! - a rotated, a withdrawn and an expired pass are refused at the door,
 //!   and a start declaring a pass past its `not_after` is refused (U3, U4);
 //! - `connect` refuses a pass file others may read (U5);
@@ -546,6 +547,9 @@ fn a_scratch_instance_through_the_front_door_with_two_project_accounts() {
         if let Some(acct) = v.get("account") {
             let acct = acct.as_str().unwrap();
             assert!(acct == acct_a || acct == acct_b, "{line}");
+            // RFD 0025 K8.1: beside its label.
+            let label = if acct == acct_a { "a" } else { "b" };
+            assert_eq!(v["label"], label, "{line}");
         }
     }
     assert!(log.contains(&acct_a) && log.contains(&acct_b), "{log}");

@@ -221,8 +221,9 @@ WORLD_FILE_MAX = 16 * 1024
 WORLD_KEYS = ("label", "hash", "issued", "not_after")
 NO_ISSUED = (
     "it has no `issued` time, so its `not_after` cannot be held to the seven-day cap "
-    "from when it was made (RFD 0025 K6.3); make the pass again with "
-    "`scripts/project-pass world-issue`"
+    "from when it was made (RFD 0025 K6.3); `scripts/project-pass` refuses this file "
+    "too, so remove this pass's `[[pass]]` table from the pass file by hand, then make "
+    "the pass again with `scripts/project-pass world-issue`"
 )
 # The configuration's tables the server knows (`config::parse`), and the
 # most it is read.

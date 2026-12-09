@@ -269,13 +269,14 @@
 //! again whenever its oldest line is a day past that. One JSON object a
 //! line. Logged: each connection, with the door and the time; each failed
 //! attempt, with its class; each session's opening and close, with the
-//! account identifier; each request's method, if it is one this door
-//! answers, or `unmatched`, and its outcome, and for a `tools/call` the
-//! command's name from the table, or `unmatched`; each limit reached. Never
-//! logged: a pass, or any line read where a pass was asked for; a message
-//! W12 refuses, nor that one came; a request's line, words or arguments;
-//! the text of any event; a DID or a handle; an address (none exists on a
-//! Unix socket). A line that cannot be written is said on standard error
+//! account identifier and, for a project account, its label (RFD 0025
+//! K8.1: "a door's log names its label"); each request's method, if it is
+//! one this door answers, or `unmatched`, and its outcome, and for a
+//! `tools/call` the command's name from the table, or `unmatched`; each
+//! limit reached. Never logged: a pass, or any line read where a pass was
+//! asked for; a message W12 refuses, nor that one came; a request's line,
+//! words or arguments; the text of any event; a DID or a handle; an
+//! address (none exists on a Unix socket). A line that cannot be written is said on standard error
 //! and the connection goes on, as with the porter's interface. A line is
 //! written on the runtime's thread, unsynced, as the interface's log is; the
 //! prune, at most about once a day, rewrites and syncs the file there too,
@@ -311,6 +312,7 @@ use tokio::time::Instant;
 use crate::door::stopping;
 use crate::doors::{Door, MCP_FRONT_DOOR};
 use crate::mcp::{self, Incoming, Method, TableCall, TableCallError};
+use crate::project_passes::Gate;
 use crate::uselog::{sync_dir, utc_timestamp};
 
 /// The door's log's name in the data directory (W21).
@@ -760,12 +762,13 @@ pub struct Front {
     /// The terms version in force (RFD 0019 M13), for W7 step 4.
     pub terms: String,
     /// The gate set (RFD 0022 Q4, S6, S7.1): the project accounts a session
-    /// may open for, by `crate::project_passes::gate`. `serve` sets it at
-    /// every start that binds the door, plain or `--test-instance`;
-    /// [`Front::lookup`] refuses every other account as an unknown pass
-    /// ("Q4 at the door" in the module's documentation). `None`, which
-    /// only this module's tests give, checks nothing.
-    pub project_only: Option<HashSet<String>>,
+    /// may open for, each with its label, by `crate::project_passes::gate`.
+    /// `serve` sets it at every start that binds the door, plain or
+    /// `--test-instance`; [`Front::lookup`] refuses every other account as
+    /// an unknown pass ("Q4 at the door" in the module's documentation),
+    /// and the log names each one's label (RFD 0025 K8.1). `None`, which
+    /// only this module's tests give, checks nothing and names no label.
+    pub project_only: Option<Gate>,
     unproved: AtomicUsize,
     strikes: Mutex<Strikes>,
     connections: AtomicU64,
@@ -778,7 +781,7 @@ impl Front {
         own_uid: u32,
         terms: &str,
         limits: Limits,
-        project_only: Option<HashSet<String>>,
+        project_only: Option<Gate>,
     ) -> Front {
         Front {
             door: &MCP_FRONT_DOOR,
@@ -791,6 +794,16 @@ impl Front {
             unproved: AtomicUsize::new(0),
             strikes: Mutex::new(Strikes::default()),
             connections: AtomicU64::new(0),
+        }
+    }
+
+    /// The log's fields for `account`: its identifier, and its label if it
+    /// is a project account of the gate set (RFD 0025 K8.1: "a door's log
+    /// names its label"). Never a pass, a hash or a DID.
+    fn who(&self, account: &str) -> Value {
+        match self.project_only.as_ref().and_then(|g| g.get(account)) {
+            Some(label) => json!({ "account": account, "label": label }),
+            None => json!({ "account": account }),
         }
     }
 
@@ -830,7 +843,7 @@ impl Front {
     /// otherwise. A lookup in memory, with nothing to tell by its time.
     fn gate(&self, proved: Proved) -> Result<Proved, &'static str> {
         match &self.project_only {
-            Some(accounts) if !accounts.contains(&proved.account) => Err(NOT_PROJECT),
+            Some(accounts) if !accounts.contains_key(&proved.account) => Err(NOT_PROJECT),
             _ => Ok(proved),
         }
     }
@@ -1054,11 +1067,7 @@ pub async fn serve_connection(
     {
         Ok(Opening::Opened(s)) => s,
         Ok(Opening::Refused(event)) => {
-            front.record(
-                n,
-                "refused-opening",
-                json!({ "account": proved.proved.account }),
-            );
+            front.record(n, "refused-opening", front.who(&proved.proved.account));
             let line = refusal_line(Value::Null, &render(&[event]));
             refuse_and_close(
                 &mut reader,
@@ -1070,11 +1079,7 @@ pub async fn serve_connection(
             return;
         }
         Err(_) => {
-            front.record(
-                n,
-                "failed-opening",
-                json!({ "account": proved.proved.account }),
-            );
+            front.record(n, "failed-opening", front.who(&proved.proved.account));
             let line = refusal_line(Value::Null, NOT_OPENED);
             refuse_and_close(
                 &mut reader,
@@ -1086,7 +1091,7 @@ pub async fn serve_connection(
             return;
         }
     };
-    front.record(n, "opened", json!({ "account": proved.proved.account }));
+    front.record(n, "opened", front.who(&proved.proved.account));
     let why = serve_session(
         n,
         &front,
@@ -1099,11 +1104,9 @@ pub async fn serve_connection(
     )
     .await;
     world.close(session).await;
-    front.record(
-        n,
-        "closed",
-        json!({ "account": proved.proved.account, "why": why }),
-    );
+    let mut closed = front.who(&proved.proved.account);
+    closed["why"] = json!(why);
+    front.record(n, "closed", closed);
 }
 
 /// A proved connection: the account, and the pass's hash, kept to re-check
@@ -1261,7 +1264,7 @@ async fn serve_session(
             biased;
             () = stopping(stop) => return "stopping",
             () = &mut lapsed => {
-                front.record(n, "ended", json!({ "account": account }));
+                front.record(n, "ended", front.who(account));
                 let line = refusal_line(Value::Null, ENDED);
                 refuse_and_close(reader, write, line.as_bytes(), Some((front, world))).await;
                 return "pass-not-live";
@@ -1296,7 +1299,7 @@ async fn serve_session(
             }
             // The session's own pass may have been the one found.
             if !still_live(front, &session.hash, account).await {
-                front.record(n, "ended", json!({ "account": account }));
+                front.record(n, "ended", front.who(account));
                 let line = refusal_line(id.unwrap_or(Value::Null), ENDED);
                 refuse_and_close(reader, write, line.as_bytes(), Some((front, world))).await;
                 return "pass-not-live";
@@ -1347,7 +1350,7 @@ async fn serve_session(
         }
         // RFD 0008 I4: expiry and revocation end sessions.
         if !still_live(front, &session.hash, account).await {
-            front.record(n, "ended", json!({ "account": account }));
+            front.record(n, "ended", front.who(account));
             let line = refusal_line(reply_id, ENDED);
             refuse_and_close(reader, write, line.as_bytes(), Some((front, world))).await;
             return "pass-not-live";
@@ -1382,7 +1385,7 @@ async fn serve_session(
                         "request",
                         json!({ "method": "tools/call", "command": "wait", "outcome": "failed" }),
                     );
-                    front.record(n, "ended", json!({ "account": account }));
+                    front.record(n, "ended", front.who(account));
                     let line = refusal_line(call_id, ENDED);
                     refuse_and_close(reader, write, line.as_bytes(), Some((front, world))).await;
                     return "pass-not-live";

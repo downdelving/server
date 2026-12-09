@@ -631,6 +631,10 @@ fn an_empty_copy_beside_one_with_entries_is_refused_and_left_as_found() {
         assert!(err.0.contains(EMPTY_BESIDE_ENTRIES), "{err}");
         assert!(err.0.contains(name), "{err}");
         assert!(err.0.contains("stays shut"), "{err}");
+        // Both causes named: a slip, and a crash while writing entry 0
+        // (issue #67).
+        assert!(err.0.contains("right data directory"), "{err}");
+        assert!(err.0.contains("a crash while writing entry 0"), "{err}");
         // No ledger content: no account, DID, hash or sum.
         assert!(!err.0.contains("acct-"), "{err}");
         assert!(!err.0.contains("did:"), "{err}");

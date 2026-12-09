@@ -94,7 +94,6 @@
 //! the next. The next `--test-instance` start picks up from there, as the
 //! list above says, and repeats nothing.
 
-use std::collections::HashSet;
 use std::fs;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -733,7 +732,7 @@ pub fn reopen(
     data: &Path,
     now: u64,
     say: impl Fn(String),
-) -> Result<(Enrolment, SqliteStore, String, HashSet<String>), String> {
+) -> Result<(Enrolment, SqliteStore, String, project_passes::Gate), String> {
     let Reopen {
         looked,
         instance,

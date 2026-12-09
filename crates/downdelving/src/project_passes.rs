@@ -39,7 +39,7 @@
 //! (revoked, expired, over-long, another account's) are
 //! `Enrolment::check_project_passes`'s, by the server's clock.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::fs::OpenOptions;
 use std::io::Read;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
@@ -145,7 +145,9 @@ pub fn parse(text: &str, labels: &[String]) -> Result<Vec<DeclaredPass>, String>
 
 /// What the server says of a pass with no `issued` time: fixed, quoting
 /// nothing from the file.
-pub const NO_ISSUED: &str = "it has no `issued` time, so its `not_after` cannot be held to the seven-day cap from when it was made (RFD 0025 K6.3); make the pass again with `scripts/project-pass world-issue`";
+/// `scripts/project-pass` refuses such a file the same way, so it says to
+/// remove the entry by hand first (issue #67).
+pub const NO_ISSUED: &str = "it has no `issued` time, so its `not_after` cannot be held to the seven-day cap from when it was made (RFD 0025 K6.3); `scripts/project-pass` refuses this file too, so remove this pass's `[[pass]]` table from the pass file by hand, then make the pass again with `scripts/project-pass world-issue`";
 
 /// Keys refused by name: a DID or another world's or account's identifier,
 /// which have no place here (RFD 0023 J2, J6; RFD 0022 Ambiguity 3). The
@@ -251,21 +253,21 @@ fn read_owned_by(path: &Path, owner: u32, labels: &[String]) -> Result<Vec<Decla
     parse(&text, labels).map_err(|e| format!("the pass file {shown}: {e}"))
 }
 
+/// The door's gate set: each account identifier in it, with its label.
+pub type Gate = HashMap<String, String>;
+
 /// The door's gate set (RFD 0022 S7.1, Q4 at the door): the project
-/// accounts whose label is in `labels` and has a declaration in `declared`.
-/// The same rule on a served world and a test instance. A session opens at
-/// the MCP front door only for an account in it; the check is the door's
-/// (`crate::front`).
-pub fn gate(
-    enrolment: &Enrolment,
-    labels: &[String],
-    declared: &[DeclaredPass],
-) -> HashSet<String> {
+/// accounts whose label is in `labels` and has a declaration in `declared`,
+/// each with its label, which the door's log names beside the identifier
+/// (RFD 0025 K8.1). The same rule on a served world and a test instance. A
+/// session opens at the MCP front door only for an account in it; the
+/// check is the door's (`crate::front`).
+pub fn gate(enrolment: &Enrolment, labels: &[String], declared: &[DeclaredPass]) -> Gate {
     enrolment
         .project_accounts()
         .iter()
         .filter(|p| labels.contains(&p.label) && declared.iter().any(|d| d.label == p.label))
-        .map(|p| p.account.clone())
+        .map(|p| (p.account.clone(), p.label.clone()))
         .collect()
 }
 
@@ -299,7 +301,7 @@ pub fn start(
     k7: &ProjectAccounts,
     declared: &[DeclaredPass],
     terms: &str,
-) -> Result<(HashSet<String>, String), String> {
+) -> Result<(Gate, String), String> {
     let shut = |e: &dyn std::fmt::Display| format!("{e}; the server stays shut");
     let labels: Vec<&str> = k7.labels.iter().map(String::as_str).collect();
     let pending: Vec<&str> = labels
@@ -340,7 +342,7 @@ pub fn start(
         enrolment
             .project_accounts()
             .iter()
-            .filter(|p| gate.contains(&p.account))
+            .filter(|p| gate.contains_key(&p.account))
             .map(named)
             .collect(),
     );
@@ -493,6 +495,12 @@ mod tests {
             // No `issued` time: the fixed message (the controller's ruling
             // superseding the skew rulings for project passes).
             (ok.replace("issued = 1764913600\n", ""), NO_ISSUED),
+            // The script refuses such a file too, so the way out is by
+            // hand (issue #67).
+            (
+                ok.replace("issued = 1764913600\n", ""),
+                "remove this pass's `[[pass]]` table from the pass file by hand",
+            ),
             (ok.replace(&format!("hash = \"{HASH_A}\"\n"), ""), "hash"),
             // Not TOML, or a key given twice.
             (format!("{ok}hash = \"{HASH_A}\"\n"), "TOML"),
