@@ -22,12 +22,24 @@
 //!
 //! *The front door* (RFD 0012 W2, W5; `crate::front`), on the branch that
 //! carries it, is bound only when the configuration says `[mcp] door =
-//! true`, and then the milestone's door is not: one run serves one door,
+//! true`, on plain `serve` only with RFD 0025 K7's setting on too (RFD 0022
+//! S5), and then the milestone's door is not: one run serves one door,
 //! so a back-door session never plays a character a front-door session
 //! holds (W8; RFD 0011 Z10; plan section 3). Its socket is `mcp/mcp.sock`
 //! and its log `door.log`. The policy the configuration names (RFD 0009
 //! Y1) is read before anything listens, and one that cannot be read keeps
 //! the server shut.
+//!
+//! *A served world's project accounts* (RFD 0022 S6; RFD 0025 K7, Z17,
+//! Z18; `crate::project_passes`). With K7's setting on, plain `serve` reads
+//! `<data>/project-passes.toml` before anything is changed, refusing it in
+//! its form; then, after the ledger is replayed and before the store is
+//! opened or anything listens, it checks every declaration by its own
+//! clock, refuses a terms version other than the accounts' own, creates
+//! the accounts K7 names that are missing, and settles their passes. With
+//! it off, at every start that opens a ledger, it revokes every project
+//! pass, and does not read the pass file. K7 is refused with the porter's
+//! interface and with `--test-instance` (Q4; `crate::config`).
 //!
 //! *Scratch test instances* (RFD 0023 U2; `crate::test_instance`). Before
 //! anything in the data directory, either ledger copy or the store is
@@ -60,6 +72,7 @@
 //! the loop owns the ledger and the interface goes through it, or both take
 //! one lock (RFD 0006 A1). That is for the step that adds those records.
 
+use std::collections::HashSet;
 use std::fs;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -81,6 +94,7 @@ use crate::door;
 use crate::doors::{MCP_FRONT_DOOR, MILESTONE_SOCKET_DOOR, PORTER_INTERFACE};
 use crate::front::{self, DoorLog, Front};
 use crate::interface::{self, Handler, InterfaceLog, Shared, SharedEnrolment};
+use crate::project_passes;
 use crate::test_instance;
 use crate::uselog::{UseLog, sync_dir, utc_timestamp};
 
@@ -97,11 +111,15 @@ struct PorterInterface {
     terms: String,
 }
 
-/// The front door, ready to bind: the shared live-pass table and the terms
-/// version in force.
+/// The front door, ready to bind: the shared live-pass table, the terms
+/// version in force, and the gate set: the project accounts it may open a
+/// session for (RFD 0022 Q4, S6; `crate::project_passes::gate`). Every
+/// start that binds the door sets it, plain `serve` from the pass file and
+/// `--test-instance` from the instance's own file.
 struct FrontDoor {
     enrolment: SharedEnrolment,
     terms: String,
+    project_only: Option<HashSet<String>>,
 }
 
 /// How long connections are given, at a stop, to finish the calls already
@@ -157,13 +175,14 @@ pub fn run(
     // data directory is still checked, changing nothing: a marked one, or
     // any this server cannot read with certainty, keeps the server shut
     // (J1; A6). With `[ledger]`, both copies are looked at and held, and
-    // opened only below.
-    let start = test_instance::decide(&data_dir, &config, test_instance)?;
-    // The server's own clock (RFD 0019 M14), for a test instance's records.
+    // opened only below. The server's own clock (RFD 0019 M14) is read
+    // first, for a test instance's records and a served world's declared
+    // passes, whose `not_after` `decide` checks before anything is made.
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|_| "the clock is before 1970; the server stays shut".to_string())?
         .as_secs();
+    let start = test_instance::decide(&data_dir, &config, test_instance, now)?;
 
     // A new test instance makes its own data directory, refusing one that
     // appeared since `decide` looked (`test_instance::begin`).
@@ -177,8 +196,8 @@ pub fn run(
     // above, and `ledger::open` changes nothing until it knows the ledger
     // opens. Its copies' locks stop a second server here, before it
     // touches the store. A test instance's store is opened with it.
-    let (enrolment, store) = match start {
-        test_instance::Start::Plain { looked } => {
+    let (enrolment, store, gate) = match start {
+        test_instance::Start::Plain { looked, declared } => {
             let opened = match (looked, &config.ledger_second) {
                 (Some(looked), _) => Some((*looked).open()),
                 (None, Some(second)) => Some(ledger::open(&data_dir.join(LEDGER_FILE), second)),
@@ -206,23 +225,52 @@ pub fn run(
                     Some(enrolment)
                 }
             };
+            // RFD 0025 K7, before the store is opened and before anything
+            // listens: on, the project accounts are made and their passes
+            // settled from the pass file; off, every project pass is
+            // revoked, whatever the pass file says (RFD 0022 S6). One or
+            // the other runs at every start that opens a ledger.
+            let mut enrolment = enrolment;
+            let gate = match (&mut enrolment, &config.project_accounts, declared) {
+                (Some(enrolment), Some(k7), Some(declared)) => {
+                    // The configuration refuses K7 without the terms.
+                    let terms = config
+                        .terms
+                        .as_deref()
+                        .ok_or("RFD 0025 K7's setting needs `porter.terms`")?;
+                    let (gate, line) = project_passes::start(enrolment, now, k7, &declared, terms)?;
+                    say(line);
+                    Some(gate)
+                }
+                // The configuration refuses K7 without the ledger.
+                (None, Some(_), _) => return Err("RFD 0025 K7's setting needs the ledger".into()),
+                (_, Some(_), None) => {
+                    return Err("RFD 0025 K7's setting is on and the pass file was not read".into());
+                }
+                (Some(enrolment), None, _) => {
+                    say(project_passes::revoke_all(enrolment, now)?);
+                    None
+                }
+                (None, None, _) => None,
+            };
             // The store's lock comes before the use log and the socket, so
             // a second server on this data directory stops here if the
             // ledger did not stop it.
             let store = SqliteStore::open(&data_dir.join(STORE_FILE)).map_err(|e| e.to_string())?;
-            (enrolment, store)
+            (enrolment, store, gate)
         }
         test_instance::Start::New { root } => {
             let (enrolment, store, instance) = test_instance::begin(&data_dir, &root, now)?;
             say(format!(
                 "a new scratch test instance, {instance}, is marked (RFD 0023 U2); it has no project accounts until its own file declares them"
             ));
-            (Some(enrolment), store)
+            // No project account yet: the door opens no session.
+            (Some(enrolment), store, Some(HashSet::new()))
         }
         test_instance::Start::Reopen(r) => {
-            let (enrolment, store, line) = test_instance::reopen(*r, &data_dir, now, say)?;
+            let (enrolment, store, line, gate) = test_instance::reopen(*r, &data_dir, now, say)?;
             say(line);
-            (Some(enrolment), store)
+            (Some(enrolment), store, Some(gate))
         }
     };
     let store: Box<dyn downdelving_store::Store> = Box::new(store);
@@ -240,9 +288,14 @@ pub fn run(
         (None, _) => None,
     };
     let front = match (config.mcp, enrolment) {
+        (Some(_), Some(_)) if gate.is_none() => {
+            // `decide` refuses the door on plain `serve` without K7.
+            return Err("the MCP front door needs RFD 0025 K7's setting on plain `serve`".into());
+        }
         (Some(m), Some(enrolment)) => Some(FrontDoor {
             enrolment,
             terms: m.terms,
+            project_only: gate,
         }),
         // The configuration refuses the front door without the ledger.
         (Some(_), None) => return Err("the MCP front door needs the ledger".into()),
@@ -396,11 +449,13 @@ async fn listen(
                 own_uid,
                 &f.terms,
                 front::Limits::default(),
+                f.project_only,
             ));
             say(format!(
-                "serving {} on {}, the MCP front door, for a test instance, terms version {}; the milestone's door is not bound in this run",
+                "serving {} on {}, the MCP front door, for project accounts only ({} holding a declared pass), terms version {}; the milestone's door is not bound in this run",
                 world_dir.display(),
                 socket.display(),
+                shared.project_only.as_ref().map_or(0, HashSet::len),
                 shared.terms
             ));
             (None, Some((listener, shared, socket)))

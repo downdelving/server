@@ -54,9 +54,18 @@
 //! reach this door accepting a project pass on a test instance, and only
 //! there. This door treats a project pass exactly as any other: the same
 //! lookup, refusals, limits and log. Nothing here tells the two apart, and
-//! the door's row and `doors`'s output are unchanged (J4). On a served
-//! world no project pass exists: plain `serve` refuses a marked ledger, a
-//! marked store and any declared account (U2).
+//! the door's row and `doors`'s output are unchanged (J4).
+//!
+//! *On a served world* (RFD 0022 S5, S6; RFD 0025 K7), plain `serve` binds
+//! this door only while K7's setting, `[project_accounts]`, is on, and K7
+//! refuses the porter's interface (Q4), so no pass is admitted through it
+//! in that run. The project passes are issued at start from the world's
+//! pass file (`crate::project_passes`). Plain `serve` still refuses a
+//! marked ledger, a marked store and a test instance's own file (U2).
+//! [`Front::project_only`] carries the accounts the door may open a session
+//! for, set at every start that binds it; the check at the pass, which
+//! refuses every other account as an unknown pass, is RFD 0022 S7.1's "Q4
+//! at the door", the next step on this branch.
 //!
 //! The hash is looked up in the run's one live-pass table,
 //! [`crate::interface::SharedEnrolment`], the table the porter's interface
@@ -720,6 +729,12 @@ pub struct Front {
     pub own_uid: u32,
     /// The terms version in force (RFD 0019 M13), for W7 step 4.
     pub terms: String,
+    /// The gate set (RFD 0022 Q4, S6, S7.1): the project accounts a session
+    /// may open for, by `crate::project_passes::gate`. `serve` sets it at
+    /// every start that binds the door, plain or `--test-instance`. The
+    /// check at the pass is the next step of RFD 0022 S7.1 ("Q4 at the
+    /// door"); until it lands this field is carried, not yet checked.
+    pub project_only: Option<HashSet<String>>,
     unproved: AtomicUsize,
     strikes: Mutex<Strikes>,
     connections: AtomicU64,
@@ -732,6 +747,7 @@ impl Front {
         own_uid: u32,
         terms: &str,
         limits: Limits,
+        project_only: Option<HashSet<String>>,
     ) -> Front {
         Front {
             door: &MCP_FRONT_DOOR,
@@ -740,6 +756,7 @@ impl Front {
             limits,
             own_uid,
             terms: terms.to_string(),
+            project_only,
             unproved: AtomicUsize::new(0),
             strikes: Mutex::new(Strikes::default()),
             connections: AtomicU64::new(0),

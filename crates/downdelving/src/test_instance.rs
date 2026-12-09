@@ -32,7 +32,15 @@
 //!   account declared");
 //! - a marked ledger, whether `[ledger]` names its second copy or not, a
 //!   torn genesis line included (U2; controller's ruling 7);
-//! - a marked store, with or without `[ledger]` (U2; ruling 7).
+//! - a marked store, with or without `[ledger]` (U2; ruling 7);
+//! - the MCP front door without RFD 0025 K7's setting (RFD 0022 S5, Q4;
+//!   the controller's ruling 1);
+//! - with K7's setting on, a pass file that cannot be read or is not in its
+//!   form (`crate::project_passes`; RFD 0022 S6). The first three refusals
+//!   stand whatever K7's setting says.
+//!
+//! `serve --test-instance` refuses K7's setting outright: a test
+//! instance's project accounts are its own file's (RFD 0022 S6).
 //!
 //! *`serve --test-instance` on a path that does not exist* (ruling 6)
 //! makes a new instance. It refuses first, creating nothing: without
@@ -86,17 +94,20 @@
 //! the next. The next `--test-instance` start picks up from there, as the
 //! list above says, and repeats nothing.
 
+use std::collections::HashSet;
 use std::fs;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use downdelving_store::enrolment::{
-    Enrolment, PROJECT_PASS_LIFETIME, Settled, is_instance_id, new_instance,
+    DeclaredPass, Enrolment, PROJECT_PASS_LIFETIME, Settled, check_declared_time, is_instance_id,
+    new_instance,
 };
 use downdelving_store::ledger::{self, FirstEntry, Looked, Record};
 use downdelving_store::{SqliteStore, StoreLook};
 
 use crate::config::{Config, TEST_INSTANCE_FILE, TestInstance, read_test_instance};
+use crate::project_passes::{self, PROJECT_PASSES_FILE};
 use crate::serve::{LEDGER_FILE, STORE_FILE};
 use crate::uselog::sync_dir;
 
@@ -111,14 +122,30 @@ pub const PROFILE_PLAIN: &str = "the configuration is a scratch-instance profile
 /// Why plain `serve` refuses a scratch test instance's store.
 const MARKED_STORE_PLAIN: &str = "the data directory is a scratch test instance's (RFD 0023 U2): its store is marked, and plain `serve` never serves a test instance (J1); start it with `--test-instance`, or use another data directory. The server stays shut";
 
+/// Why plain `serve` refuses the MCP front door without RFD 0025 K7's
+/// setting: the door is on only while K7's is (RFD 0022 S5), so that it
+/// serves project accounts alone on every plain `serve` (Q4; the
+/// controller's ruling 1).
+pub const DOOR_WITHOUT_K7: &str = "the MCP front door is on (`[mcp] door = true`), and RFD 0025 K7's setting (`[project_accounts] on = true`) is not: on plain `serve` the door is on only while K7's setting is (RFD 0022 S5, Q4). Add K7's setting on his recorded word, or remove the door's, and start again. The server stays shut";
+
+/// Why `serve --test-instance` refuses RFD 0025 K7's setting: a test
+/// instance's project accounts are its own file's (RFD 0023 U1), and K7's
+/// are a served world's (RFD 0022 S6).
+pub const K7_TEST_INSTANCE: &str = "RFD 0025 K7's setting (`[project_accounts] on = true`) is a served world's, and `--test-instance` never starts with it: a test instance's project accounts are declared in its own file (RFD 0023 U1; RFD 0022 S6). The server stays shut";
+
 /// The allowlist's directory in the data directory (RFD 0019 M12).
 const ALLOWLIST: &str = "allowlist";
 
 /// What [`decide`] found, for `serve` to act on.
 pub enum Start {
     /// Plain `serve`. The ledger, if `[ledger]` names its second copy and
-    /// the data directory exists, looked at and held, not yet opened.
-    Plain { looked: Option<Box<Looked>> },
+    /// the data directory exists, looked at and held, not yet opened; and,
+    /// when RFD 0025 K7's setting is on, the pass file's declarations, read
+    /// and checked in their form (RFD 0022 S6; `crate::project_passes`).
+    Plain {
+        looked: Option<Box<Looked>>,
+        declared: Option<Vec<DeclaredPass>>,
+    },
     /// A new test instance at a path that does not exist. `root` is the
     /// directory under which its second copy gets a directory of its own.
     New { root: PathBuf },
@@ -147,15 +174,23 @@ fn path_exists(path: &Path) -> Result<bool, String> {
 
 /// Decides how `serve` starts, changing nothing (see the module's
 /// documentation).
-pub fn decide(data: &Path, config: &Config, test_instance: bool) -> Result<Start, String> {
+pub fn decide(
+    data: &Path,
+    config: &Config,
+    test_instance: bool,
+    now: u64,
+) -> Result<Start, String> {
     if test_instance {
+        if config.project_accounts.is_some() {
+            return Err(K7_TEST_INSTANCE.into());
+        }
         decide_test_instance(data, config)
     } else {
-        decide_plain(data, config)
+        decide_plain(data, config, now)
     }
 }
 
-fn decide_plain(data: &Path, config: &Config) -> Result<Start, String> {
+fn decide_plain(data: &Path, config: &Config, now: u64) -> Result<Start, String> {
     let own = data.join(TEST_INSTANCE_FILE);
     if path_exists(&own)? {
         return Err(format!(
@@ -211,7 +246,31 @@ fn decide_plain(data: &Path, config: &Config) -> Result<Start, String> {
     {
         return Err(MARKED_STORE_PLAIN.into());
     }
-    Ok(Start::Plain { looked })
+    // After a test instance's refusals, which name what the directory is,
+    // and before anything is changed.
+    if config.mcp.is_some() && config.project_accounts.is_none() {
+        return Err(DOOR_WITHOUT_K7.into());
+    }
+    // RFD 0022 S6: the pass file is read only with K7's setting on, and
+    // refused in its form here, before anything is changed. With K7 off it
+    // is never opened, whatever it holds.
+    // So are the checks that need only the server's clock, a `not_after`
+    // past or too far ahead, so that a refused first start creates no
+    // ledger file (the review of #60). `Enrolment::check_project_passes`
+    // makes them again after replay, with the checks that need the ledger.
+    let declared = match &config.project_accounts {
+        None => None,
+        Some(k7) => {
+            let declared = project_passes::read(&data.join(PROJECT_PASSES_FILE), &k7.labels)
+                .map_err(|e| format!("{e}. The server stays shut, and nothing was changed"))?;
+            for d in &declared {
+                check_declared_time(now, d, k7.lifetime)
+                    .map_err(|e| format!("{e}. The server stays shut, and nothing was changed"))?;
+            }
+            Some(declared)
+        }
+    };
+    Ok(Start::Plain { looked, declared })
 }
 
 /// The device of `path`, or of its nearest ancestor that exists.
@@ -664,13 +723,15 @@ fn mark_durably(
 /// ledger, checks every declared pass, creates the declared accounts still
 /// missing, settles the declared passes at `now`, and then opens the
 /// store. Returns the replayed ledger,
-/// the store and what settling wrote.
+/// the store, what settling wrote, and the door's gate set: the accounts
+/// whose label is declared with a pass (`crate::project_passes::gate`, the
+/// same rule as a served world's; RFD 0022 S6).
 pub fn reopen(
     r: Reopen,
     data: &Path,
     now: u64,
     say: impl Fn(String),
-) -> Result<(Enrolment, SqliteStore, String), String> {
+) -> Result<(Enrolment, SqliteStore, String, HashSet<String>), String> {
     let Reopen {
         looked,
         instance,
@@ -746,7 +807,8 @@ pub fn reopen(
     }
     let declared: Vec<String> = labels.iter().map(|l| l.to_string()).collect();
     let line = describe(&enrolment, &settled, &declared);
-    Ok((enrolment, store, line))
+    let gate = project_passes::gate(&enrolment, &declared, passes);
+    Ok((enrolment, store, line, gate))
 }
 
 /// The line `serve` logs for a test instance: its identifier and its

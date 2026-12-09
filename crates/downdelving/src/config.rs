@@ -41,6 +41,16 @@
 //! # opening session is told of, RFD 0008 I10) and `policy.file`.
 //! door = true
 //!
+//! [project_accounts]
+//! # RFD 0025 K7: off unless this table is here, and on only by his
+//! # recorded word, each time it goes on, quoted by the pull request that
+//! # sets it; any project session may remove it and restart (K7). The MCP
+//! # front door on plain `serve` needs it (RFD 0022 S5), and it refuses the
+//! # porter's interface (Q4).
+//! on = true                   # only `true`; removing the table is "off"
+//! labels = ["a", "b"]         # Z17, O6: one or two project accounts
+//! lifetime_hours = 24         # Z18, O7: 1 to 168 (K6.3's ceiling, in code)
+//!
 //! [policy]
 //! # The policy (RFD 0009 Y1): the file that lists the commands under each
 //! # act and the base set's lines, in the form `downdelving_core::policy`
@@ -50,9 +60,14 @@
 //! file = "/etc/downdelving/policy"
 //! ```
 //!
-//! Every key not shown is an error, as is the interface on without the
-//! ledger or the terms version, and the front door on without the ledger,
-//! the terms version or the policy: the server does not start.
+//! Every key not shown is an error, a `did` among them, as is the interface
+//! on without the ledger or the terms version, the front door on without
+//! the ledger, the terms version or the policy, and `[project_accounts]`
+//! without the ledger or the terms version, in a scratch-instance profile,
+//! or beside `[porter] interface = true` (RFD 0022 Q4: the message names
+//! both): the server does not start. The same parser reads a deployment
+//! file and one written by hand. The passes' hashes are never here: they
+//! are in the world's pass file (`crate::project_passes`; RFD 0022 S6).
 //!
 //! *A scratch test instance's own file* (RFD 0023 U1, U3; controller's
 //! ruling 2). Under `serve --test-instance` two files are read: the
@@ -98,7 +113,9 @@
 
 use std::path::{Path, PathBuf};
 
-use downdelving_store::enrolment::{DeclaredPass, is_instance_id, is_label, is_pass_hash};
+use downdelving_store::enrolment::{
+    DeclaredPass, PROJECT_PASS_CEILING, is_instance_id, is_label, is_pass_hash,
+};
 use toml::{Table, Value};
 
 use crate::allowlist::is_terms_version;
@@ -130,6 +147,22 @@ pub struct Config {
     /// `test_instance.profile`: this is a scratch-instance profile, which
     /// only `serve --test-instance` may start with (RFD 0023 U8, J1).
     pub test_instance_only: bool,
+    /// RFD 0025 K7's setting, `[project_accounts]`, if it is on.
+    pub project_accounts: Option<ProjectAccounts>,
+}
+
+/// RFD 0025 K7's setting, when it is on: the project accounts of a served
+/// world, by label (Z17; the project owner's O6), and the lifetime of a pass
+/// the server issues them (Z18; his O7), at most RFD 0025 K6.3's seven
+/// days, which is fixed in code ([`PROJECT_PASS_CEILING`]). Their passes'
+/// hashes are not here: they are in `<data>/project-passes.toml`
+/// (`crate::project_passes`; RFD 0022 S6).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectAccounts {
+    /// One or two labels, in the file's order.
+    pub labels: Vec<String>,
+    /// The longest a pass issued at a start may live, in seconds.
+    pub lifetime: u64,
 }
 
 /// A scratch test instance's own file (RFD 0023 U1, U3): its project
@@ -194,10 +227,17 @@ pub fn parse(text: &str) -> Result<Config, String> {
             }
         }
     }
-    if let Some(k) = t
-        .keys()
-        .find(|k| !["ledger", "porter", "mcp", "policy", "test_instance"].contains(&k.as_str()))
-    {
+    if let Some(k) = t.keys().find(|k| {
+        ![
+            "ledger",
+            "porter",
+            "mcp",
+            "policy",
+            "test_instance",
+            "project_accounts",
+        ]
+        .contains(&k.as_str())
+    }) {
         return Err(format!("`{k}` is not a setting this server knows"));
     }
     if let Some(ledger) = table(&t, "ledger", &["second"])? {
@@ -260,7 +300,79 @@ pub fn parse(text: &str) -> Result<Config, String> {
         }
         config.mcp = Some(Mcp { terms });
     }
+    config.project_accounts = project_accounts(&t, &config)?;
     Ok(config)
+}
+
+/// The words K7's setting is named by in refusals.
+const K7: &str = "`[project_accounts] on = true` (RFD 0025 K7)";
+
+/// Parses `[project_accounts]`, RFD 0025 K7's setting, given the rest of
+/// the configuration, and refuses it where it cannot stand (see the
+/// module's documentation).
+fn project_accounts(t: &Table, config: &Config) -> Result<Option<ProjectAccounts>, String> {
+    let Some(k7) = table(t, "project_accounts", &["on", "labels", "lifetime_hours"])? else {
+        return Ok(None);
+    };
+    if k7.get("on") != Some(&Value::Boolean(true)) {
+        return Err(
+            "`project_accounts.on` may only be true: K7's setting is turned off by removing the `[project_accounts]` table (RFD 0025 K7)"
+                .into(),
+        );
+    }
+    let labels = match k7.get("labels") {
+        Some(Value::Array(a)) if (1..=2).contains(&a.len()) => a,
+        _ => {
+            return Err(
+                "`project_accounts.labels` must list one or two project accounts' labels (RFD 0025 Z17; O6)"
+                    .into(),
+            );
+        }
+    };
+    let mut named: Vec<String> = Vec::new();
+    for v in labels {
+        let label = v
+            .as_str()
+            .filter(|l| is_label(l))
+            .ok_or("a label in `project_accounts.labels` is not one to sixteen lowercase letters and digits, starting with a letter")?;
+        if named.iter().any(|l| l == label) {
+            return Err("a label is given twice in `project_accounts.labels`".into());
+        }
+        named.push(label.to_string());
+    }
+    let most = PROJECT_PASS_CEILING / 3600;
+    let lifetime = match k7.get("lifetime_hours") {
+        Some(Value::Integer(h)) => u64::try_from(*h).ok().filter(|h| (1..=most).contains(h)),
+        _ => None,
+    }
+    .ok_or(format!(
+        "`project_accounts.lifetime_hours` must be a whole number of hours from 1 to {most}, RFD 0025 K6.3's seven days (Z18)"
+    ))?;
+    // RFD 0022 Q4: never with the porter's interface.
+    if config.porter.is_some() {
+        return Err(format!(
+            "{K7} and `[porter] interface = true` (RFD 0019 M11) are both set; the server does not start with both on (RFD 0022 Q4). Remove one and start again"
+        ));
+    }
+    if config.test_instance_only {
+        return Err(format!(
+            "{K7} is set in a scratch-instance profile (`[test_instance] profile = true`); a test instance's project accounts are its own file's (RFD 0023 U1; RFD 0022 S6)"
+        ));
+    }
+    if config.ledger_second.is_none() {
+        return Err(format!(
+            "{K7} is set, and no ledger is configured (`ledger.second`); project accounts and their passes are ledger records (RFD 0025 Z17)"
+        ));
+    }
+    if config.terms.is_none() {
+        return Err(format!(
+            "{K7} is set, and `porter.terms` names no terms version; project accounts are created with it (RFD 0025 Z17; RFD 0008 I9)"
+        ));
+    }
+    Ok(Some(ProjectAccounts {
+        labels: named,
+        lifetime: lifetime * 3600,
+    }))
 }
 
 /// A setting that turns something on: true or false, and false if absent.
@@ -626,6 +738,161 @@ mod tests {
         ] {
             assert!(parse(bad).is_err(), "{bad}");
         }
+    }
+
+    // --- RFD 0025 K7, Z17, Z18; RFD 0022 Q4, S5, S6: `[project_accounts]` ---
+
+    const K7_ON: &str =
+        "[project_accounts]\non = true\nlabels = [\"a\", \"b\"]\nlifetime_hours = 24\n";
+    const SERVED: &str = "[ledger]\nsecond = \"/s/ledger\"\n[porter]\nterms = \"1\"\n";
+
+    #[test]
+    fn k7_is_off_unless_set() {
+        assert_eq!(parse("").unwrap().project_accounts, None);
+        assert_eq!(parse(SERVED).unwrap().project_accounts, None);
+        assert_eq!(parse(DOOR_ON).unwrap().project_accounts, None);
+    }
+
+    #[test]
+    fn k7_on_names_its_labels_and_lifetime() {
+        let c = parse(&format!("{SERVED}{K7_ON}")).unwrap();
+        assert_eq!(
+            c.project_accounts,
+            Some(ProjectAccounts {
+                labels: vec!["a".into(), "b".into()],
+                lifetime: 24 * 3600,
+            })
+        );
+        // With the door, as his world's file and the rehearsal profile have
+        // it; the interface stays off.
+        let c = parse(&format!("{DOOR_ON}{K7_ON}")).unwrap();
+        assert!(c.project_accounts.is_some() && c.mcp.is_some());
+        assert_eq!(c.porter, None);
+        // One label; the lifetime's bounds, 1 hour and K6.3's 7 days.
+        for (labels, hours) in [("[\"a\"]", 1), ("[\"b\"]", 168), ("[\"a\", \"b\"]", 24)] {
+            let text = format!(
+                "{SERVED}[project_accounts]\non = true\nlabels = {labels}\nlifetime_hours = {hours}\n"
+            );
+            let k = parse(&text).unwrap().project_accounts.unwrap();
+            assert_eq!(k.lifetime, hours * 3600, "{text}");
+        }
+    }
+
+    /// RFD 0022 Q4: the server does not start with K7 and the porter's
+    /// interface both on; the message names both settings.
+    #[test]
+    fn k7_with_the_interface_is_refused_naming_both() {
+        let text = format!(
+            "[ledger]\nsecond = \"/s/ledger\"\n[porter]\ninterface = true\nterms = \"1\"\n{K7_ON}"
+        );
+        let e = parse(&text).unwrap_err();
+        assert!(e.contains("[project_accounts] on = true"), "{e}");
+        assert!(e.contains("[porter] interface = true"), "{e}");
+        assert!(e.contains("Q4"), "{e}");
+        // Whatever the order of the tables.
+        let text = format!(
+            "{K7_ON}[porter]\nterms = \"1\"\ninterface = true\n[ledger]\nsecond = \"/s/ledger\"\n"
+        );
+        let e = parse(&text).unwrap_err();
+        assert!(e.contains("[porter] interface = true"), "{e}");
+        // `interface = false` is off.
+        let text = format!("{SERVED}interface = false\n{K7_ON}");
+        assert!(parse(&text).is_ok());
+    }
+
+    #[test]
+    fn k7_needs_the_ledger_and_the_terms_version_and_no_profile() {
+        let e = parse(&format!("[porter]\nterms = \"1\"\n{K7_ON}")).unwrap_err();
+        assert!(e.contains("no ledger"), "{e}");
+        let e = parse(&format!("[ledger]\nsecond = \"/s/ledger\"\n{K7_ON}")).unwrap_err();
+        assert!(e.contains("terms"), "{e}");
+        let e = parse(&format!("{SERVED}{K7_ON}[test_instance]\nprofile = true\n")).unwrap_err();
+        assert!(e.contains("scratch-instance profile"), "{e}");
+        assert!(e.contains("[project_accounts]"), "{e}");
+    }
+
+    #[test]
+    fn a_malformed_k7_setting_is_refused() {
+        for (bad, says) in [
+            (
+                "on = false\nlabels = [\"a\"]\nlifetime_hours = 24\n",
+                "may only be true",
+            ),
+            (
+                "labels = [\"a\"]\nlifetime_hours = 24\n",
+                "may only be true",
+            ),
+            (
+                "on = \"yes\"\nlabels = [\"a\"]\nlifetime_hours = 24\n",
+                "may only be true",
+            ),
+            ("on = true\nlifetime_hours = 24\n", "labels"),
+            ("on = true\nlabels = []\nlifetime_hours = 24\n", "labels"),
+            (
+                "on = true\nlabels = [\"a\", \"b\", \"c\"]\nlifetime_hours = 24\n",
+                "labels",
+            ),
+            (
+                "on = true\nlabels = [\"a\", \"a\"]\nlifetime_hours = 24\n",
+                "twice",
+            ),
+            (
+                "on = true\nlabels = [\"A\"]\nlifetime_hours = 24\n",
+                "label",
+            ),
+            ("on = true\nlabels = [1]\nlifetime_hours = 24\n", "label"),
+            ("on = true\nlabels = \"a\"\nlifetime_hours = 24\n", "labels"),
+            ("on = true\nlabels = [\"a\"]\n", "lifetime_hours"),
+            (
+                "on = true\nlabels = [\"a\"]\nlifetime_hours = 0\n",
+                "lifetime_hours",
+            ),
+            (
+                "on = true\nlabels = [\"a\"]\nlifetime_hours = 169\n",
+                "lifetime_hours",
+            ),
+            (
+                "on = true\nlabels = [\"a\"]\nlifetime_hours = -1\n",
+                "lifetime_hours",
+            ),
+            (
+                "on = true\nlabels = [\"a\"]\nlifetime_hours = 1.5\n",
+                "lifetime_hours",
+            ),
+            (
+                "on = true\nlabels = [\"a\"]\nlifetime_hours = \"24\"\n",
+                "lifetime_hours",
+            ),
+            // Unknown keys, a DID first among them; a hash or pass too.
+            (
+                "on = true\nlabels = [\"a\"]\nlifetime_hours = 24\ndid = \"did:plc:abcdefghijklmnopqrstuvwx\"\n",
+                "`project_accounts.did` is not a setting",
+            ),
+            (
+                "on = true\nlabels = [\"a\"]\nlifetime_hours = 24\nhash = \"00\"\n",
+                "not a setting",
+            ),
+            (
+                "on = true\nlabels = [\"a\"]\nlifetime_hours = 24\n[[project_accounts.pass]]\nlabel = \"a\"\n",
+                "not a setting",
+            ),
+        ] {
+            let text = format!("{SERVED}[project_accounts]\n{bad}");
+            let e = parse(&text).unwrap_err();
+            assert!(e.contains(says), "{e} (for {bad})");
+            assert!(!e.contains("did:plc:"), "{e}");
+        }
+        assert!(parse(&format!("{SERVED}project_accounts = true\n")).is_err());
+    }
+
+    /// What `doors` prints as the front row's `project_accounts` is the key
+    /// this parser reads as K7's setting (RFD 0022 S2).
+    #[test]
+    fn the_k7_setting_doors_prints_is_the_one_this_parser_reads() {
+        let k7 = printed_setting_as_toml(crate::doors::PROJECT_ACCOUNTS_SETTING);
+        assert_eq!(k7, "[project_accounts]\non = true\n");
+        let text = format!("{SERVED}{k7}labels = [\"a\"]\nlifetime_hours = 24\n");
+        assert!(parse(&text).unwrap().project_accounts.is_some());
     }
 
     // --- RFD 0023: the test instance's own file (controller's ruling 2) ---

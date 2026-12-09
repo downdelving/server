@@ -617,8 +617,13 @@ fn the_expiry_cap_is_by_the_server_s_clock() {
     let g = new_instance(&s, &config);
     own_file(&s, &["a", "b"], &[]);
     start_and_stop(&s, &config, true);
-    // More than a day ahead of the server's clock: refused.
-    own_file(&s, &["a", "b"], &[("a", 1, &g, now() + 24 * 3_600 + 120)]);
+    // More than a day and the five minutes' skew ahead of the server's
+    // clock: refused (the controller's ruling on #60).
+    own_file(
+        &s,
+        &["a", "b"],
+        &[("a", 1, &g, now() + 24 * 3_600 + 5 * 60 + 30)],
+    );
     refused(&s, &second, Some(&config), true, "more than 24 hours");
     // An hour ahead: issued, expiring then.
     let not_after = now() + 3_600;
