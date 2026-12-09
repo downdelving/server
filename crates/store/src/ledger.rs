@@ -99,7 +99,12 @@
 //!   writes, or the residual above in the data directory's copy. The data
 //!   directory's copy behind, which a crash never leaves since it is written
 //!   first: it lost its last entry, or the residual above in the second
-//!   copy, in which case a refused entry now takes effect.
+//!   copy, in which case a refused entry now takes effect. The copy behind
+//!   must hold at least one entry: an existing copy with none beside one with
+//!   entries is refused, not filled (server issue #64). It shares no entry to
+//!   check the other against, and a slip of `--data` naming a ledger beside
+//!   an empty file looks just like it. So a crash between the two writes of
+//!   entry 0 keeps the server shut, for a person, as such a slip does.
 //!
 //! [`open`] checks both copies whole and decides before it changes either:
 //! creating a missing copy, setting modes, cutting a torn line and catching a
@@ -117,8 +122,10 @@
 //! copies that disagree, and on a missing second copy.
 //!
 //! Anything else stays shut: a gap, a bad checksum, an unreadable line,
-//! copies that disagree, copies more than one entry apart, or a missing copy
-//! beside one that has entries (perhaps the second device is not mounted).
+//! copies that disagree, copies more than one entry apart, a missing copy
+//! beside one that has entries (perhaps the second device is not mounted),
+//! or an empty one, or one holding only a torn line, beside one that has
+//! entries (perhaps `--data` names the wrong ledger).
 //! Mending those is for a person; this module offers no command to do it
 //! (RFD 0011).
 //!
@@ -993,6 +1000,22 @@ fn look_inner(primary: &Path, second: &Path, devices: bool) -> Result<Looked, Le
     } else {
         (1, 0)
     };
+    // Only a copy that shares an entry with the other is caught up: its
+    // chain is what the other's is checked against. An existing copy with
+    // no entry, beside one with entries, shows nothing of the ledger it
+    // belongs to. A slip of `--data` or `[ledger] second` naming a ledger
+    // beside an empty file looks so, and filling that file from the other
+    // would copy the ledger where it was never meant to go (server issue
+    // #64). A crash between the two writes of entry 0 leaves the same, and
+    // is refused with it: the two cannot be told apart (RFD 0006 A6).
+    if entries[short].is_empty() && !entries[long].is_empty() {
+        return err(format!(
+            "{} of the ledger, {}, holds no entry while {} has entries; an empty copy shares nothing to check the other against, so it is not filled from it. Is the right data directory or second copy named? The server stays shut",
+            NAMES[short],
+            paths[short].display(),
+            NAMES[long]
+        ));
+    }
     let behind = entries[long].len() - entries[short].len();
     if behind > 1 {
         return err(format!(
