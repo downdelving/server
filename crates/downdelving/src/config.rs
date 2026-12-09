@@ -1203,6 +1203,73 @@ mod tests {
         assert!(config.test_instance_only);
     }
 
+    /// RFD 0022 S7.2 phase two, Ambiguity 17: the rehearsal profile,
+    /// `deploy/rehearsal.toml`, is plain `serve`'s served-world profile. It
+    /// turns on the front door and K7's setting, labels `a` and `b` with a
+    /// 24-hour lifetime, and nothing else: the porter's interface is off by
+    /// its absence (Q4), it is no scratch-instance profile, its second copy
+    /// is on the agent-only image (RFD 0023 O3), and its policy is the
+    /// scratch profile's, beside it.
+    #[test]
+    fn the_rehearsal_profile_turns_on_the_door_and_k7_and_not_the_interface() {
+        let path = deploy().join("rehearsal.toml");
+        let text = std::fs::read_to_string(&path).unwrap();
+        let config = read(&path).unwrap();
+        assert_eq!(config.mcp, Some(Mcp { terms: "1".into() }));
+        assert_eq!(
+            config.project_accounts,
+            Some(ProjectAccounts {
+                labels: vec!["a".into(), "b".into()],
+                lifetime: 24 * 3600,
+            })
+        );
+        assert_eq!(config.porter, None);
+        assert_eq!(config.terms.as_deref(), Some("1"));
+        assert!(!config.test_instance_only);
+        assert_eq!(
+            config.ledger_second,
+            Some(PathBuf::from("/Volumes/dd-agent-ledger/rehearsal/ledger"))
+        );
+        assert_eq!(
+            config.policy.unwrap(),
+            std::fs::canonicalize(deploy().join("scratch-agent.policy")).unwrap()
+        );
+        // Exactly these tables and keys: no `interface`, no
+        // `[test_instance]`, no allowlist, no DID.
+        let t: Table = text.parse().unwrap();
+        let mut keys: Vec<String> = t
+            .iter()
+            .flat_map(|(k, v)| {
+                v.as_table()
+                    .unwrap()
+                    .keys()
+                    .map(move |inner| format!("{k}.{inner}"))
+            })
+            .collect();
+        keys.sort();
+        assert_eq!(
+            keys,
+            [
+                "ledger.second",
+                "mcp.door",
+                "policy.file",
+                "porter.terms",
+                "project_accounts.labels",
+                "project_accounts.lifetime_hours",
+                "project_accounts.on",
+            ]
+        );
+        assert!(!text.contains("did:"));
+        // Its header says what it is for, and what it is not.
+        let header: String = text
+            .lines()
+            .take_while(|l| l.starts_with('#') || l.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(header.contains("S7.2"), "{header}");
+        assert!(header.contains("S5"), "{header}");
+    }
+
     /// RFD 0023 U8, J1: `test_instance.profile` marks a scratch-instance
     /// profile; it may only be true, and the instance's own keys still
     /// never go in the configuration, nor the profile's in the instance's

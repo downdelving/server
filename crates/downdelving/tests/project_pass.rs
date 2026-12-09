@@ -10,12 +10,19 @@
 //! that the server's own `pass_hash` of it is the hash the script declared
 //! and the ledger recorded: the shared known answer between the script's
 //! SHA-256 and the server's.
+//!
+//! Its served-world modes, `world-issue` and `world-withdraw` (RFD 0022
+//! S6, S7.2; RFD 0025 Z17, Z18), are tested below the scratch modes: the
+//! same checks, and a run through plain `serve` with K7's setting and the
+//! front door on that opens a session for the pass written. Only that run
+//! needs a second device. The one DID that appears is a fake from the set
+//! the tree uses, given to show it refused and never echoed.
 
 mod common;
 
 use std::collections::BTreeMap;
-use std::fs;
-use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+use std::fs::{self, DirBuilder};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -911,4 +918,624 @@ fn delete_checks_everything_before_removing_anything() {
     ]);
     ok(&out);
     assert!(!t.instance().exists());
+}
+
+// --- Served-world modes (RFD 0022 S6, S7.2; RFD 0025 Z17, Z18) ---------------
+//
+// `world-issue` and `world-withdraw` write a served world's pass file,
+// `<data>/project-passes.toml`, and each pass into `<pass-dir>/<label>.pass`,
+// beside the data directory, never in it. They read K7's setting from the
+// reviewed configuration, and refuse a scratch instance's data directory.
+// Only the run through `serve` needs a second device; the script itself
+// never opens the ledger's second copy.
+
+/// A served world's directories: `<root>/data`, `<root>/pass` (not yet
+/// made), and `<root>/served.toml`, K7 on with `a` and `b` and the door on.
+struct World {
+    s: Scratch,
+    second: Option<Second>,
+}
+
+/// K7's table, labels `a` and `b`, as `deploy/rehearsal.toml` has it.
+const K7_TABLE: &str =
+    "[project_accounts]\non = true\nlabels = [\"a\", \"b\"]\nlifetime_hours = 24\n";
+
+impl World {
+    fn new(tag: &str, second: Option<Second>) -> World {
+        let w = World {
+            s: Scratch::new(tag),
+            second,
+        };
+        let policy = w.s.root.join("policy");
+        fs::write(
+            &policy,
+            "commands play look go attach detach wait\nbase play character own\nbase play character free\n",
+        )
+        .unwrap();
+        let copy = match &w.second {
+            Some(second) => second.0.join("ledger"),
+            None => w.s.root.join("no-second/ledger"),
+        };
+        w.write_config(&format!(
+            "[ledger]\nsecond = \"{}\"\n\n[porter]\nterms = \"1\"\n\n[mcp]\ndoor = true\n\n[policy]\nfile = \"{}\"\n\n{K7_TABLE}",
+            copy.display(),
+            policy.display()
+        ));
+        w
+    }
+
+    fn write_config(&self, text: &str) {
+        fs::write(self.config(), text).unwrap();
+    }
+
+    fn config(&self) -> PathBuf {
+        self.s.root.join("served.toml")
+    }
+    fn data(&self) -> PathBuf {
+        self.s.data()
+    }
+    fn pass_dir(&self) -> PathBuf {
+        self.s.root.join("pass")
+    }
+    fn pass_file(&self, label: &str) -> PathBuf {
+        self.pass_dir().join(format!("{label}.pass"))
+    }
+    fn passes_file(&self) -> PathBuf {
+        self.data().join("project-passes.toml")
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        let out = Command::new(script()).args(args).output().unwrap();
+        let said = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        self.says_no_secret(&said);
+        out
+    }
+
+    /// `world-issue` for `label`, with this world's configuration, data and
+    /// pass directories, and `extra` arguments.
+    fn issue_with(&self, config: &Path, pass_dir: &Path, label: &str, extra: &[&str]) -> Output {
+        let data = self.data();
+        let mut args = vec![
+            "world-issue",
+            "--config",
+            config.to_str().unwrap(),
+            "--data",
+            data.to_str().unwrap(),
+            "--pass-dir",
+            pass_dir.to_str().unwrap(),
+            "--label",
+            label,
+        ];
+        args.extend_from_slice(extra);
+        self.run(&args)
+    }
+
+    fn issue(&self, label: &str, extra: &[&str]) -> Output {
+        self.issue_with(&self.config(), &self.pass_dir(), label, extra)
+    }
+
+    fn withdraw(&self, label: &str) -> Output {
+        self.run(&[
+            "world-withdraw",
+            "--config",
+            self.config().to_str().unwrap(),
+            "--data",
+            self.data().to_str().unwrap(),
+            "--label",
+            label,
+        ])
+    }
+
+    fn pass(&self, label: &str) -> Option<String> {
+        fs::read_to_string(self.pass_file(label))
+            .ok()
+            .map(|t| t.trim_end_matches('\n').to_string())
+    }
+
+    /// The pass file, parsed tolerantly: each `(label, hash, not_after)`.
+    fn declared(&self) -> Vec<(String, String, u64)> {
+        let Ok(text) = fs::read_to_string(self.passes_file()) else {
+            return Vec::new();
+        };
+        let Ok(t) = text.parse::<toml::Table>() else {
+            return Vec::new();
+        };
+        t.get("pass")
+            .and_then(|p| p.as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|p| {
+                Some((
+                    p.get("label")?.as_str()?.to_string(),
+                    p.get("hash")?.as_str()?.to_string(),
+                    p.get("not_after")?.as_integer()? as u64,
+                ))
+            })
+            .collect()
+    }
+
+    fn says_no_secret(&self, text: &str) {
+        assert!(!text.contains("ddpass1_"), "a pass was shown: {text}");
+        let mut hashes: Vec<String> = self.declared().into_iter().map(|d| d.1).collect();
+        hashes.extend(
+            ["a", "b"]
+                .iter()
+                .filter_map(|l| self.pass(l))
+                .map(|p| pass_hash(&p)),
+        );
+        for h in hashes {
+            for i in 0..=56 {
+                assert!(!text.contains(&h[i..i + 8]), "a hash was shown: {text}");
+            }
+        }
+        assert!(!text.contains("did:plc:"), "a DID was shown: {text}");
+    }
+}
+
+/// The reviewed rehearsal profile.
+fn rehearsal_profile() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deploy/rehearsal.toml")
+}
+
+/// RFD 0022 S6, S7.2: `world-issue` writes each pass into its own file and
+/// only its hash and `not_after` into the pass file, and plain `serve` with
+/// K7 and the door on opens a session for it.
+#[test]
+fn world_issue_writes_a_pass_that_plain_serve_opens_a_session_for() {
+    let Some(second) = common::second_device("pp-world") else {
+        return;
+    };
+    let w = World::new("pp-world", Some(second));
+    let before = now();
+    ok(&w.issue("a", &[]));
+    let out = w.issue("b", &["--hours", "1"]);
+    ok(&out);
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(said.contains("restart"), "{said}");
+    assert!(said.contains("Z18"), "{said}");
+    // Rotation waits for no non-project session (Z18); a withdrawal does
+    // not wait (the review of #63).
+    assert!(
+        said.contains("rotate only while no non-project session is open"),
+        "{said}"
+    );
+    // The directories and files, and their modes (S6; U3).
+    assert_eq!(mode_of(&w.pass_dir()), 0o700);
+    assert_eq!(mode_of(&w.passes_file()), 0o600);
+    let declared = w.declared();
+    assert_eq!(declared.len(), 2);
+    for (label, hours) in [("a", 24), ("b", 1)] {
+        assert_eq!(mode_of(&w.pass_file(label)), 0o600);
+        let p = w.pass(label).unwrap();
+        assert!(is_pass(&p), "not in the porter's form");
+        let (_, h, not_after) = declared.iter().find(|d| d.0 == label).unwrap();
+        assert_eq!(&pass_hash(&p), h);
+        assert!(*not_after >= before + hours * 3600 && *not_after <= now() + hours * 3600);
+    }
+    // Nothing but the pass file in the data directory: no ledger, no pass.
+    let names: Vec<_> = fs::read_dir(w.data())
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(names, ["project-passes.toml"]);
+    let text = fs::read_to_string(w.passes_file()).unwrap();
+    assert!(!text.contains("ddpass1_"));
+    assert!(!text.contains("genesis"));
+
+    // Plain `serve`: the passes are issued as declared, and `a` plays.
+    let mut child = Server::spawn_with(&w.s, Some(&w.config()));
+    let sock = w.data().join("mcp/mcp.sock");
+    common::wait_for("the front door", || {
+        if let Ok(Some(status)) = child.try_wait() {
+            panic!("server exited with {status}:\n{}", w.s.server_log());
+        }
+        std::os::unix::net::UnixStream::connect(&sock).is_ok()
+    });
+    let server = Server { child };
+    let mut c =
+        common::Client::start_front_at(&w.data(), &w.pass_file("a"), &w.s.root.join("connect.err"));
+    c.initialize();
+    let (text, is_error) = c.call(
+        "attach",
+        serde_json::json!({"character": "characters/walker"}),
+    );
+    assert!(!is_error, "{text}");
+    assert!(!c.look().is_empty());
+    drop(c);
+    server.signal("TERM");
+    let mut server = server;
+    assert!(server.wait_exit());
+    let records = common::ledger_records(&w.data());
+    for label in ["a", "b"] {
+        let account = common::project_account(&w.data(), label);
+        let (_, h, not_after) = declared.iter().find(|d| d.0 == label).unwrap();
+        assert!(records.iter().any(|r| matches!(
+            r,
+            downdelving_store::ledger::Record::Pass { account: a, hash, expires, .. }
+                if *a == account && hash == h && expires == not_after
+        )));
+    }
+    w.says_no_secret(&w.s.server_log());
+}
+
+/// U4's rotation and ruling 10's withdrawal, on a served world: a new pass
+/// takes the old one's place in its file and its hash in the pass file, the
+/// other label's untouched; a withdrawal removes the declaration and keeps
+/// the pass's file. The reviewed rehearsal profile is read as it is, and
+/// its lifetime is the default (24 hours).
+#[test]
+fn world_issue_rotates_and_world_withdraw_removes_a_declaration() {
+    let w = World::new("pp-world-rot", None);
+    let profile = rehearsal_profile();
+    let before = now();
+    ok(&w.issue_with(&profile, &w.pass_dir(), "a", &[]));
+    ok(&w.issue_with(&profile, &w.pass_dir(), "b", &[]));
+    let (old_a, old_b, was) = (w.pass("a").unwrap(), w.pass("b").unwrap(), w.declared());
+    assert!(
+        was.iter()
+            .all(|d| d.2 >= before + 86_400 && d.2 <= now() + 86_400)
+    );
+    ok(&w.issue_with(&profile, &w.pass_dir(), "a", &["--hours", "2"]));
+    let new_a = w.pass("a").unwrap();
+    assert_ne!(new_a, old_a);
+    let now_declared = w.declared();
+    assert_eq!(now_declared.len(), 2);
+    let a = now_declared.iter().find(|d| d.0 == "a").unwrap();
+    assert_eq!(a.1, pass_hash(&new_a));
+    assert!(a.2 <= now() + 2 * 3600);
+    assert_eq!(w.pass("b").unwrap(), old_b);
+    assert_eq!(
+        now_declared.iter().find(|d| d.0 == "b"),
+        was.iter().find(|d| d.0 == "b")
+    );
+    // Withdrawn: the declaration goes, the pass's file stays.
+    let out = w.withdraw("b");
+    ok(&out);
+    // Revoking a leaked pass does not wait (RFD 0025 Z18; RFD 0008 G4):
+    // restart at once, with no word of waiting for sessions.
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(said.contains("restart plain `serve` at once"), "{said}");
+    assert!(said.contains("does not wait"), "{said}");
+    assert!(!said.contains("only while"), "{said}");
+    assert!(w.declared().iter().all(|d| d.0 != "b"));
+    assert_eq!(w.pass("b").unwrap(), old_b);
+    assert_eq!(mode_of(&w.passes_file()), 0o600);
+    refused(&w.withdraw("b"), "no pass is declared");
+    ok(&w.withdraw("a"));
+    assert!(w.declared().is_empty());
+    refused(&w.withdraw("a"), "no pass is declared");
+    // Issued again, declared again.
+    ok(&w.issue("a", &[]));
+    assert_eq!(w.declared().len(), 1);
+}
+
+/// Each refusal names its cause and changes nothing under the world's root.
+#[track_caller]
+fn world_refused(w: &World, out: Output, why: &str, before: &BTreeMap<PathBuf, Vec<u8>>) {
+    refused(&out, why);
+    assert_eq!(&tree(&w.s.root), before, "{why}");
+}
+
+/// RFD 0023 U2, S6: a scratch instance's data directory is refused (its own
+/// file, or a marked ledger), and so are unsafe places: the data directory
+/// a link or missing, the pass directory inside it (by its path or through
+/// a link), a link, or open to others.
+#[test]
+fn world_modes_refuse_a_scratch_instance_and_unsafe_places() {
+    let w = World::new("pp-world-places", None);
+    ok(&w.issue("a", &[]));
+    let check = |why: &str, f: &dyn Fn() -> Output| {
+        let before = tree(&w.s.root);
+        world_refused(&w, f(), why, &before);
+    };
+    // A scratch instance's own file, in any form.
+    fs::write(w.data().join("test-instance.toml"), b"").unwrap();
+    check("test-instance.toml", &|| w.issue("a", &[]));
+    check("test-instance.toml", &|| w.withdraw("a"));
+    fs::remove_file(w.data().join("test-instance.toml")).unwrap();
+    symlink(
+        w.s.root.join("nowhere"),
+        w.data().join("test-instance.toml"),
+    )
+    .unwrap();
+    check("test-instance.toml", &|| w.issue("a", &[]));
+    fs::remove_file(w.data().join("test-instance.toml")).unwrap();
+    // A marked ledger: a genesis record, whole or torn.
+    use downdelving_store::ledger::{Entry, GENESIS, Record, checksum};
+    let records = vec![Record::Genesis {
+        instance: "inst-abcdefghijklmnopqrstuvwxyz234567".into(),
+        test_instance: "project-sessions".into(),
+    }];
+    let time = now();
+    let entry = Entry {
+        seq: 0,
+        time,
+        sum: checksum(GENESIS, 0, time, &records),
+        records,
+    };
+    let line = format!("{}\n", serde_json::to_string(&entry).unwrap());
+    fs::write(w.data().join("ledger"), &line).unwrap();
+    check("marked", &|| w.issue("a", &[]));
+    check("marked", &|| w.withdraw("a"));
+    fs::write(w.data().join("ledger"), &line[..line.len() / 2]).unwrap();
+    check("marked", &|| w.issue("a", &[]));
+    fs::remove_file(w.data().join("ledger")).unwrap();
+    // The data directory a link, or missing.
+    let moved = w.s.root.join("data-moved");
+    fs::rename(w.data(), &moved).unwrap();
+    symlink(&moved, w.data()).unwrap();
+    check("is a link", &|| w.issue("a", &[]));
+    fs::remove_file(w.data()).unwrap();
+    check("does not exist", &|| w.issue("a", &[]));
+    fs::rename(&moved, w.data()).unwrap();
+    // The pass directory inside the data directory: by its path, the data
+    // directory itself, and through a link to it.
+    let data = w.data();
+    check("inside the data directory", &|| {
+        w.issue_with(&w.config(), &data.join("pass"), "a", &[])
+    });
+    check("inside the data directory", &|| {
+        w.issue_with(&w.config(), &data, "a", &[])
+    });
+    symlink(w.data(), w.s.root.join("alias")).unwrap();
+    let alias = w.s.root.join("alias/pass");
+    check("inside the data directory", &|| {
+        w.issue_with(&w.config(), &alias, "a", &[])
+    });
+    // Through a link higher up: `<root>/up` is `<root>`.
+    symlink(&w.s.root, w.s.root.join("up")).unwrap();
+    let up = w.s.root.join("up/data/pass");
+    check("inside the data directory", &|| {
+        w.issue_with(&w.config(), &up, "a", &[])
+    });
+    // Letter case, where the file system folds it (macOS's default; the
+    // review of #63): the same directory by another spelling is still
+    // inside, whichever of the two paths is spelt differently. Compared by
+    // identity, not by the paths' text.
+    let folds = fs::metadata(w.s.root.join("DATA"))
+        .is_ok_and(|m| m.ino() == fs::metadata(w.data()).unwrap().ino());
+    if folds {
+        for pass_dir in [
+            w.s.root.join("DATA/pass"),
+            w.s.root.join("DATA"),
+            w.s.root.join("Data/a/b"),
+            w.s.root.join("up/DATA/pass"),
+        ] {
+            check("inside the data directory", &|| {
+                w.issue_with(&w.config(), &pass_dir, "a", &[])
+            });
+        }
+        let upper = w.s.root.join("DATA");
+        let inside = w.data().join("pass2");
+        let before = tree(&w.s.root);
+        let out = w.run(&[
+            "world-issue",
+            "--config",
+            w.config().to_str().unwrap(),
+            "--data",
+            upper.to_str().unwrap(),
+            "--pass-dir",
+            inside.to_str().unwrap(),
+            "--label",
+            "a",
+        ]);
+        world_refused(&w, out, "inside the data directory", &before);
+    } else {
+        eprintln!(
+            "this file system does not fold letter case; the case variants are not inside here"
+        );
+    }
+    // The pass directory a link, even to a private directory outside.
+    let pass_moved = w.s.root.join("pass-moved");
+    fs::rename(w.pass_dir(), &pass_moved).unwrap();
+    symlink(&pass_moved, w.pass_dir()).unwrap();
+    check("is a link", &|| w.issue("a", &[]));
+    fs::remove_file(w.pass_dir()).unwrap();
+    fs::rename(&pass_moved, w.pass_dir()).unwrap();
+    // Open to others.
+    fs::set_permissions(w.pass_dir(), fs::Permissions::from_mode(0o755)).unwrap();
+    check("open to group or others", &|| w.issue("a", &[]));
+    fs::set_permissions(w.pass_dir(), fs::Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(w.data(), fs::Permissions::from_mode(0o755)).unwrap();
+    check("open to group or others", &|| w.issue("a", &[]));
+    fs::set_permissions(w.data(), fs::Permissions::from_mode(0o700)).unwrap();
+    // A link at the pass's own file.
+    let target = w.s.root.join("elsewhere");
+    fs::write(&target, b"keep").unwrap();
+    fs::rename(w.pass_file("a"), w.s.root.join("real-a")).unwrap();
+    symlink(&target, w.pass_file("a")).unwrap();
+    check("a link there is refused", &|| w.issue("a", &[]));
+    assert_eq!(fs::read(&target).unwrap(), b"keep");
+    fs::remove_file(w.pass_file("a")).unwrap();
+    fs::rename(w.s.root.join("real-a"), w.pass_file("a")).unwrap();
+    // After all that, it still works.
+    ok(&w.issue("a", &[]));
+}
+
+/// The configuration: K7's setting must be on and well formed (RFD 0025 K7,
+/// Z17, Z18), never a scratch profile, never with the porter's interface
+/// (Q4); `--hours` within its lifetime; the label among its labels.
+#[test]
+fn world_modes_read_k7_s_setting_and_refuse_anything_else() {
+    let w = World::new("pp-world-config", None);
+    let good = fs::read_to_string(w.config()).unwrap();
+    let check = |why: &str, config: &str, label: &str, extra: &[&str]| {
+        w.write_config(config);
+        let before = tree(&w.s.root);
+        world_refused(&w, w.issue(label, extra), why, &before);
+    };
+    let without_k7 = good.replace(K7_TABLE, "");
+    check("K7", &without_k7, "a", &[]);
+    check(
+        "scratch-instance profile",
+        &format!("{good}\n[test_instance]\nprofile = true\n"),
+        "a",
+        &[],
+    );
+    check(
+        "interface",
+        &good.replace("terms = \"1\"\n", "terms = \"1\"\ninterface = true\n"),
+        "a",
+        &[],
+    );
+    check(
+        "`did`",
+        &good.replace(
+            "on = true\n",
+            "on = true\ndid = \"did:plc:abcdefghijklmnopqrstuvwx\"\n",
+        ),
+        "a",
+        &[],
+    );
+    // A key shaped as a pass: refused, never quoted.
+    check(
+        "not a setting",
+        &good.replace(
+            "on = true\n",
+            "on = true\nddpass1_0000000000000000000000000000000000000000000000000007 = 1\n",
+        ),
+        "a",
+        &[],
+    );
+    check("`on`", &good.replace("on = true", "on = false"), "a", &[]);
+    check(
+        "lifetime_hours",
+        &good.replace("lifetime_hours = 24", "lifetime_hours = 169"),
+        "a",
+        &[],
+    );
+    check(
+        "labels",
+        &good.replace("[\"a\", \"b\"]", "[\"a\", \"b\", \"c\"]"),
+        "a",
+        &[],
+    );
+    check("does not parse", "not toml [", "a", &[]);
+    check("not in", &good, "c", &[]);
+    // `--hours` within the lifetime.
+    let short = good.replace("lifetime_hours = 24", "lifetime_hours = 2");
+    check("--hours", &short, "a", &["--hours", "3"]);
+    check("--hours", &good, "a", &["--hours", "0"]);
+    check("--hours", &good, "a", &["--hours", "25"]);
+    w.write_config(&short);
+    ok(&w.issue("a", &["--hours", "2"]));
+    // The reviewed scratch profile is refused outright.
+    let scratch = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deploy/scratch-agent.toml");
+    let before = tree(&w.s.root);
+    world_refused(
+        &w,
+        w.issue_with(&scratch, &w.pass_dir(), "a", &[]),
+        "scratch-instance profile",
+        &before,
+    );
+}
+
+/// The pass file is refused where the server would refuse it, so that a
+/// rewrite never drops a key or carries a bad one: open to others, a link,
+/// another hard link, a `did` key, a key shaped as a pass (never quoted), a
+/// label K7 does not name, two passes for one label, a hash out of form,
+/// and text that is not TOML (never quoted).
+#[test]
+fn world_modes_refuse_a_pass_file_the_server_would_refuse() {
+    let w = World::new("pp-world-file", None);
+    ok(&w.issue("a", &[]));
+    let good = fs::read_to_string(w.passes_file()).unwrap();
+    let rewrite = |text: &str, mode: u32| {
+        let _ = fs::remove_file(w.passes_file());
+        fs::write(w.passes_file(), text).unwrap();
+        fs::set_permissions(w.passes_file(), fs::Permissions::from_mode(mode)).unwrap();
+    };
+    let check = |why: &str| {
+        let before = tree(&w.s.root);
+        world_refused(&w, w.issue("b", &[]), why, &before);
+        world_refused(&w, w.withdraw("a"), why, &before);
+    };
+    rewrite(&good, 0o640);
+    check("mode 0600");
+    rewrite(&good, 0o600);
+    let saved = w.s.root.join("saved");
+    fs::rename(w.passes_file(), &saved).unwrap();
+    symlink(&saved, w.passes_file()).unwrap();
+    check("a link there is refused");
+    fs::remove_file(w.passes_file()).unwrap();
+    fs::rename(&saved, w.passes_file()).unwrap();
+    fs::hard_link(w.passes_file(), w.s.root.join("hard")).unwrap();
+    check("hard link");
+    fs::remove_file(w.s.root.join("hard")).unwrap();
+    rewrite(
+        &format!("did = \"did:plc:abcdefghijklmnopqrstuvwx\"\n{good}"),
+        0o600,
+    );
+    check("`did`");
+    rewrite(
+        &good.replace(
+            "not_after",
+            "did = \"did:plc:abcdefghijklmnopqrstuvwx\"\nnot_after",
+        ),
+        0o600,
+    );
+    check("`did`");
+    let key = "ddpass1_0000000000000000000000000000000000000000000000000007";
+    rewrite(
+        &good.replace("not_after", &format!("{key} = 1\nnot_after")),
+        0o600,
+    );
+    check("not a setting");
+    let err = String::from_utf8_lossy(&w.issue("b", &[]).stderr).to_string();
+    assert!(!err.contains("0000000007"), "{err}");
+    rewrite(&good.replace("label = \"a\"", "label = \"c\""), 0o600);
+    check("not in");
+    rewrite(&format!("{good}{good}"), 0o600);
+    check("at most one pass");
+    rewrite(&good.replace("hash = \"", "hash = \"X"), 0o600);
+    check("hash");
+    rewrite(&format!("{}\nnot toml [", good.trim_end()), 0o600);
+    check("does not parse");
+    rewrite(&good, 0o600);
+    ok(&w.issue("b", &[]));
+}
+
+/// No pass, hash or DID is taken as an argument, nor an abbreviation, and no
+/// value given by mistake is echoed (J3).
+#[test]
+fn world_modes_take_no_pass_hash_or_did() {
+    let w = World::new("pp-world-args", None);
+    for extra in [
+        &["--did", "did:plc:abcdefghijklmnopqrstuvwx"][..],
+        &["--pass", "ddpass1_aaaa"],
+        &["--hash", "0123456789abcdef"],
+        &["--pas", "ddpass1_aaaa"],
+        &["--instance", "ddpass1_aaaa"],
+    ] {
+        let before = tree(&w.s.root);
+        let out = w.issue("a", extra);
+        assert_eq!(out.status.code(), Some(2));
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!err.contains(extra[1]), "{err}");
+        assert_eq!(tree(&w.s.root), before);
+    }
+    for out in [
+        w.issue("ddpass1_secretsecret", &[]),
+        w.withdraw("ddpass1_secretsecret"),
+    ] {
+        refused(&out, "the label is not");
+        assert!(!String::from_utf8_lossy(&out.stderr).contains("secretsecret"));
+    }
+    // A leftover temporary link is never followed.
+    let target = w.s.root.join("elsewhere");
+    fs::write(&target, b"keep").unwrap();
+    DirBuilder::new().mode(0o700).create(w.pass_dir()).unwrap();
+    for (dir, name) in [
+        (w.pass_dir(), ".a.pass.tmp"),
+        (w.data(), ".project-passes.toml.tmp"),
+    ] {
+        symlink(&target, dir.join(name)).unwrap();
+    }
+    ok(&w.issue("a", &[]));
+    assert_eq!(fs::read(&target).unwrap(), b"keep");
+    assert!(is_pass(&w.pass("a").unwrap()));
 }
