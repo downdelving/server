@@ -123,6 +123,18 @@ fn fixture(tag: &str, limits: Limits) -> Fixture {
 /// [`fixture`], with the server's own user given as `own_uid` rather than
 /// read, so a test can be a peer of another user without being one.
 fn fixture_for(tag: &str, limits: Limits, own_uid: Option<u32>) -> Fixture {
+    fixture_with(tag, limits, own_uid, None, None)
+}
+
+/// [`fixture_for`], with `table` as the live-pass table in place of the
+/// fake one (which is then unused), and `gate` as the door's gate set.
+fn fixture_with(
+    tag: &str,
+    limits: Limits,
+    own_uid: Option<u32>,
+    table: Option<Arc<dyn Passes>>,
+    gate: Option<Gate>,
+) -> Fixture {
     let dir = std::env::temp_dir().join(format!("dd-front-{tag}-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
@@ -145,11 +157,12 @@ fn fixture_for(tag: &str, limits: Limits, own_uid: Option<u32>) -> Fixture {
     let passes = Arc::new(Fake::default());
     let own = fs::metadata(&dir).map(|m| std::os::unix::fs::MetadataExt::uid(&m));
     let front = Arc::new(Front::new(
-        passes.clone(),
+        table.unwrap_or_else(|| passes.clone()),
         DoorLog::open(&dir).unwrap(),
         own_uid.unwrap_or_else(|| own.unwrap()),
         "1",
         limits,
+        gate,
     ));
     let (stop, stopping) = watch::channel(false);
     Fixture {
@@ -979,6 +992,81 @@ async fn the_tool_list_is_the_tables_and_the_same_for_every_session() {
     assert_eq!(tools[1]["inputSchema"]["required"], json!(["exit"]));
 }
 
+/// RFD 0011 Z5 and RFD 0022 S2: what `doors` prints of the front door is
+/// what it serves. For each tool `doors` prints on the front row: the same
+/// name in `tools/list`, the same arguments, each printed type matching its
+/// served schema (`identifier` a string with the identifier pattern,
+/// `integer` an integer), and `required = false` exactly where the schema
+/// does not require it.
+#[tokio::test]
+async fn doors_prints_what_the_front_door_serves() {
+    let printed: toml::Table = crate::doors::table().parse().unwrap();
+    let front = printed["door"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["id"].as_str() == Some(crate::doors::MCP_FRONT_DOOR.id))
+        .unwrap();
+    let printed_tools = front["tool"].as_array().unwrap();
+
+    let f = fixture("doors", limits());
+    f.passes.set(&pass(1), Ok(ACCOUNT));
+    let mut c = f.open(&pass(1)).await;
+    let served = c.request(2, "tools/list", json!({})).await["result"]["tools"].clone();
+    let served = served.as_array().unwrap();
+
+    let mut printed_names: Vec<&str> = printed_tools
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    let mut served_names: Vec<&str> = served.iter().map(|t| t["name"].as_str().unwrap()).collect();
+    printed_names.sort_unstable();
+    served_names.sort_unstable();
+    assert_eq!(printed_names, served_names);
+
+    for tool in printed_tools {
+        let name = tool["name"].as_str().unwrap();
+        let schema = &served.iter().find(|t| t["name"] == name).unwrap()["inputSchema"];
+        let properties = schema["properties"].as_object().unwrap();
+        let arguments = tool["arguments"].as_array().unwrap();
+        assert_eq!(arguments.len(), properties.len(), "{name}: {schema}");
+        let mut printed_required = Vec::new();
+        for a in arguments {
+            let arg = a["name"].as_str().unwrap();
+            let property = &properties[arg];
+            match a["type"].as_str().unwrap() {
+                "identifier" => {
+                    assert_eq!(property["type"], "string", "{name}.{arg}");
+                    assert_eq!(
+                        property["pattern"],
+                        crate::mcp::IDENTIFIER_PATTERN,
+                        "{name}.{arg}"
+                    );
+                }
+                "integer" => assert_eq!(property["type"], "integer", "{name}.{arg}"),
+                other => panic!("{name}.{arg}: a type this test does not know: {other}"),
+            }
+            if a.get("required").and_then(toml::Value::as_bool) != Some(false) {
+                printed_required.push(arg);
+            }
+        }
+        let served_required: Vec<&str> = schema
+            .get("required")
+            .map(|r| {
+                r.as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|v| v.as_str().unwrap())
+                    .collect()
+            })
+            .unwrap_or_default();
+        printed_required.sort_unstable();
+        let mut served_required = served_required;
+        served_required.sort_unstable();
+        assert_eq!(printed_required, served_required, "{name}: {schema}");
+    }
+}
+
 /// W7 step 4: what an opening session is told, in the server's voice, comes
 /// with its first call: an older terms version, its state and the command
 /// names; and only once.
@@ -1628,4 +1716,451 @@ async fn a_too_long_message_holding_a_pass_is_logged_nowhere() {
         f.log()
     );
     holds_none(&f.log(), &[pass(2)], &[]);
+}
+
+// --- RFD 0022 S7.1: Q4 at the door ----------------------------------------------
+
+/// A fake DID (RFD 0019 M17: fake DIDs only), the one the tree's tests use.
+const FAKE_DID: &str = "did:plc:abcdefghijklmnopqrstuvwx";
+
+/// A local account with neither an `Account` nor a `Binding` record: only a
+/// pass record names it (RFD 0022, Ambiguity 6).
+const ORPHAN: &str = "acct-cccccccccccccccccccccccccccccccc";
+
+const HOUR: u64 = 3_600;
+
+/// A door on a real live-pass table, replayed from a throwaway fixture
+/// ledger with no porter (RFD 0022 O3: reviewed test code may write a fake
+/// DID's binding and pass record into a throwaway ledger), and the gate set
+/// `serve` would give it.
+struct Real {
+    f: Fixture,
+    table: crate::interface::SharedEnrolment,
+    /// Account identifiers that must appear in no log line.
+    accounts: Vec<String>,
+    _ledger: crate::test_support::SecondDir,
+    _second: crate::test_support::SecondDir,
+}
+
+/// The fixture ledger's passes:
+///
+/// - 1, project account `a`'s, declared in the pass file: it opens;
+/// - 2, project account `b`'s, live, but `b`'s label has no pass in the
+///   pass file;
+/// - 3, the fake DID account's, written by `Enrolment::admit`, the porter's
+///   record shape, with no interface;
+/// - 4, [`ORPHAN`]'s pass record, appended by hand;
+/// - 5 and 6, chain-valid forged pass records for the DID account and for
+///   [`ORPHAN`], appended by `ledger.append` with `expires = now + 23h`.
+///
+/// `None` where there is no second device for the ledger's second copy
+/// (and a panic in CI: `crate::test_support::second_device`).
+fn real(tag: &str, limits: Limits) -> Option<Real> {
+    use downdelving_store::enrolment::DeclaredPass;
+    use downdelving_store::ledger::{self, PASS_HASH_FN, Record};
+
+    let second = crate::test_support::second_device(tag)?;
+    let dir = std::env::temp_dir().join(format!("dd-front-ledger-{tag}-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let ledger_dir = crate::test_support::SecondDir(dir.clone());
+    let open = || ledger::open(&dir.join("ledger"), &second.0.join("ledger")).unwrap();
+    let now = unix_now();
+    let declared = |label: &str, n: u32| DeclaredPass {
+        label: label.to_string(),
+        hash: pass_hash(&pass(n)),
+        genesis: None,
+        issued: Some(now),
+        not_after: now + HOUR,
+    };
+    let forged = |account: &str, n: u32, expires: u64| Record::Pass {
+        account: account.to_string(),
+        hash_fn: PASS_HASH_FN.to_string(),
+        hash: pass_hash(&pass(n)),
+        terms: "1".to_string(),
+        expires,
+    };
+
+    let opened = open();
+    let mut e = Enrolment::start(opened.ledger, &opened.entries, now).unwrap();
+    let project = e.create_project_accounts(now, &["a", "b"], "1").unwrap();
+    e.settle_project_passes(now, &[declared("a", 1), declared("b", 2)], 24 * HOUR)
+        .unwrap();
+    e.admit(now, FAKE_DID, Some("1"), "1", &pass_hash(&pass(3)))
+        .unwrap();
+    let did_account = e.account(FAKE_DID).unwrap().to_string();
+    drop(e);
+
+    let mut l = open().ledger;
+    l.append(now, vec![forged(ORPHAN, 4, now + HOUR)]).unwrap();
+    l.append(
+        now,
+        vec![
+            forged(&did_account, 5, now + 23 * HOUR),
+            forged(ORPHAN, 6, now + 23 * HOUR),
+        ],
+    )
+    .unwrap();
+    drop(l);
+
+    // A restart: the pass file now declares `a`'s pass alone.
+    let opened = open();
+    let e = Enrolment::start(opened.ledger, &opened.entries, now).unwrap();
+    let labels = ["a".to_string(), "b".to_string()];
+    let gate = crate::project_passes::gate(&e, &labels, &[declared("a", 1)]);
+    assert_eq!(gate, Gate::from([(project[0].clone(), "a".to_string())]));
+    // Every pass but 1 is live in the table: only the gate refuses it.
+    for n in 2..=6 {
+        assert!(
+            matches!(e.lookup_hash(&pass_hash(&pass(n)), now), Lookup::Live(_)),
+            "pass {n}"
+        );
+    }
+    let table = crate::interface::share(e);
+    let f = fixture_with(tag, limits, None, Some(table.clone()), Some(gate));
+    Some(Real {
+        f,
+        table,
+        accounts: vec![project[1].clone(), did_account, ORPHAN.to_string()],
+        _ledger: ledger_dir,
+        _second: second,
+    })
+}
+
+/// What a connection presenting `line` first gets, and how long after.
+async fn first_answer(f: &Fixture, line: &str) -> (Option<String>, Duration) {
+    let mut c = f.connect();
+    let started = std::time::Instant::now();
+    c.send(line).await;
+    let answer = c.line().await;
+    (answer, started.elapsed())
+}
+
+/// RFD 0022 S7.1: a live pass whose account is not in the gate set (a fake
+/// DID's, admitted as the porter would; a local account's with no account
+/// record; a chain-valid forged one of each, within 24 hours; a project
+/// account's whose label has no pass in the pass file) is refused byte for
+/// byte as an unknown pass, after the same delay from the line, logged
+/// `failed` with the class `not-project` and no account, opening nothing;
+/// and a project pass beside them still opens.
+#[tokio::test]
+async fn a_live_pass_outside_the_gate_is_refused_as_an_unknown_pass() {
+    let Some(r) = real("q4-alike", limits()) else {
+        return;
+    };
+    let f = &r.f;
+    let delay = limits().failure_delay;
+    // The unknown pass first and last, so each kind sits between them.
+    let order = [9, 3, 4, 5, 6, 2, 9];
+    let mut took_all = Vec::new();
+    for n in order {
+        let (answer, took) = first_answer(f, &pass(n)).await;
+        assert_eq!(answer.as_deref(), Some(REFUSED), "pass {n}");
+        // The pause is not skipped: never before the delay.
+        assert!(
+            took >= delay && took < delay + Duration::from_secs(1),
+            "pass {n} took {took:?}"
+        );
+        took_all.push(took);
+    }
+    let spread = took_all
+        .iter()
+        .max()
+        .unwrap()
+        .saturating_sub(*took_all.iter().min().unwrap());
+    assert!(spread < Duration::from_secs(1), "{took_all:?}");
+
+    let failed: Vec<Value> = f
+        .records()
+        .into_iter()
+        .filter(|r| r["event"] == "failed")
+        .collect();
+    let classes: Vec<&str> = failed
+        .iter()
+        .map(|r| r["class"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        classes,
+        [
+            "unknown",
+            NOT_PROJECT,
+            NOT_PROJECT,
+            NOT_PROJECT,
+            NOT_PROJECT,
+            NOT_PROJECT,
+            "unknown"
+        ]
+    );
+    for rec in &failed {
+        // The same fields as an unknown pass's line: no account, no hash.
+        let mut keys: Vec<&str> = rec
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            [
+                "at",
+                "attempt",
+                "class",
+                "connection",
+                "door",
+                "event",
+                "time"
+            ],
+            "{rec}"
+        );
+        assert_eq!(rec["attempt"], 1);
+    }
+    assert!(!f.log().contains("\"opened\""), "{}", f.log());
+    // Each first line struck the address alike.
+    assert_eq!(f.front.strikes.lock().unwrap().at.len(), order.len());
+
+    // A project pass beside them still opens.
+    let mut c = f.open(&pass(1)).await;
+    assert_eq!(c.request(2, "ping", json!({})).await["result"], json!({}));
+    drop(c);
+    f.logged("closed").await;
+    let log = f.log();
+    holds_none(&log, &(2..=9).map(pass).collect::<Vec<_>>(), &[FAKE_DID]);
+    for account in &r.accounts {
+        assert!(!log.contains(account.as_str()), "{account} in:\n{log}");
+    }
+}
+
+/// A `not-project` line is a wrong line like any other on its connection
+/// (W22): the third closes it, unanswered past that; and a project pass
+/// after one or two opens (the plan's T5).
+#[tokio::test]
+async fn a_pass_outside_the_gate_counts_as_a_wrong_line() {
+    let Some(r) = real("q4-wrong", limits()) else {
+        return;
+    };
+    let f = &r.f;
+    let mut c = f.connect();
+    c.send(&pass(3)).await;
+    assert_eq!(c.line().await.as_deref(), Some(REFUSED));
+    c.send(&pass(4)).await;
+    assert_eq!(c.line().await.as_deref(), Some(REFUSED));
+    c.send(&pass(1)).await;
+    assert_eq!(c.request(1, "ping", json!({})).await["result"], json!({}));
+    drop(c);
+
+    let mut c = f.connect();
+    for n in [5, 6, 2] {
+        c.send(&pass(n)).await;
+    }
+    c.send(&pass(1)).await;
+    for _ in 0..3 {
+        assert_eq!(c.line().await.as_deref(), Some(REFUSED));
+    }
+    c.closed().await;
+    let limit = f.logged("limit").await;
+    assert_eq!(limit["limit"], "wrong-on-connection");
+    let attempts: Vec<Value> = f
+        .records()
+        .iter()
+        .filter(|r| r["event"] == "failed")
+        .map(|r| r["attempt"].clone())
+        .collect();
+    assert_eq!(attempts, [1, 2, 1, 2, 3]);
+    // One strike for each connection's first line.
+    assert_eq!(f.front.strikes.lock().unwrap().at.len(), 2);
+    assert_eq!(
+        f.records()
+            .iter()
+            .filter(|r| r["event"] == "opened")
+            .count(),
+        1
+    );
+}
+
+/// On a slowed address a `not-project` line waits the slowed delay, as an
+/// unknown one does (the plan's T5).
+#[tokio::test]
+async fn a_slowed_address_waits_as_long_for_a_pass_outside_the_gate() {
+    let Some(r) = real("q4-slowed", limits()) else {
+        return;
+    };
+    let f = &r.f;
+    {
+        let mut strikes = f.front.strikes.lock().unwrap();
+        for _ in 0..WRONG_PER_ADDRESS {
+            strikes.strike(Instant::now());
+        }
+    }
+    let slowed = limits().slowed_delay;
+    for n in [9, 3, 6, 9] {
+        let (answer, took) = first_answer(f, &pass(n)).await;
+        assert_eq!(answer.as_deref(), Some(REFUSED), "pass {n}");
+        assert!(
+            took >= slowed && took < slowed + Duration::from_secs(1),
+            "pass {n} took {took:?}"
+        );
+    }
+    let limits_hit = f
+        .records()
+        .iter()
+        .filter(|r| r["event"] == "limit" && r["limit"] == "slowed")
+        .count();
+    assert_eq!(limits_hit, 4);
+}
+
+/// The re-check of an open session's pass goes through the same gate as
+/// the pass line: a live pass proving an account outside the set is not
+/// live to the door.
+#[tokio::test]
+async fn a_session_s_recheck_is_held_to_the_gate_too() {
+    let f = fixture_with(
+        "q4-recheck",
+        limits(),
+        None,
+        None,
+        Some(Gate::from([(ACCOUNT.to_string(), "a".to_string())])),
+    );
+    f.passes.set(&pass(1), Ok(ACCOUNT));
+    f.passes.set(&pass(2), Ok(OTHER));
+    assert!(still_live(&f.front, &pass_hash(&pass(1)), ACCOUNT).await);
+    assert!(!still_live(&f.front, &pass_hash(&pass(2)), OTHER).await);
+    assert_eq!(f.front.lookup(pass_hash(&pass(2))).await, Err(NOT_PROJECT));
+    let (answer, _) = first_answer(&f, &pass(2)).await;
+    assert_eq!(answer.as_deref(), Some(REFUSED));
+    assert_eq!(f.logged("failed").await["class"], NOT_PROJECT);
+    f.open(&pass(1)).await;
+}
+
+/// RFD 0022 S7.1, as a later RFD 0009 Y14 suspension must: a pass revoked
+/// in the run's one live-pass table while its session waits ends the wait
+/// with [`ENDED`], seen at the watch's next re-check (the watch point the
+/// module's documentation names).
+#[tokio::test]
+async fn a_pass_revoked_in_the_shared_table_ends_a_wait_in_flight() {
+    let mut l = limits();
+    l.recheck = Duration::from_millis(100);
+    let Some(r) = real("q4-wait", l) else {
+        return;
+    };
+    let f = &r.f;
+    let mut c = f.open(&pass(1)).await;
+    // The opening's events, so that the next wait sleeps.
+    c.call(2, "wait", json!({ "timeout": 0 })).await;
+    c.send(
+        &json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+        "params": { "name": "wait", "arguments": { "timeout": 120 } } })
+        .to_string(),
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    let started = std::time::Instant::now();
+    r.table
+        .lock()
+        .unwrap()
+        .revoke_pass(unix_now(), &pass_hash(&pass(1)))
+        .unwrap();
+    let got: Value = serde_json::from_str(&c.line().await.unwrap()).unwrap();
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert_eq!(got["id"], 3);
+    assert_eq!(got["error"]["message"], ENDED, "{got}");
+    c.closed().await;
+    assert_eq!(f.logged("closed").await["why"], "pass-not-live");
+}
+
+// --- Server #55: the false sentence ---------------------------------------------
+
+/// No text this door sends says a new pass comes from a sign-in: a project
+/// pass never does (server #55; RFD 0022 S7.1, Ambiguity 7). One sentence,
+/// the same for every session, stands in its place; `REFUSED` stays one
+/// fixed string.
+#[test]
+fn no_text_the_door_sends_says_a_new_pass_comes_from_a_sign_in() {
+    let said = "A new pass comes only from whoever issued this one.";
+    for text in [ENDED, HELD_A_PASS] {
+        assert!(text.ends_with(said), "{text}");
+    }
+    assert!(
+        REFUSED.contains("a new pass comes only from whoever issued this one."),
+        "{REFUSED}"
+    );
+    for text in [
+        REFUSED,
+        BUSY,
+        ENDED,
+        TOO_MANY,
+        TOO_LONG,
+        UNMATCHED,
+        HELD_A_PASS,
+        STOPPED,
+        FAILED,
+        NOT_A_MESSAGE,
+        NOT_OPENED,
+        downdelving_core::session::FOUND,
+    ] {
+        assert!(!text.contains("sign-in"), "{text}");
+    }
+    // Nor any string in this module's code, its comments aside.
+    let source = include_str!("../front.rs");
+    for (n, line) in source.lines().enumerate() {
+        let code = line.trim_start();
+        if code.starts_with("//") {
+            continue;
+        }
+        assert!(!code.contains("sign-in"), "front.rs line {}: {line}", n + 1);
+    }
+}
+
+/// RFD 0025 K8.1, "a door's log names its label": every line that names a
+/// project account's identifier names its label beside it, from the gate
+/// set; a line for an account with no label (only this module's tests open
+/// one, with no gate set) names none. Never a pass or its hash.
+#[tokio::test]
+async fn a_project_session_s_log_lines_name_its_label() {
+    let f = fixture_with(
+        "k8-label",
+        limits(),
+        None,
+        None,
+        Some(Gate::from([(ACCOUNT.to_string(), "a".to_string())])),
+    );
+    f.passes.set(&pass(1), Ok(ACCOUNT));
+    let c = f.open(&pass(1)).await;
+    let opened = f.logged("opened").await;
+    assert_eq!(opened["account"], ACCOUNT);
+    assert_eq!(opened["label"], "a");
+    drop(c);
+    let closed = f.logged("closed").await;
+    assert_eq!(closed["account"], ACCOUNT);
+    assert_eq!(closed["label"], "a");
+
+    // A session ended by its pass lapsing names the label too.
+    f.passes.set(&pass(2), Ok(ACCOUNT));
+    let mut c = f.open(&pass(2)).await;
+    f.passes.set(&pass(2), Err("revoked"));
+    let r = c.request(2, "ping", json!({})).await;
+    assert_eq!(r["error"]["message"], ENDED, "{r}");
+    let ended = f.logged("ended").await;
+    assert_eq!(ended["account"], ACCOUNT);
+    assert_eq!(ended["label"], "a");
+
+    // Every line naming the account names its label; none holds a pass or
+    // its hash.
+    let log = f.log();
+    for r in f.records() {
+        if r.get("account").is_some() {
+            assert_eq!(r["label"], "a", "{r}");
+        }
+    }
+    for p in [pass(1), pass(2)] {
+        assert!(!log.contains(&p) && !log.contains(&pass_hash(&p)), "{log}");
+    }
+
+    // With no gate set, no label is named.
+    let g = fixture("k8-nolabel", limits());
+    g.passes.set(&pass(1), Ok(ACCOUNT));
+    drop(g.open(&pass(1)).await);
+    let closed = g.logged("closed").await;
+    assert_eq!(closed["account"], ACCOUNT);
+    assert!(closed.get("label").is_none(), "{closed}");
 }

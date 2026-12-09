@@ -225,7 +225,7 @@ impl Target {
         let hash = pass.hash();
         if dead.as_deref() == Some(hash.as_str()) {
             return Err(Unopened::Pass(format!(
-                "The door refused the pass in {}, or ended its session because it is no longer live, so connect does not present it again, and nothing was done. A new pass comes only from a new sign-in; once it is in that file, the next request presents it.",
+                "The door refused the pass in {}, or ended its session because it is no longer live, so connect does not present it again, and nothing was done. A new pass comes only from whoever issued this one; once it is in that file, the next request presents it.",
                 pass_file.display()
             )));
         }
@@ -260,7 +260,7 @@ impl Target {
             DoorLine::Reply => (answer, true),
             DoorLine::PassRefused => {
                 let message = format!(
-                    "The door refused the pass in {}: it is not a live pass, and nothing was done. connect does not present it again; a new pass comes only from a new sign-in, and once it is in that file, the next request presents it.",
+                    "The door refused the pass in {}: it is not a live pass, and nothing was done. connect does not present it again; a new pass comes only from whoever issued this one, and once it is in that file, the next request presents it.",
                     pass_file.display()
                 );
                 self.pass_dead(c.presented.clone());

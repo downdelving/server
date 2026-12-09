@@ -38,6 +38,9 @@ clippy.toml                 @ndouglas
 # under deploy/ is a deployment file; put new ones there.
 /deploy/                    @ndouglas
 # The scratch-instance script decides what an instance holds: its accounts,
-# each pass's not_after, and its bootstrap (RFD 0023 U3, U4). Deployment
-# tooling under T6, so his too.
+# each pass's not_after, and its bootstrap (RFD 0023 U3, U4). On a served
+# world it is the one reviewed script that writes the pass file, each
+# label's hash, issued and not_after, within K7's lifetime counted from
+# issued (RFD 0022 S6; RFD 0025 Z18). Deployment tooling under T6, so his too. deploy/rehearsal.toml, the
+# S7.2 rehearsal's profile, is his under /deploy/ above.
 /scripts/project-pass       @ndouglas

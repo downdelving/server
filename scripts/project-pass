@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Make, rotate, withdraw and delete a scratch test instance's project
-passes (RFD 0023 U3 step 1, U4; J3).
+passes (RFD 0023 U3 step 1, U4; J3); and make, rotate and withdraw a
+served world's (RFD 0022 S6; RFD 0025 Z17, Z18).
 
 Needs Python 3.11 or later (for `tomllib`). Standard library only.
 
@@ -28,6 +29,12 @@ Usage:
     scripts/project-pass withdraw --instance <dir> --label <label>
     scripts/project-pass delete   --instance <dir> --profile <file> \\
                                   [--second-copy-gone]
+
+    scripts/project-pass world-issue    --config <file> --data <data> \\
+                                        --pass-dir <dir> --label <label> \\
+                                        [--hours N]
+    scripts/project-pass world-withdraw --config <file> --data <data> \\
+                                        --label <label>
 
 *create* makes a new instance in the two phases controller's ruling 4
 names. The genesis is written at a first start, and a pass must name it,
@@ -106,6 +113,56 @@ naming another genesis, as a copied file would.
 
 Runs on one instance are serialised by a lock on `<instance>` itself.
 
+*A served world* (RFD 0022 S6, S7.2; RFD 0025 Z17, Z18). Plain `serve`
+with K7's setting, `[project_accounts]`, reads the hash, `issued` time and
+`not_after` of each project account's pass from `<data>/project-passes.toml`, once,
+at start; with K7 off it never reads it and revokes every project pass.
+The reviewed configuration (`--config`, such as `deploy/rehearsal.toml`)
+names the labels and the lifetime; this script writes only the passes:
+
+    <data>/                     the served world's data directory, mode 0700
+        project-passes.toml     mode 0600: [[pass]] label, hash, issued, not_after
+        ledger                  unmarked: no genesis record (RFD 0023 U2)
+    <pass-dir>/                 mode 0700, outside <data>, never a link
+        <label>.pass            one pass, mode 0600
+
+*world-issue* makes a new pass for a label K7's setting names, into
+`<pass-dir>/<label>.pass` (made, mode 0700, if absent and its parent
+exists), and its hash, `issued = now` and `not_after = issued + hours *
+3600` into the pass file, in place of the label's old ones. `--hours` is 1
+to the configuration's `lifetime_hours`, which it defaults to. The server
+refuses a `not_after` before `issued` or more than the lifetime after it,
+whatever its own clock says, so a restart whose clock lags this script's
+is not refused; it caps the pass at its own clock's `now + lifetime`
+anyway (RFD 0025 K6.3; the controller's ruling superseding the skew
+rulings for project passes). It refuses a pass with no `issued`, as a
+pass file written before this script wrote one would be; none was. The pass and the
+pass file are written as above, the pass taking the old one's place
+only once the pass file is written. *world-withdraw* removes a label's
+declaration and leaves its pass's file; the server revokes the pass at
+its next start (Z17; ruling 10).
+
+Both refuse, before writing anything: a configuration with K7 off or
+malformed, a `did` or other unknown key at its top level or in
+`[project_accounts]` (the server's parser checks the other tables' keys at
+start), a scratch-instance profile
+or the porter's interface on (Q4); a label K7 does not name; a data
+directory that is a link, open to others or a scratch instance's (its
+`test-instance.toml` in any form, or a ledger whose first entry is a
+genesis record, whole or torn); a `--pass-dir` that is a link, or is or
+lies inside the data directory, compared by the directories' identity
+(device and inode), so neither a link in its path nor another letter case
+on a case-folding file system hides it; and a pass
+file the server would refuse (not a private regular file of its own, a
+`did` or other unknown key, a label not in K7's, two passes for a label
+or a hash, a value out of form). Neither opens the ledger's second copy,
+the allowlist or the porter. Neither takes effect until plain `serve` is
+restarted, and the script says so. A rotation waits: rotate only while
+no non-project session is open (Z18). A withdrawal does not: revoking a
+leaked pass, like K7's off-switch, restarts at once (Z18; RFD 0008 G4).
+Runs on one world are serialised by a lock on
+`<data>`.
+
 *Not proved.* Anything running as this user can read the pass files
 (RFD 0019 M16, M18): mode 0600 keeps out other users only.
 """
@@ -153,6 +210,35 @@ FIRST_LINE_MAX = 4096
 # How long a phase's server may take to bind its door, and to stop.
 START_TIMEOUT = 60
 STOP_TIMEOUT = 30
+
+# A served world (RFD 0022 S6): its pass file in the data directory, as
+# large as the server reads one (`project_passes::MAX_LEN`).
+WORLD_FILE = "project-passes.toml"
+WORLD_FILE_MAX = 16 * 1024
+# A pass's keys in it, as the server reads them (`project_passes::parse`),
+# and what both say of a pass with no `issued` time
+# (`project_passes::NO_ISSUED`).
+WORLD_KEYS = ("label", "hash", "issued", "not_after")
+NO_ISSUED = (
+    "it has no `issued` time, so its `not_after` cannot be held to the seven-day cap "
+    "from when it was made (RFD 0025 K6.3); `scripts/project-pass` refuses this file "
+    "too, so remove this pass's `[[pass]]` table from the pass file by hand, then make "
+    "the pass again with `scripts/project-pass world-issue`"
+)
+# The configuration's tables the server knows (`config::parse`), and the
+# most it is read.
+CONFIG_TABLES = ("ledger", "porter", "mcp", "policy", "test_instance", "project_accounts")
+CONFIG_MAX = 64 * 1024
+# RFD 0025 K6.3's seven days, in hours: `lifetime_hours`'s bound, as the
+# server's `PROJECT_PASS_CEILING`.
+LIFETIME_MOST = 7 * 24
+# Keys refused by name; any other unknown key is refused unquoted.
+NAMED_KEYS = ("did", "genesis", "account")
+# A marked ledger's first entry (RFD 0023 U2), whole or torn: how much of
+# the ledger is read to see it, and what shows it.
+LEDGER_HEAD_MAX = 64 * 1024
+GENESIS_RECORD = b'"kind":"genesis"'
+TORN_GENESIS = b'"kind":"g'
 
 INSTANCE_ID = re.compile(r"inst-[a-z2-7]{32}")
 LABEL = re.compile(r"[a-z][a-z0-9]{0,15}")
@@ -457,14 +543,20 @@ def check_label(label):
 
 def make_pass(inst, label, declare=None):
     """Makes a new pass for `label` into `<instance>/pass/<label>.pass`,
-    and returns its SHA-256 in lowercase hex. If `declare` is given, it is
-    called with the hash once the new pass is whole in its temporary file,
-    and the pass takes the old one's place only if it succeeds: a rotation
-    that cannot write its declaration leaves the old pass, and the old
-    declaration, as they were (the review of #49). The pass is held in one
-    bytearray, zeroed after the write. No exception raised here carries
-    it."""
+    and returns its SHA-256 in lowercase hex (see `make_pass_in`)."""
     inst.checked_pass_dir()
+    return make_pass_in(inst.pass_dir, label, declare)
+
+
+def make_pass_in(pass_dir, label, declare=None):
+    """Makes a new pass for `label` into `<pass_dir>/<label>.pass`, a
+    directory the caller has checked, and returns its SHA-256 in lowercase
+    hex. If `declare` is given, it is called with the hash once the new
+    pass is whole in its temporary file, and the pass takes the old one's
+    place only if it succeeds: a rotation that cannot write its declaration
+    leaves the old pass, and the old declaration, as they were (the review
+    of #49). The pass is held in one bytearray, zeroed after the write. No
+    exception raised here carries it."""
     buf = bytearray(PASS_PREFIX)
     try:
         buf += base64.b32encode(os.urandom(32)).rstrip(b"=").lower()
@@ -474,12 +566,12 @@ def make_pass(inst, label, declare=None):
         buf += b"\n"
         then = None if declare is None else (lambda: declare(digest))
         try:
-            write_new(inst.pass_dir, f"{label}.pass", buf, then)
+            write_new(pass_dir, f"{label}.pass", buf, then)
         except Refused:
             raise
         except OSError as e:
             raise Refused(
-                f"cannot write the pass file for {label} in {inst.pass_dir}: {e.strerror}"
+                f"cannot write the pass file for {label} in {pass_dir}: {e.strerror}"
             ) from None
     finally:
         for i in range(len(buf)):
@@ -847,6 +939,339 @@ def remove(path):
         os.unlink(path)
 
 
+# ---------------------------------------------------------------------------
+# A served world (RFD 0022 S6; RFD 0025 Z17, Z18).
+
+
+def unknown_key(key, where):
+    """A refusal for an unknown `key` in `where`: named if it is one of
+    `NAMED_KEYS`, and otherwise not quoted, since a key too could be a pass
+    or a hash (as the server's `project_passes::unknown_key`)."""
+    if key in NAMED_KEYS:
+        return Refused(f"`{key}` in {where} is not a setting the server knows")
+    return Refused(f"a key in {where} is not a setting the server knows")
+
+
+def read_k7(path):
+    """K7's setting from the reviewed configuration at `path`, as
+    (labels, lifetime_hours). Refuses a configuration the server would not
+    start a served world with: K7 off or malformed, a scratch-instance
+    profile, or the porter's interface on (RFD 0022 Q4). Only these keys
+    are read; the server's parser (`crates/downdelving/src/config.rs`)
+    checks the rest."""
+    try:
+        with open(path, "rb") as f:
+            raw = f.read(CONFIG_MAX + 1)
+    except OSError as e:
+        raise Refused(f"cannot read the configuration {path}: {e.strerror}") from None
+    if len(raw) > CONFIG_MAX:
+        raise Refused(f"the configuration {path} is too large to be one")
+    try:
+        parsed = tomllib.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, tomllib.TOMLDecodeError):
+        raise Refused(f"the configuration {path} does not parse") from None
+    for key in parsed:
+        if key not in CONFIG_TABLES:
+            raise unknown_key(key, f"the configuration {path}")
+    if "test_instance" in parsed:
+        raise Refused(
+            f"the configuration {path} is a scratch-instance profile (`[test_instance]`); "
+            "a served world's passes come only with K7's setting (RFD 0022 S6; RFD 0023 U8)"
+        )
+    porter = parsed.get("porter")
+    if isinstance(porter, dict) and porter.get("interface") is True:
+        raise Refused(
+            f"the configuration {path} turns on the porter's interface; the server does not "
+            "start with it and K7's setting both on (RFD 0022 Q4)"
+        )
+    k7 = parsed.get("project_accounts")
+    if k7 is None:
+        raise Refused(
+            f"the configuration {path} has no `[project_accounts]`: K7's setting is off "
+            "(RFD 0025 K7), so the server never reads the pass file"
+        )
+    where = f"`[project_accounts]` of {path}"
+    if not isinstance(k7, dict):
+        raise Refused(f"`project_accounts` in {path} is not a table")
+    for key in k7:
+        if key not in ("on", "labels", "lifetime_hours"):
+            raise unknown_key(key, where)
+    if k7.get("on") is not True:
+        raise Refused(
+            f"`on` in {where} may only be true: K7's setting is turned off by removing "
+            "the table (RFD 0025 K7)"
+        )
+    labels = k7.get("labels")
+    if (
+        not isinstance(labels, list)
+        or not 1 <= len(labels) <= 2
+        or not all(isinstance(a, str) and LABEL.fullmatch(a) for a in labels)
+        or len(set(labels)) != len(labels)
+    ):
+        raise Refused(f"`labels` in {where} is not one or two distinct labels (RFD 0025 Z17)")
+    hours = k7.get("lifetime_hours")
+    if type(hours) is not int or not 1 <= hours <= LIFETIME_MOST:
+        raise Refused(
+            f"`lifetime_hours` in {where} is not a whole number of hours from 1 to "
+            f"{LIFETIME_MOST} (RFD 0025 K6.3, Z18)"
+        )
+    return list(labels), hours
+
+
+class World:
+    """A served world's data directory, checked, and locked for this run."""
+
+    def __init__(self, data):
+        self.data = os.path.abspath(data)
+        self.file = os.path.join(self.data, WORLD_FILE)
+        self.lock = None
+
+    def take(self):
+        """Checks the data directory and takes its lock, then refuses a
+        scratch test instance's: one holding its own file, or a ledger
+        whose first entry is a genesis record, whole or torn (RFD 0023
+        U2). The script never writes a pass for a scratch instance here;
+        its own modes do that."""
+        real_dir(self.data, "the data directory")
+        fd = os.open(self.data, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            os.close(fd)
+            raise Refused(f"another run of this script holds {self.data}")
+        self.lock = fd
+        if lstat_or_none(os.path.join(self.data, OWN_FILE)) is not None:
+            raise Refused(
+                f"{self.data} holds {OWN_FILE}: it is a scratch test instance's data "
+                "directory, which plain `serve` refuses (RFD 0023 U2); use the scratch modes"
+            )
+        ledger = os.path.join(self.data, LEDGER)
+        if lstat_or_none(ledger) is None:
+            return
+        fd = open_regular(ledger, "the ledger")
+        try:
+            head = os.read(fd, LEDGER_HEAD_MAX)
+        finally:
+            os.close(fd)
+        first = head.split(b"\n", 1)[0]
+        torn = b"\n" not in head
+        if GENESIS_RECORD in first or (torn and TORN_GENESIS in first):
+            raise Refused(
+                f"the ledger in {self.data} is marked: its first entry is a scratch test "
+                "instance's genesis record, which plain `serve` refuses (RFD 0023 U2)"
+            )
+
+    def release(self):
+        if self.lock is not None:
+            os.close(self.lock)
+            self.lock = None
+
+    def read(self, labels):
+        """The pass file as [(label, hash, issued, not_after)], in its order, or []
+        if there is none. Refuses anything the server's parser
+        (`crates/downdelving/src/project_passes.rs`) would refuse, so a
+        rewrite never drops a key or carries a bad one."""
+        st = lstat_or_none(self.file)
+        if st is None:
+            return []
+        if not stat.S_ISREG(st.st_mode):
+            raise Refused(f"{self.file} is not a regular file (a link there is refused)")
+        fd = open_regular(self.file, "the pass file")
+        try:
+            opened = os.fstat(fd)
+            if (opened.st_dev, opened.st_ino) != (st.st_dev, st.st_ino):
+                raise Refused(f"{self.file} changed while it was being opened")
+            if stat.S_IMODE(opened.st_mode) != 0o600:
+                raise Refused(
+                    f"{self.file} is mode {stat.S_IMODE(opened.st_mode):04o}; it must be mode 0600"
+                )
+            if opened.st_nlink != 1:
+                raise Refused(f"{self.file} has another hard link; it must be the data directory's own")
+            raw = os.read(fd, WORLD_FILE_MAX + 1)
+        finally:
+            os.close(fd)
+        if len(raw) > WORLD_FILE_MAX:
+            raise Refused(f"{self.file} is too large to be a pass file")
+        where = self.file
+        try:
+            parsed = tomllib.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, tomllib.TOMLDecodeError):
+            # tomllib's message may quote the line, which may hold a hash.
+            raise Refused(f"{where} does not parse") from None
+        for key in parsed:
+            if key != "pass":
+                raise unknown_key(key, where)
+        declared = parsed.get("pass", [])
+        if not isinstance(declared, list):
+            raise Refused(f"`pass` in {where} is not a list of tables, `[[pass]]`")
+        passes = []
+        for n, p in enumerate(declared, 1):
+            at = f"pass number {n} in {where}"
+            if not isinstance(p, dict):
+                raise Refused(f"{at} is not a table")
+            for key in p:
+                if key not in WORLD_KEYS:
+                    raise unknown_key(key, at)
+            if "issued" not in p:
+                raise Refused(f"{at}: {NO_ISSUED}")
+            if set(p) != set(WORLD_KEYS):
+                raise Refused(f"{at} does not hold `label`, `hash`, `issued` and `not_after`")
+            label, h, issued, na = p["label"], p["hash"], p["issued"], p["not_after"]
+            if not (isinstance(label, str) and LABEL.fullmatch(label) and label in labels):
+                raise Refused(f"{at} names a label not in `project_accounts.labels` (RFD 0025 Z17)")
+            if not (isinstance(h, str) and HASH.fullmatch(h)):
+                raise Refused(f"{at}: its `hash` is not a SHA-256 in 64 lowercase hex digits")
+            if type(issued) is not int or not 0 <= issued < 2**63:
+                raise Refused(f"{at}: its `issued` is not a whole number of seconds")
+            if type(na) is not int or not 0 <= na < 2**63:
+                raise Refused(f"{at}: its `not_after` is not a whole number of seconds")
+            if any(label == q[0] for q in passes):
+                raise Refused(f"{at}: an account has at most one pass declared (RFD 0025 K6.3)")
+            if any(h == q[1] for q in passes):
+                raise Refused(f"{at}: two declared passes share a hash")
+            passes.append((label, h, issued, na))
+        return passes
+
+    def write(self, labels, passes):
+        """Writes the pass file, in `labels`' order, as `write_new` does:
+        mode 0600, a new temporary file, synced, renamed into place."""
+        real_dir(self.data, "the data directory")
+        out = []
+        for label in labels:
+            for (l, h, issued, na) in passes:
+                if l == label:
+                    out += [
+                        "[[pass]]",
+                        f'label = "{l}"',
+                        f'hash = "{h}"',
+                        f"issued = {issued}",
+                        f"not_after = {na}",
+                        "",
+                    ]
+        write_new(self.data, WORLD_FILE, "\n".join(out).encode("ascii"))
+
+
+def inside_dir(path, top):
+    """Whether `path` is the directory `top` or lies inside it, compared by
+    identity, not by the paths' text (the review of #63): on a file system
+    that folds letter case (macOS's default) `<r>/DATA` is `<r>/data`. From
+    `path`'s nearest existing ancestor, links resolved, every directory up
+    to the root is compared with `top` by `(st_dev, st_ino)`. Parts of
+    `path` not yet made cannot be `top`."""
+    want = os.stat(top)
+    here = os.path.abspath(path)
+    while lstat_or_none(here) is None:
+        up = os.path.dirname(here)
+        if up == here:
+            return False
+        here = up
+    here = os.path.realpath(here)
+    while True:
+        st = os.stat(here)
+        if (st.st_dev, st.st_ino) == (want.st_dev, want.st_ino):
+            return True
+        up = os.path.dirname(here)
+        if up == here:
+            return False
+        here = up
+
+
+def world_pass_dir(path, data):
+    """`--pass-dir`: never a link, never the data directory or inside it,
+    links in its path resolved (RFD 0022 S6; RFD 0023 U3). If it exists it
+    must be a directory of this user's, mode 0700; if not, its parent must
+    exist. Returns (path, whether to make it); makes nothing."""
+    path = os.path.abspath(path)
+    st = lstat_or_none(path)
+    if st is not None and stat.S_ISLNK(st.st_mode):
+        raise Refused(f"the pass directory {path} is a link, and is refused")
+    if inside_dir(path, data):
+        raise Refused(
+            f"the pass directory {path} lies inside the data directory {data} "
+            "(RFD 0022 S6; RFD 0023 U3)"
+        )
+    if st is None:
+        real_dir(os.path.dirname(path), "the pass directory's parent", private=False)
+        return path, True
+    real_dir(path, "the pass directory")
+    return path, False
+
+
+def world_hours(args, lifetime):
+    hours = lifetime if args.hours is None else args.hours
+    if not 1 <= hours <= lifetime:
+        raise Refused(
+            f"--hours must be from 1 to {lifetime}, the configuration's `lifetime_hours` (RFD 0025 Z18)"
+        )
+    return hours
+
+
+RESTART_ISSUE = (
+    "restart plain `serve` for it to take effect (RFD 0022 S6): the server reads the pass "
+    "file only at start, and a running server serves the old pass until then. A rotation "
+    "waits: rotate only while no non-project session is open (RFD 0025 Z18)"
+)
+
+RESTART_WITHDRAW = (
+    "restart plain `serve` at once for it to take effect (RFD 0022 S6): a running server "
+    "serves the withdrawn pass until then. Revoking a leaked pass, like K7's off-switch, "
+    "does not wait for open sessions (RFD 0025 Z18; RFD 0008 G4)"
+)
+
+
+def world_issue(args):
+    check_label(args.label)
+    labels, lifetime = read_k7(args.config)
+    if args.label not in labels:
+        raise Refused(f"the label is not in `project_accounts.labels` of {args.config} (RFD 0025 Z17)")
+    hours = world_hours(args, lifetime)
+    world = World(args.data)
+    world.take()
+    try:
+        passes = world.read(labels)
+        pass_dir, make = world_pass_dir(args.pass_dir, world.data)
+        if make:
+            os.mkdir(pass_dir, 0o700)
+            sync_dir(os.path.dirname(pass_dir))
+            real_dir(pass_dir, "the pass directory")
+        # One reading of the clock for both: the server holds `not_after`
+        # to `issued`, not to its own clock.
+        issued = int(time.time())
+        expires = issued + hours * 3600
+
+        def declare(digest):
+            rest = [p for p in passes if p[0] != args.label]
+            world.write(labels, rest + [(args.label, digest, issued, expires)])
+
+        make_pass_in(pass_dir, args.label, declare)
+    finally:
+        world.release()
+    print(
+        f"a new pass for {args.label} is in {os.path.join(pass_dir, args.label + '.pass')}, "
+        f"not after {expires}; {RESTART_ISSUE}"
+    )
+    return 0
+
+
+def world_withdraw(args):
+    check_label(args.label)
+    labels, _ = read_k7(args.config)
+    world = World(args.data)
+    world.take()
+    try:
+        passes = world.read(labels)
+        if not any(p[0] == args.label for p in passes):
+            raise Refused(f"no pass is declared for {args.label} in {world.file}")
+        world.write(labels, [p for p in passes if p[0] != args.label])
+    finally:
+        world.release()
+    print(
+        f"the pass for {args.label} is withdrawn; at the next start the server revokes it "
+        f"(RFD 0025 Z17); {RESTART_WITHDRAW}"
+    )
+    return 0
+
+
 class Parser(argparse.ArgumentParser):
     """argparse, but its errors quote no argument: something given by
     mistake, a pass above all, is not echoed to a terminal or a
@@ -865,7 +1290,7 @@ def main():
     os.umask(0o077)
     parser = Parser(
         prog="project-pass",
-        description="A scratch test instance's project passes (RFD 0023 U3, U4).",
+        description="A scratch test instance's project passes (RFD 0023 U3, U4), and a served world's (RFD 0022 S6).",
         allow_abbrev=False,
     )
     modes = parser.add_subparsers(dest="mode", required=True)
@@ -902,6 +1327,20 @@ def main():
         help="delete the instance even though <root>/<id> no longer exists",
     )
     p.set_defaults(run=delete)
+
+    p = mode("world-issue", "make or rotate a served world's project pass (RFD 0022 S6)")
+    p.add_argument("--config", required=True, help="the reviewed configuration, K7's setting on")
+    p.add_argument("--data", required=True, help="the served world's data directory")
+    p.add_argument("--pass-dir", required=True, help="where the pass's file goes, outside --data")
+    p.add_argument("--label", required=True)
+    p.add_argument("--hours", type=int, default=None, help="default: the configuration's lifetime_hours")
+    p.set_defaults(run=world_issue)
+
+    p = mode("world-withdraw", "remove a served world's project pass declaration")
+    p.add_argument("--config", required=True)
+    p.add_argument("--data", required=True)
+    p.add_argument("--label", required=True)
+    p.set_defaults(run=world_withdraw)
 
     args = parser.parse_args()
     try:

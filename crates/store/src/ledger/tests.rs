@@ -579,6 +579,106 @@ fn a_missing_copy_beside_a_non_empty_one_keeps_the_server_shut() {
 }
 
 #[test]
+fn a_lagging_copy_that_shares_an_entry_is_still_caught_up() {
+    // What stays mended (server issue #64): a copy that is a strict prefix
+    // of the other, one entry short and sharing at least one entry, whose
+    // chain the other is checked against. A crash between the two writes of
+    // a later entry leaves this.
+    for copy in [1, 0] {
+        let d = dir(&format!("prefix-{copy}"));
+        written(&d, 3);
+        let path = if copy == 1 { d.second() } else { d.primary() };
+        let ls = lines(&path);
+        write_lines(&path, &ls[..2]);
+        let opened = d.open().unwrap();
+        assert_eq!(opened.entries.len(), 3);
+        assert_eq!(lines(&d.primary()), lines(&d.second()));
+        assert!(
+            opened.notes.iter().any(|n| n.contains("caught up")),
+            "{:?}",
+            opened.notes
+        );
+    }
+}
+
+/// The fixed refusal of an empty copy beside one with entries (issue #64).
+const EMPTY_BESIDE_ENTRIES: &str = "holds no entry while";
+
+#[test]
+fn an_empty_copy_beside_one_with_entries_is_refused_and_left_as_found() {
+    // A slip of `--data` (or of `[ledger] second`): a ledger with entries
+    // named beside an empty file that already exists. Nothing chains the
+    // empty file to the other, so it is not filled from it (server issue
+    // #64; RFD 0006 A6: where the server cannot show the ledger is whole, it
+    // stays shut). Either copy may be the empty one. One entry is the case
+    // the issue found; two is pinned too.
+    for (n, copy, name) in [
+        (1, 1, "second copy"),
+        (2, 1, "second copy"),
+        (1, 0, "data directory"),
+        (2, 0, "data directory"),
+    ] {
+        let d = dir(&format!("empty-beside-{n}-{copy}"));
+        written(&d, n);
+        let path = if copy == 1 { d.second() } else { d.primary() };
+        let other = if copy == 1 { d.primary() } else { d.second() };
+        fs::write(&path, b"").unwrap();
+        let other_before = fs::read(&other).unwrap();
+        // Refused at the look, before anything is changed.
+        let err = look_copies(&d.primary(), &d.second())
+            .err()
+            .expect("an empty copy beside entries must be refused at the look");
+        assert!(err.0.contains(EMPTY_BESIDE_ENTRIES), "{err}");
+        assert!(err.0.contains(name), "{err}");
+        assert!(err.0.contains("stays shut"), "{err}");
+        // Both causes named: a slip, and a crash while writing entry 0
+        // (issue #67).
+        assert!(err.0.contains("right data directory"), "{err}");
+        assert!(err.0.contains("a crash while writing entry 0"), "{err}");
+        // No ledger content: no account, DID, hash or sum.
+        assert!(!err.0.contains("acct-"), "{err}");
+        assert!(!err.0.contains("did:"), "{err}");
+        assert!(!err.0.contains("sum"), "{err}");
+        let err = d.open().err().expect("and by open");
+        assert!(err.0.contains(EMPTY_BESIDE_ENTRIES), "{err}");
+        assert_eq!(fs::read(&path).unwrap(), b"");
+        assert_eq!(fs::read(&other).unwrap(), other_before);
+    }
+}
+
+#[test]
+fn a_copy_holding_only_a_torn_line_beside_entries_is_refused() {
+    // A torn line is no entry: such a copy shares nothing with the other
+    // that its chain could be checked against, as an empty one does not.
+    let d = dir("torn-only-beside");
+    written(&d, 1);
+    let full = fs::read(d.primary()).unwrap();
+    fs::write(d.second(), &full[..10]).unwrap();
+    let err = d.open().err().expect("a torn-only copy must be refused");
+    assert!(err.0.contains(EMPTY_BESIDE_ENTRIES), "{err}");
+    assert_eq!(fs::read(d.second()).unwrap(), &full[..10]);
+}
+
+#[test]
+fn a_new_ledger_s_first_start_still_opens() {
+    // Both copies absent (a_new_ledger_is_empty_and_both_copies_exist), one
+    // absent beside an empty one (a_missing_copy_beside_an_empty_one_is_created),
+    // and both existing and empty, as a first start that stopped before its
+    // first entry leaves: each opens empty, and the first append goes on.
+    let d = dir("first-start");
+    fs::write(d.primary(), b"").unwrap();
+    fs::write(d.second(), b"").unwrap();
+    let mut opened = d.open().unwrap();
+    assert!(opened.entries.is_empty());
+    assert!(opened.notes.is_empty(), "{:?}", opened.notes);
+    opened.ledger.append(1, enrolment(0)).unwrap();
+    drop(opened);
+    let opened = d.open().unwrap();
+    assert_eq!(opened.entries.len(), 1);
+    assert_eq!(lines(&d.primary()), lines(&d.second()));
+}
+
+#[test]
 fn a_ledger_that_stays_shut_is_left_as_it_was_found() {
     // A torn line, a loose mode, and a gap that keeps it shut: nothing is cut
     // and no mode is changed.
@@ -894,7 +994,8 @@ fn a_marked_ledger_opens_unchanged_and_shows_its_mark() {
     let opened = d.open().unwrap();
     assert!(opened.notes.is_empty());
     assert!(is_marked(&opened.entries));
-    let e = crate::enrolment::Enrolment::start(opened.ledger, &opened.entries).unwrap();
+    let e =
+        crate::enrolment::Enrolment::start(opened.ledger, &opened.entries, 1_766_000_000).unwrap();
     assert_eq!(e.instance(), Some("inst-abcdefghijklmnopqrstuvwxyz234567"));
     assert_eq!(e.project_accounts().len(), 2);
     drop(e);
@@ -912,9 +1013,10 @@ fn a_marked_ledger_opens_unchanged_and_shows_its_mark() {
 }
 
 #[test]
-fn a_project_account_in_an_unmarked_ledger_does_not_replay() {
-    // An `account` record after an ordinary entry opens as a ledger entry,
-    // and replay refuses it at its own entry.
+fn a_project_account_in_an_unmarked_ledger_replays_unmarked() {
+    // RFD 0022 S6: an `account` record after an ordinary entry opens as a
+    // ledger entry and replays, as a served world's project account; the
+    // ledger stays unmarked.
     let d = dir("account-later");
     let first = written(&d, 1).remove(0);
     let mut ls = lines(&d.primary());
@@ -923,11 +1025,10 @@ fn a_project_account_in_an_unmarked_ledger_does_not_replay() {
     write_lines(&d.second(), &ls);
     let opened = d.open().unwrap();
     assert!(!is_marked(&opened.entries));
-    let err = crate::enrolment::Enrolment::start(opened.ledger, &opened.entries)
-        .expect_err("an account record in an unmarked ledger must not replay");
-    assert!(err.0.contains("ledger entry 1"), "{err}");
-    assert!(err.0.contains("stays shut"), "{err}");
-    assert!(!err.0.contains("acct-"), "{err}");
+    let e =
+        crate::enrolment::Enrolment::start(opened.ledger, &opened.entries, 1_766_000_000).unwrap();
+    assert_eq!(e.instance(), None);
+    assert_eq!(e.project_accounts().len(), 1);
 }
 
 // --- A ledger `serve` does not open (RFD 0023 J1) ---------------------------

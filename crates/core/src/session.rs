@@ -297,11 +297,13 @@ fn notice(text: &str) -> Event {
 
 /// The notice that a pass of the account was found in the clear and
 /// revoked (RFD 0008 G4; RFD 0012 W12; RFD 0019 M14). It says nothing of
-/// which pass or when, and holds nothing that was sent.
+/// which pass or when, and holds nothing that was sent. Its last sentence
+/// is true of every account alike: a project pass comes from whoever runs
+/// the instance or world, not a sign-in (server #55; RFD 0022 S7.1).
 pub const FOUND: &str = "A pass of this account was found in the clear, in a message sent to this \
      server's door after its first line, and was revoked at once (RFD 0008 G4). Any session opened \
      with it has ended. Keep a pass only in the file the client reads, which sends it as a \
-     connection's first line; a new pass comes only from a new sign-in.";
+     connection's first line; a new pass comes only from whoever issued the one found.";
 
 /// What a session is told as it opens (W7 step 4; see the module's
 /// documentation), in order: an older terms version, a found pass, its

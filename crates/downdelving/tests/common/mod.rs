@@ -14,6 +14,7 @@ use std::sync::mpsc::{Receiver, channel};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use downdelving_store::ledger::{self, Record};
 use downdelving_store::passes::pass_hash;
 use serde_json::{Value, json};
 
@@ -367,8 +368,20 @@ impl Drop for Client {
 /// as GitHub's runners set it) it panics instead, so that a skipped test is
 /// never taken for a passing one.
 pub fn second_device(tag: &str) -> Option<Second> {
+    second_device_with(tag, |key| std::env::var_os(key))
+}
+
+/// [`second_device`], reading the environment through `env`, so that a
+/// test can give it `CI` without setting the process's environment. The
+/// one other place a test may say it skipped for want of a second device
+/// is `src/test_support.rs`, its unit tests' twin (a test there holds
+/// that).
+pub fn second_device_with(
+    tag: &str,
+    env: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> Option<Second> {
     let found = || -> Option<PathBuf> {
-        let base = std::env::var_os("DD_TEST_SECOND_DEVICE")
+        let base = env("DD_TEST_SECOND_DEVICE")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("/dev/shm"));
         let here = fs::metadata(std::env::temp_dir()).ok()?.dev();
@@ -384,7 +397,7 @@ pub fn second_device(tag: &str) -> Option<Second> {
         Some(dir) => Some(Second(dir)),
         None => {
             assert!(
-                std::env::var_os("CI").is_none(),
+                env("CI").is_none(),
                 "no directory on a second device in CI; this test must run there"
             );
             eprintln!(
@@ -453,4 +466,63 @@ macro_rules! second_device_or_skip {
             None => return,
         }
     };
+}
+
+/// The served world's pass file's name in the data directory (RFD 0022 S6;
+/// `crate::project_passes`).
+pub const PROJECT_PASSES: &str = "project-passes.toml";
+
+/// Writes `<data>/project-passes.toml`, mode 0600, declaring each
+/// `(label, pass, not_after)` by the pass's hash only, made now by this
+/// test's clock, as the reviewed script writes it (RFD 0022 S6). The pass
+/// itself stays with the caller.
+pub fn declare_passes(data: &Path, passes: &[(&str, &str, u64)]) {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    declare_passes_issued(data, now, passes);
+}
+
+/// As [`declare_passes`], each pass made at `issued`, the time the server
+/// holds its `not_after` to.
+pub fn declare_passes_issued(data: &Path, issued: u64, passes: &[(&str, &str, u64)]) {
+    let text: String = passes
+        .iter()
+        .map(|(label, pass, not_after)| {
+            format!(
+                "[[pass]]\nlabel = \"{label}\"\nhash = \"{}\"\nissued = {issued}\nnot_after = {not_after}\n",
+                pass_hash(pass)
+            )
+        })
+        .collect();
+    let path = data.join(PROJECT_PASSES);
+    let _ = fs::remove_file(&path);
+    fs::write(&path, text).unwrap();
+    fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+}
+
+/// The data directory's ledger copy's records, in order, read without
+/// opening or locking it.
+pub fn ledger_records(data: &Path) -> Vec<Record> {
+    ledger::check_unopened(&data.join("ledger"))
+        .unwrap()
+        .entries
+        .into_iter()
+        .flat_map(|e| e.records)
+        .collect()
+}
+
+/// The identifier of the project account labelled `label` in the data
+/// directory's ledger.
+pub fn project_account(data: &Path, label: &str) -> String {
+    ledger_records(data)
+        .into_iter()
+        .find_map(|r| match r {
+            Record::Account {
+                account, label: l, ..
+            } if l == label => Some(account),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("no project account {label}"))
 }

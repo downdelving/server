@@ -1,20 +1,31 @@
 //! The MCP front door's listener, switch and pass, through the real binary
 //! (RFD 0012 W2, W5, W7, W12, W15, W21): off unless set; on without the
 //! ledger, or with a policy it cannot read, the server stays shut; on, the
-//! milestone's door is not bound, the socket has its modes, a pass admitted
-//! through the porter's interface opens a session, which is told its opening
-//! with its first call and plays through the table's tools; a wrong pass is
-//! answered with the fixed line after the fixed delay; a live pass sent in a
-//! message is revoked in the ledger and its account told at its next
-//! opening; and a revocation through the interface ends the live session;
-//! and no log holds a pass, a piece of its hash, a DID, a request's words or
-//! an argument. And `connect --pass-file`, as an agent's harness starts it,
-//! plays through the door end to end (RFD 0012 W5; RFD 0008 I6, step 6).
+//! milestone's door is not bound, the socket has its modes, a project pass
+//! opens a session, which is told its opening with its first call and plays
+//! through the table's tools; a wrong pass is answered with the fixed line
+//! after the fixed delay; a live pass sent in a message is revoked in the
+//! ledger and its account told at its next opening, and a session's own
+//! pass so sent ends the session; and no log holds a pass, a piece of its
+//! hash, a DID, a request's words or an argument. And `connect
+//! --pass-file`, as an agent's harness starts it, plays through the door
+//! end to end (RFD 0012 W5; RFD 0008 I6, step 6).
 //!
-//! Every pass and DID here is fake, admitted through the interface exactly
-//! as `tests/interface.rs` does it; no porter runs. Tests that open the
-//! ledger need a second device (`common::second_device`): skipped where
-//! there is none, and failing in CI if there is none there.
+//! On plain `serve` the door is on only with RFD 0025 K7's setting, which
+//! refuses the porter's interface (RFD 0022 S5, Q4), so the passes here are
+//! project passes, declared in the pass file as the reviewed script writes
+//! it and issued by the server at start (S6). A revocation through the
+//! interface reaching a second holder of the table is pinned by
+//! `interface/tests.rs`. Every pass is fake; no porter runs. Tests that
+//! open the ledger need a second device (`common::second_device`): skipped
+//! where there is none, and failing in CI if there is none there.
+//!
+//! *Q4 at the door* (RFD 0022 S7.1). A fake DID's account and its pass,
+//! written into the throwaway ledger as the porter would after a sign-in,
+//! with no porter (the owner's O3 answer), a local account's pass with no
+//! account record, and chain-valid forged pass records of each, are all
+//! live in the ledger and all refused at the door as an unknown pass is.
+//! And K7's restart, the way back, ends a `wait` in flight.
 
 mod common;
 
@@ -27,15 +38,18 @@ use std::process::Command;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use common::{
-    Client, Scratch, Second, Server, bin, second_device, snapshot, snapshot_of, wait_exit, wait_for,
+    Client, Scratch, Second, Server, bin, declare_passes, ledger_records, project_account,
+    second_device, second_device_with, wait_exit, wait_for,
 };
+use downdelving_store::enrolment::Enrolment;
+use downdelving_store::ledger::{self, PASS_HASH_FN, Record};
 use downdelving_store::passes::pass_hash;
 use serde_json::{Value, json};
 
 const DID: &str = "did:plc:abcdefghijklmnopqrstuvwx";
 
 /// What every failed pass line is answered with (`crate::front::REFUSED`).
-const REFUSED: &str = "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32001,\"message\":\"That was not a live pass, and nothing was done. Send a live pass alone on the first line; a new pass comes only from a new sign-in.\"}}\n";
+const REFUSED: &str = "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32001,\"message\":\"That was not a live pass, and nothing was done. Send a live pass alone on the first line; a new pass comes only from whoever issued this one.\"}}\n";
 
 /// Y4's whole base set, as a deployment's policy would state it.
 const POLICY: &str = "commands play look go attach detach wait
@@ -68,17 +82,25 @@ fn policy(s: &Scratch, text: &str) -> PathBuf {
     path
 }
 
-/// The configuration with the porter's interface and the front door on.
+/// The configuration with the front door and RFD 0025 K7's setting on,
+/// for accounts `a` and `b`, and the porter's interface off.
 fn config_on(s: &Scratch, second: &Second) -> PathBuf {
     let policy = policy(s, POLICY);
     config(
         s,
         &format!(
-            "[ledger]\nsecond = \"{}\"\n\n[porter]\ninterface = true\nterms = \"1\"\n\n[policy]\nfile = \"{}\"\n\n[mcp]\ndoor = true\n",
+            "[ledger]\nsecond = \"{}\"\n\n[porter]\nterms = \"1\"\n\n[policy]\nfile = \"{}\"\n\n[mcp]\ndoor = true\n\n[project_accounts]\non = true\nlabels = [\"a\", \"b\"]\nlifetime_hours = 24\n",
             second.0.join("ledger").display(),
             policy.display()
         ),
     )
+}
+
+/// Declares `(label, pass)` in the pass file, each for an hour.
+fn declare(s: &Scratch, passes: &[(&str, &str)]) {
+    let until = now() + 3600;
+    let passes: Vec<(&str, &str, u64)> = passes.iter().map(|(l, p)| (*l, *p, until)).collect();
+    declare_passes(&s.data(), &passes);
 }
 
 fn front_socket(s: &Scratch) -> PathBuf {
@@ -95,37 +117,6 @@ fn start_front(s: &Scratch, config: &Path) -> Server {
         UnixStream::connect(front_socket(s)).is_ok()
     });
     Server { child }
-}
-
-/// Admits `pass` for [`DID`] through the porter's interface, as the porter
-/// does after a sign-in, and returns the account.
-fn admit(s: &Scratch, pass: &str) -> String {
-    admit_for(s, DID, pass)
-}
-
-/// Admits `pass` for `did`, as [`admit`] does.
-fn admit_for(s: &Scratch, did: &str, pass: &str) -> String {
-    let mut stream = UnixStream::connect(s.data().join("porter/porter.sock")).unwrap();
-    let request = json!({"op":"admit","did":did,"accepted":"1","hash":pass_hash(pass)});
-    writeln!(stream, "{request}").unwrap();
-    let mut line = String::new();
-    BufReader::new(&stream).read_line(&mut line).unwrap();
-    let reply: Value = serde_json::from_str(&line).unwrap();
-    assert_eq!(reply["ok"], true, "{reply}");
-    reply["account"].as_str().unwrap().to_string()
-}
-
-fn revoke_pass(s: &Scratch, pass: &str) {
-    let mut stream = UnixStream::connect(s.data().join("porter/porter.sock")).unwrap();
-    writeln!(
-        stream,
-        "{}",
-        json!({"op":"revoke-pass","hash":pass_hash(pass)})
-    )
-    .unwrap();
-    let mut line = String::new();
-    BufReader::new(&stream).read_line(&mut line).unwrap();
-    assert_eq!(line.trim(), r#"{"ok":true}"#);
 }
 
 /// A raw connection to the front door, as `connect --pass-file` makes
@@ -294,13 +285,13 @@ fn doors_prints_the_front_door_with_its_setting() {
 // --- On: the pass, end to end ----------------------------------------------------
 
 #[test]
-fn a_pass_admitted_through_the_interface_opens_and_its_revocation_ends_a_session() {
+fn a_project_pass_opens_a_session_and_a_pass_in_the_clear_is_revoked() {
     let Some(second) = second_device("front") else {
         return;
     };
     let s = Scratch::new("front-on");
     let path = config_on(&s, &second);
-    snapshot(&s, "a", DID, now() - 60);
+    declare(&s, &[("a", &pass(1)), ("b", &pass(3))]);
     let mut server = start_front(&s, &path);
 
     // W2: the milestone's door is not bound in this run. W5: the socket's
@@ -311,7 +302,7 @@ fn a_pass_admitted_through_the_interface_opens_and_its_revocation_ends_a_session
     let dir = fs::metadata(s.data().join("mcp")).unwrap();
     assert_eq!(dir.permissions().mode() & 0o777, 0o700);
 
-    let account = admit(&s, &pass(1));
+    let account = project_account(&s.data(), "a");
 
     // A wrong pass: the fixed line, after the fixed delay.
     let mut wrong = Door::connect(&s);
@@ -372,9 +363,8 @@ fn a_pass_admitted_through_the_interface_opens_and_its_revocation_ends_a_session
         assert!(text.contains(want), "{tool}: {text}");
     }
 
-    // W12: another live pass of the account, sent in a message: refused,
-    // revoked in the ledger, and the account told at its next opening.
-    admit(&s, &pass(3));
+    // W12: another account's live pass, sent in a message: refused, and
+    // revoked in the ledger.
     let r = door.call(10, "go", json!({"exit": pass(3)}));
     assert_eq!(r["id"], 10, "{r}");
     assert!(
@@ -384,24 +374,17 @@ fn a_pass_admitted_through_the_interface_opens_and_its_revocation_ends_a_session
             .starts_with("That message held the beginning of a pass"),
         "{r}"
     );
+    // The session that sent it is still live (the review of #60).
+    assert_eq!(door.request(12, "ping")["result"], json!({}));
     let mut found = Door::connect(&s);
     found.send(&pass(3));
     assert_eq!(found.line(), REFUSED);
     drop(found);
-    let mut next = Door::connect(&s);
-    next.send(&pass(1));
-    let (told, _) = next.play(1, "wait", json!({"timeout": 0}));
-    assert!(
-        told.starts_with("server out: A pass of this account was found in the clear"),
-        "{told}"
-    );
-    drop(next);
 
-    // RFD 0008 I4: a revocation through the interface ends the live
-    // session at its next request.
-    revoke_pass(&s, &pass(1));
-    let r = door.request(4, "ping");
-    assert_eq!(r["id"], 4, "{r}");
+    // RFD 0008 I4: the session's own pass, sent in a message, is revoked,
+    // and the live session ends at once.
+    let r = door.call(11, "go", json!({"exit": pass(1)}));
+    assert_eq!(r["id"], 11, "{r}");
     assert!(
         r["error"]["message"]
             .as_str()
@@ -420,6 +403,23 @@ fn a_pass_admitted_through_the_interface_opens_and_its_revocation_ends_a_session
     assert!(server.wait_exit());
     assert!(!front_socket(&s).exists());
 
+    // New passes, by the pass file and a restart (RFD 0025 Z18): each
+    // account is told at its next opening that a pass of it was found in
+    // the clear (W12; G4).
+    declare(&s, &[("a", &pass(4)), ("b", &pass(5))]);
+    let mut server = start_front(&s, &path);
+    for p in [pass(4), pass(5)] {
+        let mut next = Door::connect(&s);
+        next.send(&p);
+        let (told, _) = next.play(1, "wait", json!({"timeout": 0}));
+        assert!(
+            told.starts_with("server out: A pass of this account was found in the clear"),
+            "{told}"
+        );
+    }
+    server.signal("TERM");
+    assert!(server.wait_exit());
+
     let log = fs::read_to_string(s.data().join("door.log")).unwrap();
     assert_eq!(
         fs::metadata(s.data().join("door.log"))
@@ -433,6 +433,8 @@ fn a_pass_admitted_through_the_interface_opens_and_its_revocation_ends_a_session
     assert!(log.contains("\"event\":\"ended\""), "{log}");
     assert!(log.contains("\"event\":\"failed\""), "{log}");
     assert!(log.contains("\"command\":\"go\""), "{log}");
+    // The porter's interface is off with K7 on (RFD 0022 Q4).
+    assert!(!s.data().join("porter").exists());
     // W21: no argument in the door's log (the server's own start-up lines
     // name the played character, as ever), and nothing it forbids in any log
     // the server writes.
@@ -441,9 +443,12 @@ fn a_pass_admitted_through_the_interface_opens_and_its_revocation_ends_a_session
         log,
         s.server_log(),
         fs::read_to_string(s.data().join("use.log")).unwrap_or_default(),
-        fs::read_to_string(s.data().join("porter/interface.log")).unwrap(),
     ] {
-        holds_none(&text, &[pass(1), pass(2), pass(3)], &["ddpass1"]);
+        holds_none(
+            &text,
+            &[pass(1), pass(2), pass(3), pass(4), pass(5)],
+            &["ddpass1"],
+        );
     }
 }
 
@@ -553,10 +558,9 @@ fn connect_with_a_pass_file_plays_through_the_front_door() {
     )
     .unwrap();
     let path = config_on(&s, &second);
-    snapshot_of(&s, "a", &[DID, DID_2], now() - 60);
+    declare(&s, &[("a", &pass(1)), ("b", &pass(20))]);
     let mut server = start_front(&s, &path);
-    let account = admit(&s, &pass(1));
-    admit_for(&s, DID_2, &pass(20));
+    let account = project_account(&s.data(), "a");
     let file = pass_file(&s, "agent.pass", &pass(1), 0o600);
     let stderr = s.root.join("connect.err");
     let mut c = Client::start_front(&s, &file, &stderr);
@@ -651,10 +655,13 @@ fn connect_with_a_pass_file_plays_through_the_front_door() {
     assert!(w.is_running());
     drop(w);
 
-    // RFD 0008 I4: a revocation through the interface ends the session at
-    // its next request, which connect answers with the door's words.
-    revoke_pass(&s, &pass(1));
-    let r = c.request("tools/call", json!({"name": "look", "arguments": {}}));
+    // RFD 0008 I4: the session's own pass, sent in a message, is revoked
+    // and ends the session at once, which connect answers with the door's
+    // words.
+    let r = c.request(
+        "tools/call",
+        json!({"name": "go", "arguments": {"exit": pass(1)}}),
+    );
     let message = refused(&r);
     assert!(message.starts_with("This session has ended"), "{r}");
     assert!(message.contains("does not present that pass again"), "{r}");
@@ -678,10 +685,217 @@ fn connect_with_a_pass_file_plays_through_the_front_door() {
     for text in [
         s.server_log(),
         fs::read_to_string(s.data().join("use.log")).unwrap_or_default(),
-        fs::read_to_string(s.data().join("porter/interface.log")).unwrap(),
         fs::read_to_string(&stderr).unwrap(),
         fs::read_to_string(s.root.join("wrong.err")).unwrap(),
     ] {
         holds_none(&text, &passes, &["ddpass1"]);
     }
+}
+
+// --- RFD 0022 S7.1: Q4 at the door, end to end -----------------------------------
+
+/// A local account with neither an `Account` nor a `Binding` record (RFD
+/// 0022, Ambiguity 6).
+const ORPHAN: &str = "acct-cccccccccccccccccccccccccccccccc";
+
+fn stop(mut server: Server) {
+    server.signal("TERM");
+    assert!(server.wait_exit());
+}
+
+/// The ledger's two copies, opened with no server running.
+fn open_ledger(s: &Scratch, second: &Second) -> ledger::Opened {
+    ledger::open(&s.data().join("ledger"), &second.0.join("ledger")).unwrap()
+}
+
+fn forged(account: &str, n: u32, expires: u64) -> Record {
+    Record::Pass {
+        account: account.to_string(),
+        hash_fn: PASS_HASH_FN.to_string(),
+        hash: pass_hash(&pass(n)),
+        terms: "1".to_string(),
+        expires,
+    }
+}
+
+/// RFD 0022 S7.1 and Q4 through the binary, on plain `serve` with K7 on:
+/// the fake DID's pass, written by `Enrolment::admit` as the porter would
+/// (O3), a local account's pass with no account record, and a chain-valid
+/// forged pass record of each within 24 hours, appended to both copies with
+/// the server down, are each refused byte for byte as an unknown pass,
+/// after the same delay, logged `failed` with the class `not-project` and
+/// no account. The project pass beside them opens.
+#[test]
+fn a_did_pass_and_a_local_one_are_refused_at_the_door_as_an_unknown_one() {
+    let Some(second) = second_device("front-q4") else {
+        return;
+    };
+    let s = Scratch::new("front-q4");
+    let path = config_on(&s, &second);
+    declare(&s, &[("a", &pass(1))]);
+    stop(start_front(&s, &path));
+
+    let at = now();
+    let opened = open_ledger(&s, &second);
+    let mut e = Enrolment::start(opened.ledger, &opened.entries, at).unwrap();
+    e.admit(at, DID, Some("1"), "1", &pass_hash(&pass(3)))
+        .unwrap();
+    let did_account = e.account(DID).unwrap().to_string();
+    drop(e);
+    let mut l = open_ledger(&s, &second).ledger;
+    l.append(
+        at,
+        vec![
+            forged(ORPHAN, 4, at + 3_600),
+            forged(&did_account, 5, at + 23 * 3_600),
+            forged(ORPHAN, 6, at + 23 * 3_600),
+        ],
+    )
+    .unwrap();
+    drop(l);
+
+    let server = start_front(&s, &path);
+    let mut took_all = Vec::new();
+    for n in [2, 3, 4, 5, 6, 2] {
+        let mut door = Door::connect(&s);
+        let started = Instant::now();
+        door.send(&pass(n));
+        assert_eq!(door.line(), REFUSED, "pass {n}");
+        let took = started.elapsed();
+        assert!(
+            took >= Duration::from_secs(1) && took < Duration::from_secs(3),
+            "pass {n} took {took:?}"
+        );
+        took_all.push(took);
+    }
+    let spread = took_all
+        .iter()
+        .max()
+        .unwrap()
+        .saturating_sub(*took_all.iter().min().unwrap());
+    assert!(spread < Duration::from_secs(1), "{took_all:?}");
+    let mut door = Door::connect(&s);
+    door.send(&pass(1));
+    assert_eq!(door.request(1, "ping")["result"], json!({}));
+    drop(door);
+    stop(server);
+
+    // Each was live in the ledger: nothing revoked them.
+    let revoked: Vec<String> = ledger_records(&s.data())
+        .into_iter()
+        .filter_map(|r| match r {
+            Record::Revocation { hash, .. } => Some(hash),
+            _ => None,
+        })
+        .collect();
+    for n in 3..=6 {
+        assert!(!revoked.contains(&pass_hash(&pass(n))), "pass {n}");
+    }
+    let log = fs::read_to_string(s.data().join("door.log")).unwrap();
+    let classes: Vec<String> = log
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .filter(|r| r["event"] == "failed")
+        .map(|r| r["class"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(
+        classes,
+        [
+            "unknown",
+            "not-project",
+            "not-project",
+            "not-project",
+            "not-project",
+            "unknown"
+        ]
+    );
+    assert_eq!(log.matches("\"event\":\"opened\"").count(), 1, "{log}");
+    for account in [did_account.as_str(), ORPHAN] {
+        assert!(!log.contains(account), "{account} in:\n{log}");
+    }
+    for text in [log, s.server_log()] {
+        holds_none(&text, &(2..=6).map(pass).collect::<Vec<_>>(), &["ddpass1"]);
+    }
+}
+
+/// RFD 0022 S7.1: an in-flight `wait` ended by K7's restart. With K7 on, a
+/// project session waits 120 seconds; the stop ends it with the server's
+/// words within the drain; the restart without `[project_accounts]` and
+/// `[mcp]` revokes its pass, leaves no front door, and binds the
+/// milestone's door, which answers `look`.
+#[test]
+fn k7_s_restart_ends_a_wait_in_flight_and_revokes_its_pass() {
+    let Some(second) = second_device("front-k7-wait") else {
+        return;
+    };
+    let s = Scratch::new("front-k7-wait");
+    let path = config_on(&s, &second);
+    declare(&s, &[("a", &pass(1)), ("b", &pass(2))]);
+    let server = start_front(&s, &path);
+    let mut door = Door::connect(&s);
+    door.send(&pass(1));
+    let (_, outcome) = door.play(1, "wait", json!({"timeout": 0}));
+    assert_eq!(outcome, "done");
+    door.send(
+        &json!({"jsonrpc":"2.0","id":2,"method":"tools/call",
+            "params":{"name":"wait","arguments":{"timeout":120}}})
+        .to_string(),
+    );
+    std::thread::sleep(Duration::from_millis(300));
+    let started = Instant::now();
+    server.signal("TERM");
+    let r: Value = serde_json::from_str(&door.line()).unwrap();
+    // `serve`'s drain is five seconds (`crate::serve::DRAIN`).
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert_eq!(r["id"], 2, "{r}");
+    assert!(
+        r["error"]["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("The server is stopping, so this session has ended."),
+        "{r}"
+    );
+    assert!(door.closed());
+    stop(server);
+    assert!(!front_socket(&s).exists());
+
+    // The way back: neither K7's setting nor the door.
+    let back = config(
+        &s,
+        &format!(
+            "[ledger]\nsecond = \"{}\"\n\n[porter]\nterms = \"1\"\n",
+            second.0.join("ledger").display()
+        ),
+    );
+    let server = Server::start_with(&s, &back);
+    let mut c = Client::start(&s);
+    assert!(c.look().contains("First Room"));
+    drop(c);
+    assert!(!front_socket(&s).exists());
+    let revoked: Vec<String> = ledger_records(&s.data())
+        .into_iter()
+        .filter_map(|r| match r {
+            Record::Revocation { hash, .. } => Some(hash),
+            _ => None,
+        })
+        .collect();
+    for p in [pass(1), pass(2)] {
+        assert!(revoked.contains(&pass_hash(&p)), "not revoked");
+    }
+    stop(server);
+}
+
+// --- RFD 0022 S7.1: second-device tests fail, not skip, in CI ----------------------
+
+/// `common::second_device` panics in CI when there is no second device, so
+/// a test that could not run there fails (the unit tests' twin is
+/// `crate::test_support`).
+#[test]
+#[should_panic(expected = "no directory on a second device in CI")]
+fn in_ci_a_missing_second_device_fails_the_test() {
+    let _ = second_device_with("front-ci", |key| match key {
+        "CI" => Some("1".into()),
+        "DD_TEST_SECOND_DEVICE" => Some(std::env::temp_dir().into_os_string()),
+        _ => None,
+    });
 }
