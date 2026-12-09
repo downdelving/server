@@ -368,8 +368,20 @@ impl Drop for Client {
 /// as GitHub's runners set it) it panics instead, so that a skipped test is
 /// never taken for a passing one.
 pub fn second_device(tag: &str) -> Option<Second> {
+    second_device_with(tag, |key| std::env::var_os(key))
+}
+
+/// [`second_device`], reading the environment through `env`, so that a
+/// test can give it `CI` without setting the process's environment. The
+/// one other place a test may say it skipped for want of a second device
+/// is `src/test_support.rs`, its unit tests' twin (a test there holds
+/// that).
+pub fn second_device_with(
+    tag: &str,
+    env: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> Option<Second> {
     let found = || -> Option<PathBuf> {
-        let base = std::env::var_os("DD_TEST_SECOND_DEVICE")
+        let base = env("DD_TEST_SECOND_DEVICE")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("/dev/shm"));
         let here = fs::metadata(std::env::temp_dir()).ok()?.dev();
@@ -385,7 +397,7 @@ pub fn second_device(tag: &str) -> Option<Second> {
         Some(dir) => Some(Second(dir)),
         None => {
             assert!(
-                std::env::var_os("CI").is_none(),
+                env("CI").is_none(),
                 "no directory on a second device in CI; this test must run there"
             );
             eprintln!(

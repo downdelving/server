@@ -19,6 +19,13 @@
 //! `interface/tests.rs`. Every pass is fake; no porter runs. Tests that
 //! open the ledger need a second device (`common::second_device`): skipped
 //! where there is none, and failing in CI if there is none there.
+//!
+//! *Q4 at the door* (RFD 0022 S7.1). A fake DID's account and its pass,
+//! written into the throwaway ledger as the porter would after a sign-in,
+//! with no porter (the owner's O3 answer), a local account's pass with no
+//! account record, and chain-valid forged pass records of each, are all
+//! live in the ledger and all refused at the door as an unknown pass is.
+//! And K7's restart, the way back, ends a `wait` in flight.
 
 mod common;
 
@@ -31,16 +38,18 @@ use std::process::Command;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use common::{
-    Client, Scratch, Second, Server, bin, declare_passes, project_account, second_device,
-    wait_exit, wait_for,
+    Client, Scratch, Second, Server, bin, declare_passes, ledger_records, project_account,
+    second_device, second_device_with, wait_exit, wait_for,
 };
+use downdelving_store::enrolment::Enrolment;
+use downdelving_store::ledger::{self, PASS_HASH_FN, Record};
 use downdelving_store::passes::pass_hash;
 use serde_json::{Value, json};
 
 const DID: &str = "did:plc:abcdefghijklmnopqrstuvwx";
 
 /// What every failed pass line is answered with (`crate::front::REFUSED`).
-const REFUSED: &str = "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32001,\"message\":\"That was not a live pass, and nothing was done. Send a live pass alone on the first line; a new pass comes only from a new sign-in.\"}}\n";
+const REFUSED: &str = "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32001,\"message\":\"That was not a live pass, and nothing was done. Send a live pass alone on the first line; a new pass comes only from whoever issued this one.\"}}\n";
 
 /// Y4's whole base set, as a deployment's policy would state it.
 const POLICY: &str = "commands play look go attach detach wait
@@ -681,4 +690,212 @@ fn connect_with_a_pass_file_plays_through_the_front_door() {
     ] {
         holds_none(&text, &passes, &["ddpass1"]);
     }
+}
+
+// --- RFD 0022 S7.1: Q4 at the door, end to end -----------------------------------
+
+/// A local account with neither an `Account` nor a `Binding` record (RFD
+/// 0022, Ambiguity 6).
+const ORPHAN: &str = "acct-cccccccccccccccccccccccccccccccc";
+
+fn stop(mut server: Server) {
+    server.signal("TERM");
+    assert!(server.wait_exit());
+}
+
+/// The ledger's two copies, opened with no server running.
+fn open_ledger(s: &Scratch, second: &Second) -> ledger::Opened {
+    ledger::open(&s.data().join("ledger"), &second.0.join("ledger")).unwrap()
+}
+
+fn forged(account: &str, n: u32, expires: u64) -> Record {
+    Record::Pass {
+        account: account.to_string(),
+        hash_fn: PASS_HASH_FN.to_string(),
+        hash: pass_hash(&pass(n)),
+        terms: "1".to_string(),
+        expires,
+    }
+}
+
+/// RFD 0022 S7.1 and Q4 through the binary, on plain `serve` with K7 on:
+/// the fake DID's pass, written by `Enrolment::admit` as the porter would
+/// (O3), a local account's pass with no account record, and a chain-valid
+/// forged pass record of each within 24 hours, appended to both copies with
+/// the server down, are each refused byte for byte as an unknown pass,
+/// after the same delay, logged `failed` with the class `not-project` and
+/// no account. The project pass beside them opens.
+#[test]
+fn a_did_pass_and_a_local_one_are_refused_at_the_door_as_an_unknown_one() {
+    let Some(second) = second_device("front-q4") else {
+        return;
+    };
+    let s = Scratch::new("front-q4");
+    let path = config_on(&s, &second);
+    declare(&s, &[("a", &pass(1))]);
+    stop(start_front(&s, &path));
+
+    let at = now();
+    let opened = open_ledger(&s, &second);
+    let mut e = Enrolment::start(opened.ledger, &opened.entries, at).unwrap();
+    e.admit(at, DID, Some("1"), "1", &pass_hash(&pass(3)))
+        .unwrap();
+    let did_account = e.account(DID).unwrap().to_string();
+    drop(e);
+    let mut l = open_ledger(&s, &second).ledger;
+    l.append(
+        at,
+        vec![
+            forged(ORPHAN, 4, at + 3_600),
+            forged(&did_account, 5, at + 23 * 3_600),
+            forged(ORPHAN, 6, at + 23 * 3_600),
+        ],
+    )
+    .unwrap();
+    drop(l);
+
+    let server = start_front(&s, &path);
+    let mut took_all = Vec::new();
+    for n in [2, 3, 4, 5, 6, 2] {
+        let mut door = Door::connect(&s);
+        let started = Instant::now();
+        door.send(&pass(n));
+        assert_eq!(door.line(), REFUSED, "pass {n}");
+        let took = started.elapsed();
+        assert!(
+            took >= Duration::from_secs(1) && took < Duration::from_secs(3),
+            "pass {n} took {took:?}"
+        );
+        took_all.push(took);
+    }
+    let spread = took_all
+        .iter()
+        .max()
+        .unwrap()
+        .saturating_sub(*took_all.iter().min().unwrap());
+    assert!(spread < Duration::from_secs(1), "{took_all:?}");
+    let mut door = Door::connect(&s);
+    door.send(&pass(1));
+    assert_eq!(door.request(1, "ping")["result"], json!({}));
+    drop(door);
+    stop(server);
+
+    // Each was live in the ledger: nothing revoked them.
+    let revoked: Vec<String> = ledger_records(&s.data())
+        .into_iter()
+        .filter_map(|r| match r {
+            Record::Revocation { hash, .. } => Some(hash),
+            _ => None,
+        })
+        .collect();
+    for n in 3..=6 {
+        assert!(!revoked.contains(&pass_hash(&pass(n))), "pass {n}");
+    }
+    let log = fs::read_to_string(s.data().join("door.log")).unwrap();
+    let classes: Vec<String> = log
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .filter(|r| r["event"] == "failed")
+        .map(|r| r["class"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(
+        classes,
+        [
+            "unknown",
+            "not-project",
+            "not-project",
+            "not-project",
+            "not-project",
+            "unknown"
+        ]
+    );
+    assert_eq!(log.matches("\"event\":\"opened\"").count(), 1, "{log}");
+    for account in [did_account.as_str(), ORPHAN] {
+        assert!(!log.contains(account), "{account} in:\n{log}");
+    }
+    for text in [log, s.server_log()] {
+        holds_none(&text, &(2..=6).map(pass).collect::<Vec<_>>(), &["ddpass1"]);
+    }
+}
+
+/// RFD 0022 S7.1: an in-flight `wait` ended by K7's restart. With K7 on, a
+/// project session waits 120 seconds; the stop ends it with the server's
+/// words within the drain; the restart without `[project_accounts]` and
+/// `[mcp]` revokes its pass, leaves no front door, and binds the
+/// milestone's door, which answers `look`.
+#[test]
+fn k7_s_restart_ends_a_wait_in_flight_and_revokes_its_pass() {
+    let Some(second) = second_device("front-k7-wait") else {
+        return;
+    };
+    let s = Scratch::new("front-k7-wait");
+    let path = config_on(&s, &second);
+    declare(&s, &[("a", &pass(1)), ("b", &pass(2))]);
+    let server = start_front(&s, &path);
+    let mut door = Door::connect(&s);
+    door.send(&pass(1));
+    let (_, outcome) = door.play(1, "wait", json!({"timeout": 0}));
+    assert_eq!(outcome, "done");
+    door.send(
+        &json!({"jsonrpc":"2.0","id":2,"method":"tools/call",
+            "params":{"name":"wait","arguments":{"timeout":120}}})
+        .to_string(),
+    );
+    std::thread::sleep(Duration::from_millis(300));
+    let started = Instant::now();
+    server.signal("TERM");
+    let r: Value = serde_json::from_str(&door.line()).unwrap();
+    // `serve`'s drain is five seconds (`crate::serve::DRAIN`).
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert_eq!(r["id"], 2, "{r}");
+    assert!(
+        r["error"]["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("The server is stopping, so this session has ended."),
+        "{r}"
+    );
+    assert!(door.closed());
+    stop(server);
+    assert!(!front_socket(&s).exists());
+
+    // The way back: neither K7's setting nor the door.
+    let back = config(
+        &s,
+        &format!(
+            "[ledger]\nsecond = \"{}\"\n\n[porter]\nterms = \"1\"\n",
+            second.0.join("ledger").display()
+        ),
+    );
+    let server = Server::start_with(&s, &back);
+    let mut c = Client::start(&s);
+    assert!(c.look().contains("First Room"));
+    drop(c);
+    assert!(!front_socket(&s).exists());
+    let revoked: Vec<String> = ledger_records(&s.data())
+        .into_iter()
+        .filter_map(|r| match r {
+            Record::Revocation { hash, .. } => Some(hash),
+            _ => None,
+        })
+        .collect();
+    for p in [pass(1), pass(2)] {
+        assert!(revoked.contains(&pass_hash(&p)), "not revoked");
+    }
+    stop(server);
+}
+
+// --- RFD 0022 S7.1: second-device tests fail, not skip, in CI ----------------------
+
+/// `common::second_device` panics in CI when there is no second device, so
+/// a test that could not run there fails (the unit tests' twin is
+/// `crate::test_support`).
+#[test]
+#[should_panic(expected = "no directory on a second device in CI")]
+fn in_ci_a_missing_second_device_fails_the_test() {
+    let _ = second_device_with("front-ci", |key| match key {
+        "CI" => Some("1".into()),
+        "DD_TEST_SECOND_DEVICE" => Some(std::env::temp_dir().into_os_string()),
+        _ => None,
+    });
 }

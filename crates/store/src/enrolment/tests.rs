@@ -1099,18 +1099,18 @@ fn a_declared_pass_is_issued_once_with_the_account_s_terms() {
 
 #[test]
 fn the_expiry_is_capped_by_the_server_s_clock() {
-    // U3 step 2, ruling 5: refused more than a day and the skew ahead
-    // (the controller's ruling on #60), refused at or before now, and
-    // capped at the earlier of `not_after` and a day on, with no skew.
+    // U3 step 2, ruling 5: on a test instance, refused more than a day
+    // ahead, with no skew (RFD 0023 U3.2's "more than 24 hours off"; the
+    // controller's ruling after #60 merged), refused at or before now, and
+    // capped at the earlier of `not_after` and a day on.
     for (not_after, expires) in [
         (NOW + LIFE, Some(NOW + LIFE)),
         (NOW + LIFE - 1, Some(NOW + LIFE - 1)),
         (NOW + 3_600, Some(NOW + 3_600)),
         (NOW + 1, Some(NOW + 1)),
-        (NOW + LIFE + 1, Some(NOW + LIFE)),
-        (NOW + LIFE + SKEW, Some(NOW + LIFE)),
-        (NOW + LIFE + SKEW + 1, None),
-        (NOW + LIFE + SKEW + 120, None),
+        (NOW + LIFE + 1, None),
+        (NOW + LIFE + 120, None),
+        (NOW + LIFE + SKEW, None),
         (u64::MAX, None),
         (NOW, None),
         (NOW - 1, None),
@@ -1142,6 +1142,7 @@ fn the_expiry_is_capped_by_the_server_s_clock() {
                     ProjectPassError::TooLong {
                         label: "a".into(),
                         lifetime: LIFE,
+                        skew: 0,
                     }
                 } else {
                     ProjectPassError::Expired { label: "a".into() }
@@ -1196,10 +1197,11 @@ fn each_refusal_writes_nothing_even_for_good_declarations() {
             ProjectPassError::Expired { label: "b".into() },
         ),
         (
-            vec![good.clone(), declare("b", 2, &g, NOW + 2 + LIFE + SKEW + 1)],
+            vec![good.clone(), declare("b", 2, &g, NOW + 2 + LIFE + 1)],
             ProjectPassError::TooLong {
                 label: "b".into(),
                 lifetime: LIFE,
+                skew: 0,
             },
         ),
         (
@@ -1665,6 +1667,7 @@ fn a_clock_stepped_back_after_issue_keeps_the_start_shut() {
         ProjectPassError::TooLong {
             label: "a".into(),
             lifetime: LIFE,
+            skew: 0,
         }
     );
     assert!(err.to_string().contains("this server's clock"), "{err}");
@@ -2023,6 +2026,7 @@ fn a_served_world_s_pass_is_issued_within_the_configured_lifetime() {
         ProjectPassError::TooLong {
             label: "a".into(),
             lifetime: LIFE,
+            skew: SKEW,
         }
     );
     assert!(err.to_string().contains("24 hours"), "{err}");
@@ -2158,10 +2162,12 @@ fn the_new_errors_show_no_hash_or_genesis() {
         ProjectPassError::TooLong {
             label: "a".into(),
             lifetime: CEILING,
+            skew: SKEW,
         },
         ProjectPassError::TooLong {
             label: "a".into(),
             lifetime: 90,
+            skew: 0,
         },
     ];
     for err in errors {
@@ -2439,56 +2445,83 @@ fn a_label_for_no_project_account_is_not_said_to_be_a_test_instance_s() {
 }
 
 #[test]
-fn a_declared_not_after_may_run_the_skew_past_the_lifetime_and_no_more() {
-    // The controller's ruling on #60: the declaration's cap at start gets
-    // the skew too, on a served world and a test instance alike. The pass
-    // issued is still capped at the lifetime, with no skew.
-    for (tag, lifetime, is_served) in [
-        ("decl-skew-served", LIFE, true),
-        ("decl-skew-served-week", CEILING, true),
-        ("decl-skew-marked", LIFE, false),
+fn a_served_world_s_declared_not_after_may_run_the_skew_past_the_lifetime_and_no_more() {
+    // The controller's ruling on #60: on a served world the declaration's
+    // cap at start gets the skew. The pass issued is still capped at the
+    // lifetime, with no skew.
+    for (tag, lifetime) in [
+        ("decl-skew-served", LIFE),
+        ("decl-skew-served-week", CEILING),
     ] {
         for (not_after, ok) in [
             (NOW + lifetime + SKEW, true),
             (NOW + lifetime + SKEW + 1, false),
         ] {
             let d = dir(&format!("{tag}-{ok}"));
-            let decl = if is_served {
-                served(&d);
-                declare_served("a", 1, not_after)
-            } else {
-                let (g, _, _) = marked(&d);
-                declare("a", 1, &g, not_after)
-            };
+            served(&d);
+            let decl = declare_served("a", 1, not_after);
             assert_eq!(
-                check_declared_time(NOW, &decl, lifetime).is_ok(),
+                check_declared_time(NOW, &decl, lifetime, SKEW).is_ok(),
                 ok,
                 "{tag}"
             );
-            let mut e = d.start();
-            let before = bytes(&d);
-            let got = e.settle_project_passes(NOW, std::slice::from_ref(&decl), lifetime);
-            if ok {
-                got.unwrap();
-                let entries = d.entries();
-                let Record::Pass { expires, .. } = &entries.last().unwrap().records[0] else {
-                    panic!("no pass issued: {tag}");
-                };
-                assert_eq!(*expires, NOW + lifetime, "{tag}");
-            } else {
-                let err = got.unwrap_err();
-                assert_eq!(
-                    err,
-                    ProjectPassError::TooLong {
-                        label: "a".into(),
-                        lifetime,
-                    },
-                    "{tag}"
-                );
-                assert!(err.to_string().contains("five minutes"), "{err}");
-                assert_eq!(bytes(&d), before, "{tag}");
-            }
+            settles_or_refuses(&d, &decl, lifetime, ok, SKEW, tag);
         }
+    }
+}
+
+#[test]
+fn a_test_instance_s_declared_not_after_has_no_skew() {
+    // The controller's ruling after #60 merged: RFD 0023 U3.2 refuses a
+    // `not_after` "more than 24 hours off", so on a test instance (a marked
+    // ledger) 24 hours is taken and 24 hours and a second is refused, by
+    // `check_project_passes` and `settle_project_passes` alike.
+    for (not_after, ok) in [(NOW + LIFE, true), (NOW + LIFE + 1, false)] {
+        let d = dir(&format!("decl-strict-marked-{ok}"));
+        let (g, _, _) = marked(&d);
+        let decl = declare("a", 1, &g, not_after);
+        assert_eq!(
+            check_declared_time(NOW, &decl, LIFE, 0).is_ok(),
+            ok,
+            "{not_after}"
+        );
+        let e = d.start();
+        assert_eq!(
+            e.check_project_passes(NOW, std::slice::from_ref(&decl), &[], LIFE)
+                .is_ok(),
+            ok
+        );
+        drop(e);
+        settles_or_refuses(&d, &decl, LIFE, ok, 0, "marked");
+    }
+}
+
+/// Settles `decl` at `NOW`: issued at exactly `NOW + lifetime` if `ok`,
+/// else refused as too long, with `skew`, writing nothing.
+fn settles_or_refuses(d: &Dir, decl: &DeclaredPass, lifetime: u64, ok: bool, skew: u64, tag: &str) {
+    let mut e = d.start();
+    let before = bytes(d);
+    let got = e.settle_project_passes(NOW, std::slice::from_ref(decl), lifetime);
+    if ok {
+        got.unwrap();
+        let entries = d.entries();
+        let Record::Pass { expires, .. } = &entries.last().unwrap().records[0] else {
+            panic!("no pass issued: {tag}");
+        };
+        assert_eq!(*expires, NOW + lifetime, "{tag}");
+    } else {
+        let err = got.unwrap_err();
+        assert_eq!(
+            err,
+            ProjectPassError::TooLong {
+                label: "a".into(),
+                lifetime,
+                skew,
+            },
+            "{tag}"
+        );
+        assert_eq!(err.to_string().contains("five minutes"), skew > 0, "{err}");
+        assert_eq!(bytes(d), before, "{tag}");
     }
 }
 
@@ -2497,8 +2530,10 @@ fn a_restart_with_the_clock_ten_seconds_behind_keeps_a_full_lifetime_pass() {
     // The #59 reviewer's case, at the pass file: a pass declared and
     // issued at its full lifetime at NOW, and the next start's clock ten
     // seconds behind. Its `not_after` is now the lifetime and ten seconds
-    // ahead, within the skew: the start checks, settles nothing new and
-    // keeps the pass live. On a served world and a test instance.
+    // ahead. On a served world that is within the skew: the start checks,
+    // settles nothing new and keeps the pass live. On a test instance there
+    // is no skew (RFD 0023 U3.2), so the start is refused, writing nothing,
+    // as before #60: the cost the controller's ruling accepts.
     let behind = NOW - 10;
     for (tag, is_served) in [("behind-served", true), ("behind-marked", false)] {
         let d = dir(tag);
@@ -2515,12 +2550,18 @@ fn a_restart_with_the_clock_ten_seconds_behind_keeps_a_full_lifetime_pass() {
         drop(e);
         let entries = d.entries().len();
         let mut e = d.start_at(behind);
-        e.check_project_passes(behind, std::slice::from_ref(&decl), &[], LIFE)
-            .unwrap();
-        let settled = e
-            .settle_project_passes(behind, std::slice::from_ref(&decl), LIFE)
-            .unwrap();
-        assert_eq!(settled, Settled::default(), "{tag}");
+        let checked = e.check_project_passes(behind, std::slice::from_ref(&decl), &[], LIFE);
+        let settled = e.settle_project_passes(behind, std::slice::from_ref(&decl), LIFE);
+        if is_served {
+            checked.unwrap();
+            assert_eq!(settled.unwrap(), Settled::default(), "{tag}");
+        } else {
+            assert!(
+                matches!(checked, Err(ProjectPassError::TooLong { skew: 0, .. })),
+                "{checked:?}"
+            );
+            assert!(settled.is_err(), "{tag}");
+        }
         assert_eq!(d.entries().len(), entries, "{tag}");
         assert!(live_account(&e, 1, behind).is_some(), "{tag}");
     }

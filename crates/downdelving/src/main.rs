@@ -29,6 +29,8 @@ mod mcp;
 mod project_passes;
 mod serve;
 mod test_instance;
+#[cfg(test)]
+mod test_support;
 mod uselog;
 
 use std::path::PathBuf;
