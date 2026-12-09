@@ -136,10 +136,11 @@ PASS_DIR = "pass"
 LEDGER = "ledger"
 OWN_FILE = "test-instance.toml"
 DOOR_SOCKET = os.path.join("door", "world.sock")
+FRONT_SOCKET = os.path.join("mcp", "mcp.sock")
 # Every socket a server may listen on in its data directory: the
 # milestone's door, the front door, and the porter's interface (which a
 # test instance refuses, J5).
-SOCKETS = (DOOR_SOCKET, os.path.join("mcp", "mcp.sock"), os.path.join("porter", "porter.sock"))
+SOCKETS = (DOOR_SOCKET, FRONT_SOCKET, os.path.join("porter", "porter.sock"))
 PASS_PREFIX = b"ddpass1_"
 TEST_INSTANCE_MARK = "project-sessions"
 # The chain's start, as the ledger's `GENESIS` constant.
@@ -497,11 +498,18 @@ def write_own_file(inst, accounts, passes):
 
 def run_phase(args, inst, phase):
     """Runs `serve --test-instance` on the instance until its door is
-    bound, then stops it with SIGTERM. Its standard error is this script's;
+    bound, then stops it with SIGTERM. The door is the MCP front door's
+    socket when the profile turns it on, as the reviewed profile does
+    (`deploy/scratch-agent.toml`), and the milestone's otherwise: one run
+    binds one of them (RFD 0012 W2). Its standard error is this script's;
     it names no pass or hash (J3)."""
-    sock = os.path.join(inst.data, DOOR_SOCKET)
-    before = lstat_or_none(sock)
-    before = before and (before.st_dev, before.st_ino, before.st_mtime_ns)
+
+    def seen(path):
+        st = lstat_or_none(path)
+        return st and (st.st_dev, st.st_ino, st.st_mtime_ns)
+
+    doors = [os.path.join(inst.data, d) for d in (DOOR_SOCKET, FRONT_SOCKET)]
+    before = {d: seen(d) for d in doors}
     cmd = [
         args.server, "serve",
         "--world", os.path.abspath(args.world),
@@ -516,10 +524,14 @@ def run_phase(args, inst, phase):
             code = child.poll()
             if code is not None:
                 raise Refused(f"phase {phase}: the server refused to start (exit {code}); see above")
-            st = lstat_or_none(sock)
-            if st and stat.S_ISSOCK(st.st_mode) and (st.st_dev, st.st_ino, st.st_mtime_ns) != before:
-                if door_answers(sock):
-                    break
+            if any(
+                (st := lstat_or_none(d))
+                and stat.S_ISSOCK(st.st_mode)
+                and seen(d) != before[d]
+                and door_answers(d)
+                for d in doors
+            ):
+                break
             if time.monotonic() > deadline:
                 raise Refused(f"phase {phase}: the server did not bind its door in {START_TIMEOUT}s")
             time.sleep(0.05)
@@ -599,6 +611,10 @@ def create(args):
     print(
         f"  serve it with: {args.server} serve --world {os.path.abspath(args.world)} "
         f"--data {inst.data} --config {os.path.abspath(args.profile)} --test-instance"
+    )
+    print(
+        f"  a session's harness connects with: {args.server} connect --data {inst.data} "
+        f"--pass-file {os.path.join(inst.pass_dir, '<label>.pass')} (U5)"
     )
     return 0
 

@@ -4,8 +4,10 @@
 //! This is RFD 0011 Z1's "configuration read at start, which states what the
 //! server is": settings, and no operation on live state or records. The file
 //! a deployment uses belongs to `server`'s reviewed deployment files (RFD
-//! 0008 I18); none exists yet, and the first one's path is added to
-//! `.github/CODEOWNERS` in the pull request that adds it. Without
+//! 0008 I18), under `deploy/`, which `.github/CODEOWNERS` gives to his
+//! review. The one there is the scratch-instance profile,
+//! `deploy/scratch-agent.toml` (RFD 0023 U8). A relative path in the file
+//! is taken from the file's own directory ([`read`]). Without
 //! `--config`, every setting here is off, and the server is what it was at
 //! the milestone.
 //!
@@ -432,10 +434,26 @@ fn read_test_instance_owned_by(path: &Path, owner: u32) -> Result<Option<TestIns
 }
 
 /// Reads and parses the configuration file at `path`.
+///
+/// A relative path in it (`ledger.second`, `policy.file`) is taken from the
+/// configuration file's own directory, not from wherever the server was
+/// started: the reviewed scratch-instance profile names its policy beside
+/// it (`deploy/scratch-agent.toml`, RFD 0023 U8), and so reads the same
+/// file whichever checkout or directory it is served from.
 pub fn read(path: &Path) -> Result<Config, String> {
     let text = std::fs::read_to_string(path)
         .map_err(|e| format!("cannot read the configuration {}: {e}", path.display()))?;
-    parse(&text).map_err(|e| format!("configuration {}: {e}", path.display()))
+    let mut config = parse(&text).map_err(|e| format!("configuration {}: {e}", path.display()))?;
+    let here = path.parent().unwrap_or(Path::new(""));
+    for p in [&mut config.ledger_second, &mut config.policy]
+        .into_iter()
+        .flatten()
+    {
+        if p.is_relative() {
+            *p = here.join(&*p);
+        }
+    }
+    Ok(config)
 }
 
 #[cfg(test)]
@@ -784,6 +802,93 @@ mod tests {
         // Too large to be one.
         std::fs::write(&path, " ".repeat(70_000) + &text).unwrap();
         assert!(read_test_instance(&path).unwrap_err().contains("large"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // --- RFD 0023 U8: the reviewed scratch-instance profile ----------------
+
+    fn deploy() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deploy")
+    }
+
+    /// U8, 0012 W2, 0019 M11: the profile turns the front door on and
+    /// nothing else; the porter's interface is off; the ledger's second
+    /// copies' root is his answer to O3; the terms version is set; and its
+    /// policy resolves to the file beside it in the repository, whichever
+    /// directory the server starts in.
+    #[test]
+    fn the_profile_turns_on_the_front_door_and_nothing_else() {
+        let path = deploy().join("scratch-agent.toml");
+        let text = std::fs::read_to_string(&path).unwrap();
+        let config = read(&path).unwrap();
+        assert_eq!(config.mcp, Some(Mcp { terms: "1".into() }));
+        assert_eq!(config.porter, None);
+        assert_eq!(config.terms.as_deref(), Some("1"));
+        assert_eq!(
+            config.ledger_second,
+            Some(PathBuf::from("/Volumes/dd-agent-ledger"))
+        );
+        let policy = config.policy.unwrap();
+        assert_eq!(policy, deploy().join("scratch-agent.policy"));
+        assert!(policy.is_file());
+        // Exactly these tables and keys: no `interface` (off by its
+        // absence), no `[test_instance]` (the instance's own), no allowlist.
+        let t: Table = text.parse().unwrap();
+        let mut keys: Vec<String> = t
+            .iter()
+            .flat_map(|(k, v)| {
+                v.as_table()
+                    .unwrap()
+                    .keys()
+                    .map(move |inner| format!("{k}.{inner}"))
+            })
+            .collect();
+        keys.sort();
+        assert_eq!(
+            keys,
+            ["ledger.second", "mcp.door", "policy.file", "porter.terms"]
+        );
+    }
+
+    /// U6: the profile's policy grants the base set's two `play` lines and
+    /// nothing more, the reviewed fixture's content.
+    #[test]
+    fn the_profile_s_policy_is_the_base_set_s_play_lines() {
+        use downdelving_core::policy::Policy;
+        let policy = Policy::load(&deploy().join("scratch-agent.policy")).unwrap();
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../core/tests/fixture/policy");
+        assert_eq!(policy, Policy::load(&fixture).unwrap());
+        assert_eq!(
+            policy,
+            Policy::parse(
+                "commands play look go attach detach wait\n\
+                 base play character own\n\
+                 base play character free\n"
+            )
+            .unwrap()
+        );
+    }
+
+    #[test]
+    fn a_relative_path_is_taken_from_the_configuration_s_directory() {
+        let dir = std::env::temp_dir().join(format!("dd-config-rel-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        let path = dir.join("sub/c.toml");
+        std::fs::write(
+            &path,
+            "[ledger]\nsecond = \"../second\"\n[policy]\nfile = \"p\"\n",
+        )
+        .unwrap();
+        let config = read(&path).unwrap();
+        assert_eq!(config.ledger_second, Some(dir.join("sub/../second")));
+        assert_eq!(config.policy, Some(dir.join("sub/p")));
+        // An absolute path is kept as it is.
+        std::fs::write(&path, "[policy]\nfile = \"/p/policy\"\n").unwrap();
+        assert_eq!(
+            read(&path).unwrap().policy,
+            Some(PathBuf::from("/p/policy"))
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1,0 +1,68 @@
+# The scratch-instance profile (RFD 0023 U8): the reviewed configuration
+# that `serve --test-instance` reads for a scratch test instance that agent
+# sessions play through the MCP front door. A deployment file (RFD 0008
+# I18; RFD 0017 T6): `.github/CODEOWNERS` sends every change to it, and to
+# anything else under deploy/, to his review.
+#
+# How it is used. `scripts/project-pass create --profile <this file>` makes
+# an instance and hands this file to `serve --config` as it is; nothing
+# copies or rewrites it. Everything an instance owns (its project accounts
+# by label, and each pass's hash, genesis and `not_after`) is in the
+# instance's own file, `<instance>/data/test-instance.toml`, which the
+# script writes and which may set nothing this file sets (controller's
+# ruling 2). This file holds no `[test_instance]`, and the server refuses
+# one here.
+#
+# What it turns on: the MCP front door, and nothing else. The porter's
+# interface stays off (RFD 0012 W2; RFD 0019 M11; RFD 0023 J5), and on a
+# test instance the server refuses it even if this file turned it on. No
+# allowlist is configured, and none may be placed in the data directory
+# (J5). A relative path here is taken from this file's own directory
+# (`crate::config::read`).
+#
+# Plain `serve` never serves an instance made with this file: it refuses
+# a marked ledger, a marked store and a declared account (U2, J1).
+
+[ledger]
+# The root of every scratch instance's ledger second copy (RFD 0006 P32;
+# RFD 0019 M17). Under `--test-instance` this is a directory, not a file:
+# each instance's copy is `<root>/<instance id>/ledger`, in a directory of
+# its own that the server makes at first start, and `project-pass delete`
+# removes that directory and nothing else here (ruling 9). It must be on a
+# device other than the data directory's, or the server stays shut.
+#
+# This path is his answer to RFD 0023's O3: on Lefford, in a separate disk
+# image used only for agent test worlds. He mounts the share when a test
+# runs; the session makes and attaches that image and touches nothing else
+# on the share (U8). With the image not attached the path does not exist,
+# and the server refuses to start. Tests use a copy of this file with only
+# this line changed, to a scratch RAM disk or /dev/shm.
+second = "/Volumes/dd-agent-ledger"
+
+[porter]
+# The terms version in force (RFD 0019 M13; RFD 0008 I10), as AGENTS.md
+# names it. Project accounts are created with it, and accept it by
+# AGENTS.md's practice (U1; I9). A start under another version is refused:
+# a new terms version takes a new instance (ruling 12). The door reads it
+# from here, the porter's table, though the porter's interface is off.
+#
+# No `interface` key: the interface is off by its absence (M11). Do not
+# add it. On a test instance it is refused (U2, J5).
+terms = "1"
+
+[mcp]
+# The MCP front door (RFD 0012 W2, W5): its socket is
+# `<data>/mcp/mcp.sock`, which `connect --pass-file` dials (U5). With it
+# on, the milestone's door is not bound. On a scratch instance it accepts
+# the project passes declared in the instance's own file, which RFD 0023's
+# change to RFD 0008 I14 says does not make it a back door there; its row
+# in `doors` is unchanged (J4). Anywhere but a test instance, turning it on
+# is for a gate RFD alone (W1, W2).
+door = true
+
+[policy]
+# The policy the door checks every session against (RFD 0009 Y1, Y17):
+# the file beside this one. It grants project accounts the base set's two
+# `play` lines and nothing more (RFD 0023 U6: the base set, pooled
+# characters only; this RFD grants nothing).
+file = "scratch-agent.policy"
