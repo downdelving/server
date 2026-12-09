@@ -100,8 +100,8 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use downdelving_store::enrolment::{
-    DeclaredPass, Enrolment, PROJECT_PASS_LIFETIME, Settled, check_declared_time, declared_skew,
-    is_instance_id, new_instance,
+    DeclaredPass, Enrolment, PROJECT_PASS_LIFETIME, Settled, check_declared_time, is_instance_id,
+    new_instance,
 };
 use downdelving_store::ledger::{self, FirstEntry, Looked, Record};
 use downdelving_store::{SqliteStore, StoreLook};
@@ -264,9 +264,9 @@ fn decide_plain(data: &Path, config: &Config, now: u64) -> Result<Start, String>
             let declared = project_passes::read(&data.join(PROJECT_PASSES_FILE), &k7.labels)
                 .map_err(|e| format!("{e}. The server stays shut, and nothing was changed"))?;
             // Plain `serve` refuses a marked ledger, so this is a served
-            // world's pass file, and has the served world's skew.
+            // world's pass file, held to each pass's own `issued` time.
             for d in &declared {
-                check_declared_time(now, d, k7.lifetime, declared_skew(false))
+                check_declared_time(now, d, k7.lifetime, false)
                     .map_err(|e| format!("{e}. The server stays shut, and nothing was changed"))?;
             }
             Some(declared)

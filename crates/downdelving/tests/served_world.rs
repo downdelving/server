@@ -7,11 +7,12 @@
 //!   scratch profile, a `test-instance.toml` or a marked ledger; a terms
 //!   version other than the accounts' own;
 //! - a first start with K7 creates `a` and `b`, `for = "project-sessions"`,
-//!   and issues the declared passes, `not_after` recorded as is; one more
-//!   than the lifetime (and two minutes) ahead is refused;
-//! - a `not_after` within the lifetime and five minutes accepted, issued
-//!   capped at the lifetime; past it, or past now, refused before any
-//!   ledger file is made;
+//!   and issues the declared passes, `not_after` recorded as is;
+//! - a `not_after` held to its own `issued` time, not the server's clock:
+//!   the lifetime after it accepted with `issued` ten minutes ahead of the
+//!   server's clock, and issued capped at the lifetime by that clock; a
+//!   second more, before `issued`, no `issued`, or past now, refused before
+//!   any ledger file is made;
 //! - the pass file refused by name, changing nothing: open to others, a
 //!   link, a `did` key, keys shaped as a pass or a hash (never quoted), a
 //!   label K7 does not name, two passes for one label,
@@ -44,8 +45,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use common::{
-    Client, PROJECT_PASSES, Scratch, Second, Server, declare_passes, ledger_records,
-    project_account, second_device, wait_exit, wait_for,
+    Client, PROJECT_PASSES, Scratch, Second, Server, declare_passes, declare_passes_issued,
+    ledger_records, project_account, second_device, wait_exit, wait_for,
 };
 use downdelving_store::enrolment::Enrolment;
 use downdelving_store::ledger::{self, ANCHOR_LOCAL, FOR_PROJECT_SESSIONS, PASS_HASH_FN, Record};
@@ -61,10 +62,6 @@ base play character free
 ";
 
 const HOUR: u64 = 3600;
-
-/// RFD 0022's skew at start (`CLOCK_SKEW`, the controller's rulings on #59
-/// and #60).
-const SKEW: u64 = 5 * 60;
 
 fn now() -> u64 {
     SystemTime::now()
@@ -229,6 +226,14 @@ fn refused_with(s: &Scratch, config: &Path, extra: &[&str], says: &str) -> Strin
 
 fn refused(s: &Scratch, config: &Path, says: &str) -> String {
     refused_with(s, config, &[], says)
+}
+
+/// Neither ledger copy nor the store was made: a refusal before anything
+/// is created (the review of #60).
+fn nothing_made(s: &Scratch, second: &Second) {
+    assert!(!s.data().join("ledger").exists());
+    assert!(!second_copy(second).exists());
+    assert!(!s.data().join("live.sqlite").exists());
 }
 
 /// No pass, no piece of a pass's hash, and no fake DID in `text`.
@@ -457,7 +462,8 @@ fn k7_with_a_marked_ledger_keeps_plain_serve_shut() {
 /// declared pass, its `not_after` recorded as is; nothing else is written,
 /// the allowlist is not read and the milestone's door is not bound (S5,
 /// Q4); no pass is anywhere, and its hash only in the ledger and the pass
-/// file. A `not_after` more than the lifetime ahead is refused first.
+/// file. A `not_after` more than the lifetime after its `issued` time is
+/// refused first.
 #[test]
 fn a_first_start_with_k7_creates_the_accounts_and_issues_the_declared_passes() {
     let Some(second) = second_device("sw-first") else {
@@ -468,33 +474,50 @@ fn a_first_start_with_k7_creates_the_accounts_and_issues_the_declared_passes() {
     // A dangling link where the allowlist would be: reading it would fail.
     symlink(s.root.join("nothing"), s.data().join("allowlist")).unwrap();
 
-    // Over-long, past the lifetime and the five minutes' skew (the
-    // controller's ruling on #60): refused before anything is created, so
-    // no ledger copy is made (the review of #60).
+    // Over-long, a second past the lifetime after its `issued` time (the
+    // controller's ruling superseding the skew rulings): refused before
+    // anything is created, so no ledger copy is made (the review of #60).
     let at = now();
-    declare_passes(
+    declare_passes_issued(
         &s.data(),
+        at,
         &[
-            ("a", &pass(1), at + 24 * HOUR + SKEW + 30),
+            ("a", &pass(1), at + 24 * HOUR + 1),
             ("b", &pass(2), at + HOUR),
         ],
     );
-    let log = refused(&s, &path, "more than 24 hours and five minutes");
+    let log = refused(&s, &path, "or more than 24 hours after it");
     assert!(log.contains("project account a"), "{log}");
-    assert!(!s.data().join("ledger").exists());
-    assert!(!second_copy(&second).exists());
-    assert!(!s.data().join("live.sqlite").exists());
+    nothing_made(&s, &second);
+    // Before its `issued` time, though after now.
+    declare_passes_issued(&s.data(), at + 600, &[("a", &pass(1), at + 599)]);
+    refused(&s, &path, "before its issued time");
+    nothing_made(&s, &second);
+    // No `issued` time: the fixed message, quoting nothing.
+    let file = s.data().join(PROJECT_PASSES);
+    let without: String = fs::read_to_string(&file)
+        .unwrap()
+        .lines()
+        .filter(|l| !l.starts_with("issued = "))
+        .map(|l| format!("{l}\n"))
+        .collect();
+    fs::write(&file, without).unwrap();
+    refused(&s, &path, "has no `issued` time");
+    nothing_made(&s, &second);
     // A past one too.
     declare_passes(&s.data(), &[("a", &pass(1), at - 1)]);
     refused(&s, &path, "has expired");
-    assert!(!s.data().join("ledger").exists());
-    assert!(!second_copy(&second).exists());
+    nothing_made(&s, &second);
 
-    // Within the skew, a full lifetime and five minutes ahead by this
-    // test's clock: accepted, and issued capped at the lifetime by the
-    // server's own clock, with no skew.
+    // Made by a clock ten minutes ahead of the server's, for the full
+    // lifetime: held to its own `issued` time, not the server's clock, it
+    // is accepted, and issued capped at the lifetime by the server's clock.
     let at = now();
-    declare_passes(&s.data(), &[("a", &pass(1), at + 24 * HOUR + SKEW)]);
+    declare_passes_issued(
+        &s.data(),
+        at + 600,
+        &[("a", &pass(1), at + 600 + 24 * HOUR)],
+    );
     stop(start_front(&s, &served(&s, &second, "[\"a\"]")));
     let records = pass_records(&s);
     assert_eq!(records.len(), 1);
@@ -503,7 +526,6 @@ fn a_first_start_with_k7_creates_the_accounts_and_issues_the_declared_passes() {
         issued >= at + 24 * HOUR && issued <= now() + 24 * HOUR,
         "{issued}"
     );
-    assert!(issued < at + 24 * HOUR + SKEW);
     // The rest of this test starts on a fresh ledger.
     fs::remove_dir_all(s.data()).unwrap();
     fs::DirBuilder::new().mode(0o700).create(s.data()).unwrap();
@@ -628,8 +650,9 @@ fn a_bad_pass_file_is_refused_by_name_changing_nothing() {
     let good = fs::read_to_string(&file).unwrap();
     let decl = |label: &str, p: &str, until: u64| {
         format!(
-            "[[pass]]\nlabel = \"{label}\"\nhash = \"{}\"\nnot_after = {until}\n",
-            pass_hash(p)
+            "[[pass]]\nlabel = \"{label}\"\nhash = \"{}\"\nissued = {}\nnot_after = {until}\n",
+            pass_hash(p),
+            now()
         )
     };
     let write = |text: &str, mode: u32| {
@@ -656,7 +679,7 @@ fn a_bad_pass_file_is_refused_by_name_changing_nothing() {
         // A key shaped as a pass, and one as a hash: named by line, never
         // quoted (the review of #60; `refused` checks the log).
         (
-            "the key on line 9",
+            "the key on line 11",
             Box::new(|| write(&format!("{good}{} = 1\n", pass(6)), 0o600)),
         ),
         (

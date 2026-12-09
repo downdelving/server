@@ -1770,6 +1770,7 @@ fn real(tag: &str, limits: Limits) -> Option<Real> {
         label: label.to_string(),
         hash: pass_hash(&pass(n)),
         genesis: None,
+        issued: Some(now),
         not_after: now + HOUR,
     };
     let forged = |account: &str, n: u32, expires: u64| Record::Pass {
