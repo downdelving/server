@@ -54,6 +54,52 @@ echo "== building LazyFS at $LAZYFS_REV"
 git -C "$src" init -q
 git -C "$src" fetch -q --depth 1 https://github.com/dsrhaslab/lazyfs "$LAZYFS_REV"
 git -C "$src" checkout -q FETCH_HEAD
+# LazyFS implements no `mknod`, so a Unix socket cannot be bound on it
+# ("Function not implemented"), and the use log's test runs the real
+# server, which binds its door's socket in its data directory. This adds
+# one that passes sockets and FIFOs straight through to the directory
+# beneath, as LazyFS passes `mkdir`; it touches no cache, so it changes
+# nothing about what is or is not synced.
+git -C "$src" apply <<'PATCH'
+diff --git a/lazyfs/include/lazyfs/lazyfs.hpp b/lazyfs/include/lazyfs/lazyfs.hpp
+index 5fcff7c..bc1f0ae 100644
+--- a/lazyfs/include/lazyfs/lazyfs.hpp
++++ b/lazyfs/include/lazyfs/lazyfs.hpp
+@@ -342,6 +342,8 @@ class LazyFS : public Fusepp::Fuse<LazyFS> {
+ 
+     static int lfs_mkdir (const char* path, mode_t mode);
+ 
++    static int lfs_mknod (const char* path, mode_t mode, dev_t rdev);
++
+     static int lfs_access (const char* path, int mask);
+ 
+     static int lfs_getattr (const char*, struct stat*, struct fuse_file_info*);
+diff --git a/lazyfs/src/lazyfs.cpp b/lazyfs/src/lazyfs.cpp
+index 4709ff3..34c8de9 100644
+--- a/lazyfs/src/lazyfs.cpp
++++ b/lazyfs/src/lazyfs.cpp
+@@ -1918,6 +1918,20 @@ int LazyFS::lfs_mkdir (const char* path, mode_t mode) {
+     return 0;
+ }
+ 
++// Added by downdelving's scripts/lazyfs-crash-test.sh: sockets and FIFOs,
++// passed straight through, so that a server can bind its Unix socket here.
++int LazyFS::lfs_mknod (const char* path, mode_t mode, dev_t rdev) {
++
++    if (!S_ISSOCK (mode) && !S_ISFIFO (mode))
++        return -EPERM;
++
++    int res = mknod (path, mode, rdev);
++    if (res == -1)
++        return -errno;
++
++    return 0;
++}
++
+ int LazyFS::lfs_link (const char* from, const char* to) {
+ 
+     this_ ()->trigger_crash_fault ("link", "before", from, to, CLEAR);
+PATCH
 (cd "$src/libs/libpcache" && ./build.sh)
 (cd "$src/lazyfs" && ./build.sh)
 
