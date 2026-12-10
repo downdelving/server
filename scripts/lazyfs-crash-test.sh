@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
 # Runs the store's crash tests on LazyFS, on an Ubuntu machine such as a
-# GitHub runner. Linux only. No workflow runs it yet: a job for it is the
-# owner's to add under .github/ (proposed in server pull requests #70 and
-# its follow-up).
+# GitHub runner. Linux only. The `crash` workflow,
+# .github/workflows/crash.yml, runs it.
 #
 # It installs LazyFS's build dependencies with apt (so it needs sudo), builds
 # LazyFS at a pinned commit, mounts it twice (one mount for the data

@@ -209,6 +209,7 @@ fn store_command(seed: u64, i: u64) -> Change {
         clock: i,
         positions,
         holds,
+        found: Vec::new(),
     }
 }
 
@@ -982,7 +983,7 @@ fn check_recovered(
         }
     }
     let entries = opened.entries;
-    let enrolment = Enrolment::start(opened.ledger, &entries)
+    let enrolment = Enrolment::start(opened.ledger, &entries, TIME0 + n as u64)
         .map_err(|e| format!("replaying the ledger: {e}"))?;
     let seed = model.seed;
     for j in 0..n as u64 {
