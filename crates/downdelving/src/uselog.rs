@@ -183,8 +183,7 @@ impl Sink for LogFile {
             return fault.strike(&mut self.file, line);
         }
         self.file.write_all(line)?;
-        // TEMPORARY PLANT (PR #79): the sync is skipped, to show that the
-        // use log's LazyFS crash test catches it. Reverted in the next commit.
+        self.file.sync_data()?;
         self.len += line.len() as u64;
         // The record must be on disk in the file the path names, before the
         // act it precedes.
