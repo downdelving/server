@@ -88,10 +88,11 @@
 //!
 //! - a last line with no newline, torn mid-write; it is cut off, unless it
 //!   shows a record kind this server does not know, or RFD 0023's
-//!   `genesis`, complete but for its newline or torn part way: then the
-//!   ledger stays shut, so that a marked ledger is never emptied and served
-//!   (J1), and a test instance whose genesis never became durable is never
-//!   taken for an empty one;
+//!   `genesis`, complete but for its newline or torn part way (in entry 0
+//!   only, where a mark stands, a line torn right after `"kind":"` too):
+//!   then the ledger stays shut, so that a marked ledger is never emptied
+//!   and served (J1), and a test instance whose genesis never became
+//!   durable is never taken for an empty one;
 //! - one copy one entry behind the other; the missing entry, already checked
 //!   against the chain the two copies share, is copied across. Rolling
 //!   forward is as faithful as rolling back when no reply went out, and it is
@@ -538,9 +539,10 @@ pub struct Looked {
 /// unreadable file, an unknown kind or field, a gap, a bad checksum and a
 /// torn last line are all refused, the last although [`open`] would mend
 /// it, since nothing here may change the file; the error says how to let
-/// [`open`] mend it. A torn line showing a genesis record is the one torn
+/// [`open`] mend it. A torn entry 0 showing a genesis record is the one torn
 /// line returned rather than refused, as [`Look::torn_genesis`], so that
-/// `serve` refuses it by name; [`open`] never cuts it.
+/// `serve` refuses it by name; [`open`] never cuts it. A torn line after a
+/// whole entry is no mark, and is refused as torn.
 ///
 /// The file is looked at, opened and its opened handle compared with what
 /// was looked at, as [`find`] does, so a link put in its place between the
@@ -580,7 +582,7 @@ pub fn check_unopened(primary: &Path) -> Result<Look, LedgerError> {
     file.read_to_end(&mut text)
         .map_err(|e| LedgerError(format!("cannot read {shown}: {e}; the server stays shut")))?;
     let keep = text.iter().rposition(|&b| b == b'\n').map_or(0, |p| p + 1);
-    let torn_genesis = keep < text.len() && torn_shows_genesis(&text[keep..]);
+    let torn_genesis = keep < text.len() && torn_shows_genesis(&text[keep..], keep == 0);
     if keep < text.len() && !torn_genesis {
         return err(format!(
             "{shown} ends in a torn line, as a crash during a write leaves, and no `[ledger]` setting opens it; the server stays shut. To have the torn line cut, start once with `ledger.second` set to the ledger's second copy"
@@ -642,7 +644,7 @@ pub fn first_entry(path: &Path) -> Result<FirstEntry, LedgerError> {
         return Ok(FirstEntry::None);
     }
     let Some(nl) = text.iter().position(|&b| b == b'\n') else {
-        return Ok(if torn_shows_genesis(&text) {
+        return Ok(if torn_shows_genesis(&text, true) {
             FirstEntry::TornGenesis
         } else {
             FirstEntry::Other
@@ -663,7 +665,9 @@ pub struct Look {
     pub entries: Vec<Entry>,
     /// Whether the ledger ends in a torn line showing a genesis record, or
     /// the start of one (RFD 0023 U2): a test instance's first start that
-    /// crashed while writing its mark. Such a line is never cut.
+    /// crashed while writing its mark. Such a line is never cut. Only a torn
+    /// entry 0, with no whole entry before it, is one: a mark stands alone
+    /// in entry 0.
     pub torn_genesis: bool,
 }
 
@@ -857,14 +861,23 @@ pub fn is_marked(entries: &[Entry]) -> bool {
         .any(|r| matches!(r, Record::Genesis { .. }))
 }
 
-/// Whether a torn line shows a genesis record, or the start of one.
-fn torn_shows_genesis(tail: &[u8]) -> bool {
-    torn_kinds_known(tail).is_err_and(|why| why == TORN_GENESIS)
+/// Whether a torn line shows a genesis record, or the start of one, where
+/// one may stand: `first` says the line would be entry 0, with no whole
+/// entry before it. A torn line after a whole entry never shows a mark.
+fn torn_shows_genesis(tail: &[u8], first: bool) -> bool {
+    torn_kinds_known(tail, first).is_err_and(|why| why == TORN_GENESIS)
 }
 
 /// Why a torn line showing a genesis record is not cut.
 const TORN_GENESIS: &str =
     "shows a scratch test instance's genesis record (RFD 0023 U2), which is never cut away";
+
+/// Why a torn line after a whole entry that shows a genesis record, or
+/// the start of one, is not cut. This server never writes one there, so
+/// the line is not one of its own appends; and it is no test instance's
+/// mark either, which stands alone in entry 0.
+const GENESIS_PAST_ENTRY_0: &str =
+    "shows a genesis record after entry 0, where this server never writes one";
 
 /// Checks a torn last line, which [`open`] would cut, for every record kind
 /// it shows, without parsing it (it is torn). Every `"kind"` key must be
@@ -876,7 +889,22 @@ const TORN_GENESIS: &str =
 /// this server does not know, or a test instance's mark. A line torn before
 /// its first record's kind shows none and passes, as there is nothing to
 /// see.
-fn torn_kinds_known(tail: &[u8]) -> Result<(), String> {
+///
+/// `first` says the line would be entry 0, with no whole entry before it.
+/// Only there may it be a mark ([`TORN_GENESIS`]), and so only there is a
+/// line torn right after `"kind":"`, whose empty value starts `genesis` as
+/// it starts every kind, refused as one (J1). After a whole entry such a
+/// line is an ordinary append's that never finished, and passes; a value
+/// that is `genesis` or starts it, `g` and on, is refused there as
+/// [`GENESIS_PAST_ENTRY_0`] (the review of #79).
+fn torn_kinds_known(tail: &[u8], first: bool) -> Result<(), String> {
+    let genesis = || {
+        if first {
+            TORN_GENESIS
+        } else {
+            GENESIS_PAST_ENTRY_0
+        }
+    };
     const KEY: &[u8] = b"\"kind\"";
     let mut at = 0;
     while let Some(found) = tail[at..].windows(KEY.len()).position(|w| w == KEY) {
@@ -897,7 +925,7 @@ fn torn_kinds_known(tail: &[u8]) -> Result<(), String> {
         match end {
             Some(n) if value[n] == b'"' => {
                 if &value[..n] == GENESIS_KIND.as_bytes() {
-                    return Err(TORN_GENESIS.into());
+                    return Err(genesis().into());
                 }
                 if !KNOWN_KINDS.iter().any(|k| k.as_bytes() == &value[..n]) {
                     return Err("holds a record kind this server does not know".into());
@@ -908,8 +936,8 @@ fn torn_kinds_known(tail: &[u8]) -> Result<(), String> {
                 return Err("holds a record kind not in the form this server writes".into());
             }
             None => {
-                if GENESIS_KIND.as_bytes().starts_with(value) {
-                    return Err(TORN_GENESIS.into());
+                if GENESIS_KIND.as_bytes().starts_with(value) && (first || !value.is_empty()) {
+                    return Err(genesis().into());
                 }
                 if !KNOWN_KINDS.iter().any(|k| k.as_bytes().starts_with(value)) {
                     return Err("holds a record kind this server does not know".into());
@@ -964,15 +992,18 @@ fn look_inner(primary: &Path, second: &Path, devices: bool) -> Result<Looked, Le
     // A torn line is cut only if it shows no kind this server does not
     // know, and no genesis: a marked ledger's genesis record (RFD 0023 U2),
     // complete but for its newline or torn part way, is shown to the
-    // caller, and refused by `Looked::open`, never cut away (J1).
+    // caller, and refused by `Looked::open`, never cut away (J1). Only a
+    // torn entry 0, `keep` 0, may be a mark; a torn line after a whole
+    // entry is never shown as one (the review of #79).
     let mut torn_genesis = false;
     for i in 0..2 {
         let tail = &text(i)[keep[i]..];
-        if torn_shows_genesis(tail) {
+        let first = keep[i] == 0;
+        if torn_shows_genesis(tail, first) {
             torn_genesis = true;
             continue;
         }
-        torn_kinds_known(tail).map_err(|why| {
+        torn_kinds_known(tail, first).map_err(|why| {
             LedgerError(format!(
                 "{} of the ledger, {}, ends in a torn line that {why}, so it is not cut; the server stays shut",
                 NAMES[i],
