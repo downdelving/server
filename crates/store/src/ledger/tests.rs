@@ -1184,7 +1184,9 @@ fn a_torn_line_showing_a_kind_this_server_does_not_know_is_not_cut() {
         assert_eq!(fs::read(d.primary()).unwrap(), bytes, "{tail}");
         assert_eq!(fs::read(d.second()).unwrap(), whole, "{tail}");
     }
-    // Torn where it shows only known kinds, or none yet, it is cut as before.
+    // Torn where it shows only known kinds, or none yet, it is cut as before;
+    // so is one torn right after `"kind":"`, at `at + 8`, which after a
+    // whole entry is no mark (the review of #79).
     let ordinary = line(&Entry {
         seq: 1,
         time: 2,
@@ -1192,7 +1194,15 @@ fn a_torn_line_showing_a_kind_this_server_does_not_know_is_not_cut() {
         sum: checksum(&first.sum, 1, 2, &enrolment(1)),
     });
     let at = ordinary.find(r#""kind":"#).unwrap();
-    for cut in [at - 3, at + 2, at + 7, at + 10, at + 17, ordinary.len()] {
+    for cut in [
+        at - 3,
+        at + 2,
+        at + 7,
+        at + 8,
+        at + 10,
+        at + 17,
+        ordinary.len(),
+    ] {
         let mut bytes = whole.clone();
         bytes.extend_from_slice(&ordinary.as_bytes()[..cut]);
         fs::write(d.primary(), &bytes).unwrap();
@@ -1201,6 +1211,102 @@ fn a_torn_line_showing_a_kind_this_server_does_not_know_is_not_cut() {
         assert_eq!(opened.entries.len(), 1);
         drop(opened);
         assert_eq!(fs::read(d.primary()).unwrap(), whole);
+    }
+}
+
+#[test]
+fn an_ordinary_entry_torn_at_any_byte_after_entry_0_is_cut() {
+    // The review of #79: a line torn right after `"kind":"` shows an empty
+    // kind, the start of every kind, `genesis` among them. After a whole
+    // entry it cannot be a test instance's mark, which stands alone in
+    // entry 0, so it is cut as any torn line is; it used to keep the server
+    // shut, and plain `serve` called the directory a test instance's.
+    //
+    // The review of #80, I1: an account labelled `kind` shows the string
+    // `"kind"` as a value; it used to be taken for a record's kind not in
+    // the form this server writes, and kept the server shut at every cut
+    // after the label. It is cut as any torn line is.
+    let d = dir("torn-every-byte");
+    let first = written(&d, 1).remove(0);
+    let whole = fs::read(d.primary()).unwrap();
+    let labelled_kind = vec![Record::Account {
+        account: ACCOUNT.into(),
+        label: "kind".into(),
+        anchor: ANCHOR_LOCAL.into(),
+        for_: FOR_PROJECT_SESSIONS.into(),
+        terms: "1".into(),
+    }];
+    for records in [enrolment(1), labelled_kind] {
+        let ordinary = line(&Entry {
+            seq: 1,
+            time: 2,
+            sum: checksum(&first.sum, 1, 2, &records),
+            records,
+        });
+        assert!(ordinary.matches(r#""kind""#).count() > 1);
+        every_cut_is_cut(&d, &first, &whole, &ordinary);
+    }
+}
+
+/// Appends `ordinary` to the whole ledger `whole`, torn at every byte, and
+/// checks that each is cut back to `first`.
+fn every_cut_is_cut(d: &Dir, first: &Entry, whole: &[u8], ordinary: &str) {
+    for cut in 1..=ordinary.len() {
+        let mut bytes = whole.to_vec();
+        bytes.extend_from_slice(&ordinary.as_bytes()[..cut]);
+        fs::write(d.primary(), &bytes).unwrap();
+        fs::write(d.second(), whole).unwrap();
+        let looked = look_copies(&d.primary(), &d.second())
+            .unwrap_or_else(|e| panic!("look, cut at {cut}: {e}"));
+        assert!(!looked.look.is_marked(), "cut at {cut}");
+        drop(looked);
+        let opened = d.open().unwrap_or_else(|e| panic!("cut at {cut}: {e}"));
+        assert_eq!(opened.entries, vec![first.clone()], "cut at {cut}");
+        drop(opened);
+        assert_eq!(fs::read(d.primary()).unwrap(), whole, "cut at {cut}");
+        assert_eq!(fs::read(d.second()).unwrap(), whole, "cut at {cut}");
+    }
+}
+
+#[test]
+fn an_ordinary_entry_0_torn_right_after_a_kind_key_is_not_cut() {
+    // As designed (RFD 0023 J1): a torn entry 0 whose first record shows an
+    // empty kind may be a genesis record, so it is shown as one and never
+    // cut. A mark stands alone in entry 0 (U2), so once a whole kind has
+    // been seen, an empty kind after it is no mark (the review of #80, I2).
+    // Torn anywhere else, an ordinary entry 0 is cut.
+    let d = dir("torn-entry-0");
+    let ordinary = line(&Entry {
+        seq: 0,
+        time: 1,
+        records: enrolment(0),
+        sum: checksum(GENESIS, 0, 1, &enrolment(0)),
+    });
+    assert!(ordinary.matches(r#""kind":""#).count() > 1);
+    let only = ordinary.find(r#""kind":""#).unwrap() + r#""kind":""#.len();
+    for cut in 1..=ordinary.len() {
+        let torn = &ordinary.as_bytes()[..cut];
+        fs::write(d.primary(), torn).unwrap();
+        fs::write(d.second(), b"").unwrap();
+        let looked = look_copies(&d.primary(), &d.second())
+            .unwrap_or_else(|e| panic!("look, cut at {cut}: {e}"));
+        if cut == only {
+            assert!(looked.look.torn_genesis, "cut at {cut}");
+            let err = looked
+                .open()
+                .err()
+                .expect("a possible genesis is never cut");
+            assert!(err.0.contains("is not cut"), "cut at {cut}: {err}");
+            assert_eq!(fs::read(d.primary()).unwrap(), torn, "cut at {cut}");
+        } else {
+            assert!(!looked.look.is_marked(), "cut at {cut}");
+            let opened = looked
+                .open()
+                .unwrap_or_else(|e| panic!("cut at {cut}: {e}"));
+            assert!(opened.entries.is_empty(), "cut at {cut}");
+            drop(opened);
+            assert_eq!(fs::read(d.primary()).unwrap(), b"", "cut at {cut}");
+        }
     }
 }
 
