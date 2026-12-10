@@ -596,6 +596,8 @@ pub struct Settled {
     pub issued: Vec<String>,
     /// How many passes were revoked.
     pub revoked: usize,
+    /// The accounts that had a pass revoked, in ledger order.
+    pub revoked_from: Vec<String>,
 }
 
 /// Whether `did` is a `did:plc` in its one form (RFD 0008 I2).
@@ -1254,6 +1256,7 @@ impl Enrolment {
         // --- Write, one entry per account. ---
         let mut plans: Vec<Vec<Record>> = Vec::new();
         let mut issued_by: Vec<Option<String>> = Vec::new();
+        let mut owners: Vec<String> = Vec::new();
         for (p, want) in self.project.iter().zip(&wanted) {
             let mut records = Vec::new();
             let keep = match want {
@@ -1283,12 +1286,15 @@ impl Enrolment {
             }));
             if !records.is_empty() {
                 issued_by.push(matches!(want, Some((_, true))).then(|| p.account.clone()));
+                owners.push(p.account.clone());
                 plans.push(records);
             }
         }
         let total = plans.len();
         let mut settled = Settled::default();
-        for (done, (records, issued)) in plans.into_iter().zip(issued_by).enumerate() {
+        for (done, ((records, issued), owner)) in
+            plans.into_iter().zip(issued_by).zip(owners).enumerate()
+        {
             let revoking: Vec<String> = records
                 .iter()
                 .filter_map(|r| match r {
@@ -1306,6 +1312,9 @@ impl Enrolment {
                         .map_err(ProjectPassError::Ledger)?;
                     settled.issued.extend(issued);
                     settled.revoked += revoking.len();
+                    if !revoking.is_empty() {
+                        settled.revoked_from.push(owner);
+                    }
                 }
                 Err(LedgerError(why)) => {
                     for hash in &revoking {

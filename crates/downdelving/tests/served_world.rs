@@ -14,8 +14,9 @@
 //!   second more, before `issued`, no `issued`, or past now, refused before
 //!   any ledger file is made;
 //! - the pass file refused by name, changing nothing: open to others, a
-//!   link, a `did` key, keys shaped as a pass or a hash (never quoted), two
-//!   passes for one label,
+//!   link, a `did` key, keys shaped as a pass or a hash (never quoted), a
+//!   label K7 does not name that no project account has, two passes for
+//!   one label,
 //!   a past `not_after`, a revoked hash, a DID account's pass's hash; and a
 //!   third label in K7's setting;
 //! - K7 removed: every project pass revoked at that start, the pass file
@@ -23,8 +24,9 @@
 //!   start that would open no ledger, on a data directory holding one or a
 //!   pass file, refused, naming that off switch (the S7.3 rulings, #76 B1);
 //! - a label dropped from K7's has its pass revoked and its record kept, its
-//!   declaration left in the pass file or not, and the start goes on; put
-//!   back, it needs a new pass (Z17; the S7.3 rulings); the milestone's door
+//!   declaration left in the pass file or not, the start goes on and its
+//!   line names it; put back, it needs a new pass (Z17; the S7.3 rulings);
+//!   the milestone's door
 //!   stays unbound while the front door is on;
 //! - the front door's `initialize` instructions true on a served world
 //!   (K8.2; #76 W1);
@@ -708,6 +710,11 @@ fn a_bad_pass_file_is_refused_by_name_changing_nothing() {
             "the key on line 1",
             Box::new(|| write(&format!("{} = 1\n{good}", pass_hash(&pass(5))), 0o600)),
         ),
+        // A label K7 does not name and no project account has (Z17).
+        (
+            "not in `project_accounts.labels`",
+            Box::new(|| write(&format!("{good}{}", decl("c", &pass(4), until)), 0o600)),
+        ),
         (
             "at most one pass",
             Box::new(|| write(&format!("{good}{}", decl("a", &pass(4), until)), 0o600)),
@@ -809,11 +816,12 @@ fn a_label_dropped_from_k7_has_its_pass_revoked_and_its_record_kept() {
 
 /// Z17, as the S7.3 rulings read it (#75 item 5, #76 W2): a label removed
 /// from `labels` while the pass file still declares it does not keep the
-/// server shut. Its live pass is revoked at that start and its record kept;
-/// its pass never opens a session afterwards, and putting the label back
-/// with the old declaration is refused as revoked, so it needs a fresh
-/// `world-issue`. A declaration for a label K7 never named is set aside
-/// the same way.
+/// server shut. Its live pass is revoked at that start, which the start
+/// line names, and its record kept; its pass never opens a session
+/// afterwards, and putting the label back with the old declaration is
+/// refused as revoked, so it needs a fresh `world-issue`. A declaration
+/// for a label K7 never named and no project account has (`c`) is still
+/// refused, changing nothing, as #75 recorded it held.
 #[test]
 fn a_label_dropped_from_k7_but_left_in_the_pass_file_is_revoked_and_the_start_goes_on() {
     let Some(second) = second_device("sw-dropfile") else {
@@ -825,23 +833,45 @@ fn a_label_dropped_from_k7_but_left_in_the_pass_file_is_revoked_and_the_start_go
     stop(start_front(&s, &served(&s, &second, K7_AB)));
     let b = project_account(&s.data(), "b");
 
-    // `b` leaves `labels`; the pass file is left as it was, and a third
-    // label's declaration is added beside it.
+    // `b` leaves `labels`; the pass file is left as it was, and a never
+    // declared label's declaration is added beside it: refused, with
+    // nothing changed, `b`'s pass still live.
     let file = s.data().join(PROJECT_PASSES);
-    let mut text = fs::read_to_string(&file).unwrap();
-    text.push_str(&format!(
-        "[[pass]]\nlabel = \"c\"\nhash = \"{}\"\nissued = {}\nnot_after = {until}\n",
-        pass_hash(&pass(3)),
-        now()
-    ));
-    fs::write(&file, &text).unwrap();
+    let good = fs::read_to_string(&file).unwrap();
+    fs::write(
+        &file,
+        format!(
+            "{good}[[pass]]\nlabel = \"c\"\nhash = \"{}\"\nissued = {}\nnot_after = {until}\n",
+            pass_hash(&pass(3)),
+            now()
+        ),
+    )
+    .unwrap();
     let only_a = served(&s, &second, "[\"a\"]");
+    let before = state(&s, &second);
+    refused(
+        &s,
+        &only_a,
+        "pass number 3 names a label not in `project_accounts.labels`",
+    );
+    assert_eq!(state(&s, &second), before);
+    assert!(revoked(&s).is_empty());
+
+    // Without `c`, the start goes on and revokes `b`'s pass, naming it.
+    fs::write(&file, &good).unwrap();
     let server = start_front(&s, &only_a);
     assert!(
         revoked(&s).contains(&pass_hash(&pass(2))),
         "b's pass is live"
     );
     assert!(!revoked(&s).contains(&pass_hash(&pass(1))));
+    assert!(
+        s.server_log().contains(&format!(
+            "removed from the setting, pass revoked at this start (Z17): b {b}"
+        )),
+        "{}",
+        s.server_log()
+    );
     // `b`'s record stays; no account is made for `c`, nor a pass for it.
     assert_eq!(project_account(&s.data(), "b"), b);
     assert!(!ledger_records(&s.data()).iter().any(|r| matches!(
@@ -855,11 +885,14 @@ fn a_label_dropped_from_k7_but_left_in_the_pass_file_is_revoked_and_the_start_go
     );
     assert!(opens(&s, &pass(1)));
     assert!(!opens(&s, &pass(2)));
-    assert!(!opens(&s, &pass(3)));
     stop(server);
     // Again, with the same file: nothing left to revoke, and b stays out.
     let server = start_front(&s, &only_a);
     assert!(!opens(&s, &pass(2)));
+    assert!(
+        s.server_log()
+            .contains("removed from the setting, pass revoked at this start (Z17): none")
+    );
     stop(server);
 
     // `b` back in `labels`, its old declaration still in the file: refused

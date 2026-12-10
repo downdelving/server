@@ -1491,13 +1491,9 @@ fn world_modes_refuse_a_pass_file_the_server_would_refuse() {
     check("not a setting");
     let err = String::from_utf8_lossy(&w.issue("b", &[]).stderr).to_string();
     assert!(!err.contains("0000000007"), "{err}");
-    // A label K7 does not name is set aside, as the server sets it aside
-    // (RFD 0025 Z17; the S7.3 rulings), and a rewrite drops it.
+    // A label K7 does not name and no project account in the ledger has.
     rewrite(&good.replace("label = \"a\"", "label = \"c\""), 0o600);
-    ok(&w.issue("b", &[]));
-    let labels: Vec<String> = w.declared().into_iter().map(|d| d.0).collect();
-    assert_eq!(labels, ["b"]);
-    rewrite(&good, 0o600);
+    check("not in");
     rewrite(&format!("{good}{good}"), 0o600);
     check("at most one pass");
     rewrite(&good.replace("hash = \"", "hash = \"X"), 0o600);
@@ -1520,6 +1516,23 @@ fn world_modes_refuse_a_pass_file_the_server_would_refuse() {
     check("does not parse");
     rewrite(&good, 0o600);
     ok(&w.issue("b", &[]));
+
+    // A label removed from K7's, whose project account the ledger holds, is
+    // set aside, as the server sets it aside (RFD 0025 Z17; the S7.3
+    // rulings), and a rewrite drops it. The ledger line is made up, with a
+    // made-up account id; the script reads only its records.
+    let ledger = w.data().join("ledger");
+    fs::write(
+        &ledger,
+        r#"{"seq":0,"time":1,"records":[{"kind":"account","account":"acct-abcdefghijklmnopqrstuvwxyz234567","label":"c","anchor":"local","for":"project-sessions","terms":"1"}],"sum":"0"}
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&ledger, fs::Permissions::from_mode(0o600)).unwrap();
+    rewrite(&good.replace("label = \"a\"", "label = \"c\""), 0o600);
+    ok(&w.issue("b", &[]));
+    let labels: Vec<String> = w.declared().into_iter().map(|d| d.0).collect();
+    assert_eq!(labels, ["b"]);
 }
 
 /// No pass, hash or DID is taken as an argument, nor an abbreviation, and no

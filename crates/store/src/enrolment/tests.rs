@@ -1528,6 +1528,7 @@ fn declared_passes_and_their_errors_show_no_hash() {
     let settled = Settled {
         issued: vec![ACCT_A.into()],
         revoked: 1,
+        revoked_from: vec![ACCT_A.into()],
     };
     holds_no_did_or_hash(&format!("{settled:?}"));
 }
