@@ -22,17 +22,45 @@
 //! commits ([`Store::commit`]) and ledger appends ([`ledger::Ledger::append`]),
 //! chosen at random. After each returns it prints an acknowledgement on its
 //! standard output, which this process (the parent) reads, so the record of
-//! what was answered is kept outside the process that is killed. The parent
-//! sends `SIGKILL` at a random moment, and then checks the files against a
-//! model rebuilt from the seed: the store's state must be exactly that after
-//! commands 1..=n, for some n no less than the last acknowledged and at most
-//! one past the last the driver knew of (the command in flight); each ledger
-//! copy must be exactly the model's first lines, with at most a torn tail of
-//! the next, and hold every acknowledged entry. On some kills
-//! the parent also opens both, which runs their recovery (WAL replay, the
-//! ledger's torn-line cut and catch-up) and checks the result in full; on
-//! the others it leaves recovery to the next driver, which may be killed
-//! during it. The last iteration always checks in full.
+//! what was answered is kept outside the process that is killed (a pipe to
+//! a process that survives the kill: enough for this step, not for a real
+//! power cut, which needs the log on another machine).
+//!
+//! *When it kills.* The parent reads the driver's output as it comes and
+//! arms each kill on it, chosen at random: one in eight a random wait after
+//! the driver's start line, so during or just after recovery; three in
+//! eight the moment the driver's first to eighth acknowledgement arrives,
+//! which lands in the command that follows a reply, where a reply sent
+//! before its commit shows; and half a random wait once the store and
+//! ledger are open. Kills before the start line test nothing and are
+//! counted apart. Arming on acknowledgements matters: under a process kill
+//! a SQLite commit is safe once its WAL frame is written, so a reply sent
+//! before the commit is caught only by a kill in the short time before that
+//! write. Measured on macOS, with the second copy on a RAM disk, the 60-kill
+//! loop below caught each of three mutations of the code under test in
+//! every one of 10 seeds: a store reply before its commit at kills 1 to 6,
+//! a ledger reply before its append at kills 1 to 6, and a command's clock
+//! committed apart from the rest of it at kills 1 to 11.
+//!
+//! *What it checks.* The files against a model rebuilt from the seed: the
+//! store's state must be exactly that after commands 1..=n, for some n no
+//! less than the last acknowledged and at most one past the last the driver
+//! knew of (the command in flight); each ledger copy must be exactly the
+//! model's first lines, with at most a torn tail of the next, and hold every
+//! acknowledged entry, and the second copy must be level with the data
+//! directory's or one entry behind it. On half the kills, and always on the
+//! last, the parent also opens both, which runs their recovery (WAL replay,
+//! the ledger's torn-line cut and catch-up) and checks the result in full;
+//! on the others it leaves recovery to the next driver, which may be killed
+//! during it.
+//!
+//! *Torn lines are written, not caused.* A kill cannot tear a ledger line:
+//! an append is one `write`, there whole or not at all. Nor can LazyFS's
+//! cache drop, which loses an unsynced write whole. So after one kill in
+//! four the parent writes a strict prefix of the next entry onto a copy,
+//! synced, where a crash part way through an append could leave one (see
+//! `tear`), and the ledger's torn-line cut is reached that way. SQLite's
+//! own torn writes are not simulated; its checksummed WAL is SQLite's.
 //!
 //! The driver is this test binary, run again with `child`; no other binary
 //! is built. Only the crate's public interface is used, and the ledger is
@@ -95,6 +123,9 @@ const CHILD_RUN: &str = "DD_CRASH_CHILD_RUN";
 /// What the driver prints before each acknowledgement, so that it can be
 /// found among the test harness's own output.
 const ACK: &str = "@@ack ";
+/// What the driver prints first, before it opens anything, so that a kill
+/// before it, which tests nothing, is told from one during recovery.
+const STARTED: &str = "@@started";
 /// What the driver prints once the store and the ledger are open, with the
 /// store's last command and the ledger's number of entries as it found them.
 const OPENED: &str = "@@opened";
@@ -355,12 +386,14 @@ fn child() {
         data: data.into(),
         second: second.into(),
     });
+    let mut out = std::io::stdout().lock();
+    writeln!(out, "\n{STARTED}").expect("stdout");
+    out.flush().expect("stdout");
     let mut store = SqliteStore::open(&p.store).expect("store opens");
     let mut i = store.load().expect("store loads").clock;
     let opened = ledger::open(&p.primary, &p.second).expect("ledger opens");
     let mut j = opened.entries.len() as u64;
     let mut ledger = opened.ledger;
-    let mut out = std::io::stdout().lock();
     let mut r = stream(seed, RUN, run);
     writeln!(out, "\n{OPENED} S {i} L {j}").expect("stdout");
     out.flush().expect("stdout");
@@ -403,13 +436,25 @@ struct Acked {
     known_ledger: usize,
 }
 
+/// Counts of what a loop reached, printed at its end.
 #[derive(Default, Debug)]
 struct Stats {
     iterations: u64,
-    killed_before_open: u64,
+    /// Kills before the driver printed its start line: they test nothing.
+    killed_before_start: u64,
+    /// Kills after the start line and before the store and ledger were
+    /// open: during their recovery, or before it.
+    killed_while_opening: u64,
+    /// Kills armed by an acknowledgement, the moment it arrived.
+    killed_at_ack: u64,
     full_checks: u64,
     ledger_catch_ups: u64,
+    /// Torn last lines written into a copy after a kill (see `tear`).
+    torn_written: u64,
+    /// Kills after which some copy ended in a torn line.
     torn_tails: u64,
+    /// Full checks whose opening cut a torn line.
+    torn_cut: u64,
     unacked_store: u64,
     unacked_ledger: u64,
 }
@@ -495,12 +540,103 @@ fn run_kill_loop(data_base: &Path, second_base: &Path, tag: &str, plan: Plan<'_>
     }
 }
 
+/// What the parent knows of the driver it is running.
+#[derive(Default)]
+struct Seen {
+    started: bool,
+    opened: bool,
+    acks: u64,
+}
+
+/// Takes in one line of the driver's output.
+fn take_line(line: &str, acked: &mut Acked, seen: &mut Seen) -> Result<(), String> {
+    if line.contains(STARTED) {
+        seen.started = true;
+        return Ok(());
+    }
+    if let Some(p) = line.find(OPENED) {
+        seen.opened = true;
+        let found = &line[p + OPENED.len()..];
+        let parsed = match found.split_whitespace().collect::<Vec<_>>()[..] {
+            ["S", i, "L", j] => i.parse::<u64>().ok().zip(j.parse::<usize>().ok()),
+            _ => None,
+        };
+        let Some((i, j)) = parsed else {
+            return Err(format!("unreadable start line {found:?}"));
+        };
+        if i < acked.store || i > acked.known_store + 1 {
+            return Err(format!(
+                "the driver found the store at command {i}; {} were acknowledged and {} known",
+                acked.store, acked.known_store
+            ));
+        }
+        if j < acked.ledger || j > acked.known_ledger + 1 {
+            return Err(format!(
+                "the driver found {j} ledger entries; {} were acknowledged and {} known",
+                acked.ledger, acked.known_ledger
+            ));
+        }
+        (acked.known_store, acked.known_ledger) = (i, j);
+        return Ok(());
+    }
+    let Some(p) = line.find(ACK) else {
+        return Ok(());
+    };
+    let ack = &line[p + ACK.len()..];
+    let bad = || format!("unreadable acknowledgement {ack:?}");
+    match ack.split_once(' ') {
+        Some(("S", n)) => {
+            let n: u64 = n.trim().parse().map_err(|_| bad())?;
+            if n != acked.known_store + 1 {
+                return Err(format!(
+                    "store command {n} acknowledged after {}",
+                    acked.known_store
+                ));
+            }
+            (acked.store, acked.known_store) = (n, n);
+        }
+        Some(("L", n)) => {
+            let n: usize = n.trim().parse().map_err(|_| bad())?;
+            if n != acked.known_ledger {
+                return Err(format!(
+                    "ledger entry {n} acknowledged when {} were known",
+                    acked.known_ledger
+                ));
+            }
+            (acked.ledger, acked.known_ledger) = (n + 1, n + 1);
+        }
+        _ => return Err(bad()),
+    }
+    seen.acks += 1;
+    Ok(())
+}
+
+/// When a kill is armed, chosen at random for each driver.
+#[derive(Debug, Clone, Copy)]
+enum Arm {
+    /// A random wait after the start line: during or just after recovery.
+    Start(Duration),
+    /// The moment the `n`th acknowledgement arrives: what the driver does
+    /// right after a reply, where a reply sent before its commit would be
+    /// caught.
+    Ack(u64),
+    /// A random wait after the store and ledger are open.
+    Open(Duration),
+}
+
+/// How long a driver may take to reach the point a kill is armed at.
+const ARM_TIMEOUT: Duration = Duration::from_secs(30);
+
 fn run(dirs: &Dirs, seed: u64, plan: Plan<'_>) -> Result<Stats, String> {
+    use std::io::{BufRead, BufReader, Read};
+    use std::sync::mpsc;
+
     let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
     let mut model = Model::new(seed);
     let mut acked = Acked::default();
     let mut stats = Stats::default();
     let mut r = stream(seed, RUN, u64::MAX);
+    let max = plan.max_wait.as_micros() as u64;
     for k in 0..plan.iterations {
         let at = |why: String| format!("iteration {k}: {why}");
         let mut child = Command::new(&exe)
@@ -520,91 +656,94 @@ fn run(dirs: &Dirs, seed: u64, plan: Plan<'_>) -> Result<Stats, String> {
             .stderr(Stdio::piped())
             .spawn()
             .map_err(|e| at(format!("cannot start the driver: {e}")))?;
-        // A quarter of kills land early, during start and recovery.
-        let max = plan.max_wait.as_micros() as u64;
-        let wait = if r.below(4) == 0 {
-            r.below(max / 10 + 1)
-        } else {
-            r.below(max + 1)
+        // The driver's output is read as it comes, so that a kill can be
+        // armed by it; the channel closes when the driver's stdout does.
+        let (tx, lines) = mpsc::channel::<String>();
+        let stdout = child.stdout.take().expect("piped stdout");
+        let reader = std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines() {
+                let Ok(line) = line else { break };
+                if tx.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        let mut stderr = child.stderr.take().expect("piped stderr");
+        let errors = std::thread::spawn(move || {
+            let mut text = String::new();
+            let _ = stderr.read_to_string(&mut text);
+            text
+        });
+
+        // An eighth of kills are armed at the start line, three eighths at
+        // an acknowledgement, and half at a random time once open.
+        let arm = match r.below(8) {
+            0 => Arm::Start(Duration::from_micros(r.below(max / 4 + 1))),
+            1..=3 => Arm::Ack(1 + r.below(8)),
+            _ => Arm::Open(Duration::from_micros(r.below(max + 1))),
         };
-        let started = Instant::now();
-        std::thread::sleep(Duration::from_micros(wait));
+        let mut seen = Seen::default();
+        let deadline = Instant::now() + ARM_TIMEOUT;
+        let mut ended = false;
+        loop {
+            let reached = match arm {
+                Arm::Start(_) => seen.started,
+                Arm::Ack(n) => seen.acks >= n,
+                Arm::Open(_) => seen.opened,
+            };
+            if reached {
+                break;
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            match lines.recv_timeout(left) {
+                Ok(line) => take_line(&line, &mut acked, &mut seen).map_err(at)?,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(at(format!(
+                        "the driver did not reach {arm:?} within {ARM_TIMEOUT:?}"
+                    )));
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    ended = true;
+                    break;
+                }
+            }
+        }
+        if !ended {
+            match arm {
+                Arm::Start(d) | Arm::Open(d) => std::thread::sleep(d),
+                Arm::Ack(_) => stats.killed_at_ack += 1,
+            }
+        }
         child
             .kill()
             .map_err(|e| at(format!("cannot kill the driver: {e}")))?;
-        let out = child
-            .wait_with_output()
+        let status = child
+            .wait()
             .map_err(|e| at(format!("cannot wait for the driver: {e}")))?;
+        for line in lines.iter() {
+            take_line(&line, &mut acked, &mut seen).map_err(at)?;
+        }
+        let _ = reader.join();
+        let errors = errors.join().unwrap_or_default();
         {
             use std::os::unix::process::ExitStatusExt;
-            if out.status.signal() != Some(9) {
+            if status.signal() != Some(9) {
                 return Err(at(format!(
-                    "the driver ended by itself ({}) after {:?}, not by the kill:\n{}",
-                    out.status,
-                    started.elapsed(),
-                    String::from_utf8_lossy(&out.stderr)
+                    "the driver ended by itself ({status}), not by the kill:\n{errors}"
                 )));
             }
         }
-        let text = String::from_utf8_lossy(&out.stdout);
-        let mut opened = false;
-        for line in text.lines() {
-            if let Some(p) = line.find(OPENED) {
-                opened = true;
-                let found = &line[p + OPENED.len()..];
-                let parsed = match found.split_whitespace().collect::<Vec<_>>()[..] {
-                    ["S", i, "L", j] => i.parse::<u64>().ok().zip(j.parse::<usize>().ok()),
-                    _ => None,
-                };
-                let Some((i, j)) = parsed else {
-                    return Err(at(format!("unreadable start line {found:?}")));
-                };
-                if i < acked.store || i > acked.known_store + 1 {
-                    return Err(at(format!(
-                        "the driver found the store at command {i}; {} were acknowledged and {} known",
-                        acked.store, acked.known_store
-                    )));
-                }
-                if j < acked.ledger || j > acked.known_ledger + 1 {
-                    return Err(at(format!(
-                        "the driver found {j} ledger entries; {} were acknowledged and {} known",
-                        acked.ledger, acked.known_ledger
-                    )));
-                }
-                (acked.known_store, acked.known_ledger) = (i, j);
-                continue;
-            }
-            let Some(p) = line.find(ACK) else { continue };
-            let ack = &line[p + ACK.len()..];
-            let bad = || at(format!("unreadable acknowledgement {ack:?}"));
-            match ack.split_once(' ') {
-                Some(("S", n)) => {
-                    let n: u64 = n.trim().parse().map_err(|_| bad())?;
-                    if n != acked.known_store + 1 {
-                        return Err(at(format!(
-                            "store command {n} acknowledged after {}",
-                            acked.known_store
-                        )));
-                    }
-                    (acked.store, acked.known_store) = (n, n);
-                }
-                Some(("L", n)) => {
-                    let n: usize = n.trim().parse().map_err(|_| bad())?;
-                    if n != acked.known_ledger {
-                        return Err(at(format!(
-                            "ledger entry {n} acknowledged when {} were known",
-                            acked.known_ledger
-                        )));
-                    }
-                    (acked.ledger, acked.known_ledger) = (n + 1, n + 1);
-                }
-                _ => return Err(bad()),
-            }
-        }
-        if !opened {
-            stats.killed_before_open += 1;
+        if !seen.started {
+            stats.killed_before_start += 1;
+        } else if !seen.opened {
+            stats.killed_while_opening += 1;
         }
         (plan.after_kill)().map_err(at)?;
+        if r.below(4) == 0 && tear(dirs, &mut model, &mut r).map_err(at)? {
+            stats.torn_written += 1;
+        }
         check_files(dirs, &mut model, &acked, &mut stats).map_err(at)?;
         if k + 1 == plan.iterations || r.below(2) == 0 {
             check_recovered(dirs, &mut model, &acked, &mut stats).map_err(at)?;
@@ -619,6 +758,48 @@ fn run(dirs: &Dirs, seed: u64, plan: Plan<'_>) -> Result<Stats, String> {
         ));
     }
     Ok(stats)
+}
+
+/// Writes a torn last line into one ledger copy, as a power cut part way
+/// through an append may leave it on storage that persists some of an
+/// unsynced write: a strict prefix of the next entry, as the model has it,
+/// synced. A kill cannot do this itself, since an append is one `write`,
+/// whole or absent, and LazyFS drops an unsynced write whole; this is what
+/// makes the ledger's torn-line cut reachable here.
+///
+/// Only where a crash could tear: the data directory's copy is written
+/// first, so it is torn at entry `k` only when both copies hold `k`; the
+/// second copy is torn at entry `k` when the data directory's copy holds
+/// `k` or `k + 1`. A copy that already ends torn is left alone. Returns
+/// whether it wrote one.
+fn tear(dirs: &Dirs, model: &mut Model, r: &mut Rng) -> Result<bool, String> {
+    let p = paths(dirs);
+    let texts = [read_or_empty(&p.primary)?, read_or_empty(&p.second)?];
+    if texts.iter().any(|t| t.last().is_some_and(|&b| b != b'\n')) {
+        return Ok(false);
+    }
+    let count = |t: &[u8]| t.iter().filter(|&&b| b == b'\n').count();
+    let (k0, k1) = (count(&texts[0]), count(&texts[1]));
+    let (path, k) = match (r.below(2), k0.cmp(&k1)) {
+        (0, std::cmp::Ordering::Equal) => (&p.primary, k0),
+        (_, std::cmp::Ordering::Equal | std::cmp::Ordering::Greater) if k0 <= k1 + 1 => {
+            (&p.second, k1)
+        }
+        _ => return Ok(false),
+    };
+    if !path.exists() {
+        return Ok(false);
+    }
+    let next = model.lines(k + 1)[k].clone();
+    let cut = 1 + r.below(next.len() as u64 - 1) as usize;
+    let mut f = fs::OpenOptions::new()
+        .append(true)
+        .open(path)
+        .map_err(|e| format!("cannot open {} to tear it: {e}", path.display()))?;
+    f.write_all(&next.as_bytes()[..cut])
+        .and_then(|()| f.sync_all())
+        .map_err(|e| format!("cannot tear {}: {e}", path.display()))?;
+    Ok(true)
 }
 
 fn read_or_empty(path: &Path) -> Result<Vec<u8>, String> {
@@ -685,6 +866,11 @@ fn check_files(
         return Err(format!(
             "the ledger holds more than one entry past what the driver knew of: {} known, the copies hold {k0} and {k1}",
             acked.known_ledger
+        ));
+    }
+    if k1 > k0 || k0 > k1 + 1 {
+        return Err(format!(
+            "the copies hold {k0} and {k1} entries; a crash leaves the second copy at most one entry behind the data directory's, never ahead"
         ));
     }
     if torn0 || torn1 {
@@ -769,6 +955,9 @@ fn check_recovered(
     }
     if opened.notes.iter().any(|n| n.contains("caught up")) {
         stats.ledger_catch_ups += 1;
+    }
+    if opened.notes.iter().any(|n| n.contains("torn line")) {
+        stats.torn_cut += 1;
     }
     let mut whole = String::new();
     for l in lines {
@@ -881,12 +1070,12 @@ fn kill_loop() {
         &second,
         "kill",
         Plan {
-            iterations: 40,
+            iterations: 60,
             max_wait: Duration::from_millis(120),
             after_kill: &mut || Ok(()),
         },
     );
-    assert_eq!(stats.iterations, 40);
+    assert_eq!(stats.iterations, 60);
 }
 
 /// The kill loop at length: `DD_CRASH_ITERATIONS` kills (500 if unset).
@@ -922,10 +1111,16 @@ fn kill_loop_long() {
 /// What it adds to the kill loop: a missing `fsync` of a file's data shows
 /// here and not there. What it does not cover: a missing `fsync` of a
 /// directory, since LazyFS passes creates, renames and unlinks straight to
-/// the disk beneath; torn writes inside a synced range; and every device
-/// question (see the module's documentation). Torn-write injection is left
-/// out: LazyFS's `torn-op` and `torn-seq` faults crash LazyFS itself and are
-/// set per file and per write count, which this loop does not yet manage.
+/// the disk beneath; and every device question (see the module's
+/// documentation). LazyFS's own torn-write faults (`torn-op`, `torn-seq`)
+/// are not used: they crash LazyFS itself and are set per file and per
+/// write count. Torn ledger lines are written by the parent instead, as in
+/// the kill loop; torn SQLite writes are not simulated.
+///
+/// Each LazyFS mount's cache is 256 MB (`scripts/lazyfs-crash-test.sh`),
+/// which is allocated when it starts: 1 GB each was seen to get both killed
+/// for want of memory in a 2 GB machine. Every wait on a FIFO times out
+/// after `LAZYFS_TIMEOUT`, so a LazyFS that has died fails the test.
 ///
 /// The kernel's page cache over a FUSE mount is dropped when a file is
 /// opened (LazyFS sets no `keep_cache`), and every check opens the files
@@ -937,6 +1132,10 @@ fn kill_loop_long() {
 /// joined by a comma. Without them it is skipped. `DD_CRASH_ITERATIONS`
 /// sets the kills (200 if unset). `scripts/lazyfs-crash-test.sh` sets all
 /// this up.
+/// How long the LazyFS test waits on a FIFO before it fails.
+#[cfg(target_os = "linux")]
+const LAZYFS_TIMEOUT: Duration = Duration::from_secs(20);
+
 #[cfg(target_os = "linux")]
 #[test]
 #[ignore = "needs two LazyFS mounts; see scripts/lazyfs-crash-test.sh"]
@@ -956,32 +1155,71 @@ fn lazyfs_clear_cache() {
         .and_then(|s| s.parse().ok())
         .unwrap_or(200);
     let fifos: Vec<String> = fifos.split(',').map(str::to_string).collect();
-    // LazyFS opens its completion FIFO for writing when it starts, and
-    // writes to it after each command; each is held open here for the
-    // whole run, since closing it between commands would break those
-    // writes.
-    let mut dones: Vec<BufReader<fs::File>> = dones
-        .split(',')
-        .map(|d| {
-            BufReader::new(fs::File::open(d).unwrap_or_else(|e| panic!("cannot open {d}: {e}")))
-        })
-        .collect();
+    let dones: Vec<String> = dones.split(',').map(str::to_string).collect();
     assert_eq!(fifos.len(), 2, "DD_LAZYFS_FIFOS names two FIFOs");
     assert_eq!(dones.len(), 2, "DD_LAZYFS_DONE_FIFOS names two FIFOs");
+    // Opening a FIFO blocks until its other end is open, and LazyFS holds
+    // the other ends only while it runs. So every open, write and read of
+    // one is done on a thread of its own and waited for at most
+    // `LAZYFS_TIMEOUT`: if LazyFS has died (it was seen killed for want of
+    // memory), the test fails with that, rather than hanging.
+    //
+    // LazyFS opens its completion FIFO for writing when it starts, and
+    // writes to it after each command; each is read for the whole run by a
+    // thread that forwards its lines, since closing it between commands
+    // would break those writes.
+    let answers: Vec<std::sync::mpsc::Receiver<std::io::Result<String>>> = dones
+        .iter()
+        .map(|d| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let d = d.clone();
+            std::thread::spawn(move || match fs::File::open(&d) {
+                Ok(f) => {
+                    for line in BufReader::new(f).lines() {
+                        let end = line.is_err();
+                        if tx.send(line).is_err() || end {
+                            break;
+                        }
+                    }
+                }
+                Err(e) => {
+                    let _ = tx.send(Err(e));
+                }
+            });
+            rx
+        })
+        .collect();
     let mut clear = || -> Result<(), String> {
-        for (fifo, done) in fifos.iter().zip(dones.iter_mut()) {
-            let mut f = fs::OpenOptions::new()
-                .write(true)
-                .open(fifo)
-                .map_err(|e| format!("cannot open {fifo}: {e}"))?;
-            f.write_all(b"lazyfs::clear-cache\n")
-                .map_err(|e| format!("cannot write {fifo}: {e}"))?;
-            drop(f);
-            let mut line = String::new();
-            done.read_line(&mut line)
-                .map_err(|e| format!("no answer from LazyFS: {e}"))?;
-            if line.trim() != "finished::clear-cache" {
-                return Err(format!("LazyFS answered {line:?} to clear-cache"));
+        for (fifo, answer) in fifos.iter().zip(&answers) {
+            let (tx, sent) = std::sync::mpsc::channel();
+            let path = fifo.clone();
+            std::thread::spawn(move || {
+                let r = fs::OpenOptions::new()
+                    .write(true)
+                    .open(&path)
+                    .and_then(|mut f| f.write_all(b"lazyfs::clear-cache\n"));
+                let _ = tx.send(r);
+            });
+            match sent.recv_timeout(LAZYFS_TIMEOUT) {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => return Err(format!("cannot write {fifo}: {e}")),
+                Err(_) => {
+                    return Err(format!(
+                        "LazyFS did not take a command on {fifo} within {LAZYFS_TIMEOUT:?}; is it still running?"
+                    ));
+                }
+            }
+            match answer.recv_timeout(LAZYFS_TIMEOUT) {
+                Ok(Ok(line)) if line.trim() == "finished::clear-cache" => {}
+                Ok(Ok(line)) => {
+                    return Err(format!("LazyFS answered {line:?} to clear-cache"));
+                }
+                Ok(Err(e)) => return Err(format!("cannot read LazyFS's answer: {e}")),
+                Err(_) => {
+                    return Err(format!(
+                        "LazyFS did not answer clear-cache on {fifo} within {LAZYFS_TIMEOUT:?}; is it still running?"
+                    ));
+                }
             }
         }
         Ok(())

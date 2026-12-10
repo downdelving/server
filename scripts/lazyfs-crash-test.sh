@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Runs the store's crash tests on LazyFS, on an Ubuntu machine such as a
 # GitHub runner. Linux only. No workflow runs it yet: a job for it is the
-# owner's to add under .github/ (proposed in server pull request #70).
+# owner's to add under .github/ (proposed in server pull requests #70 and
+# its follow-up).
 #
 # It installs LazyFS's build dependencies with apt (so it needs sudo), builds
 # LazyFS at a pinned commit, mounts it twice (one mount for the data
@@ -15,6 +16,11 @@
 # LazyFS: https://github.com/dsrhaslab/lazyfs (Ramos et al., VLDB 2024).
 # DD_CRASH_ITERATIONS sets the number of kills (the test's default if unset);
 # DD_CRASH_SEED repeats a run.
+#
+# On Ubuntu 24.04 (noble) the FUSE packages are installed at pinned
+# versions, from the release pocket so that they stay available; g++ and
+# cmake come with GitHub's Ubuntu images and are installed, pinned, only if
+# missing. Elsewhere, or with DD_LAZYFS_APT_UNPINNED set, nothing is pinned.
 set -euo pipefail
 
 # Tag 0.3.1.
@@ -28,8 +34,18 @@ rm -rf "$work"
 mkdir -p "$src"
 
 echo "== installing LazyFS's build dependencies"
+# shellcheck source=/dev/null
+. /etc/os-release
+if [ "${VERSION_CODENAME:-}" = noble ] && [ -z "${DD_LAZYFS_APT_UNPINNED:-}" ]; then
+  pkgs=("fuse3=3.14.0-5build1" "libfuse3-3=3.14.0-5build1" "libfuse3-dev=3.14.0-5build1")
+  command -v g++ > /dev/null || pkgs+=("g++=4:13.2.0-7ubuntu1")
+  command -v cmake > /dev/null || pkgs+=("cmake=3.28.3-1build7" "cmake-data=3.28.3-1build7")
+else
+  echo "warning: not Ubuntu 24.04, or DD_LAZYFS_APT_UNPINNED is set: packages are not pinned" >&2
+  pkgs=(g++ cmake libfuse3-dev fuse3)
+fi
 sudo apt-get update -q
-sudo apt-get install -y -q --no-install-recommends g++ cmake libfuse3-dev fuse3
+sudo apt-get install -y -q --no-install-recommends --allow-downgrades "${pkgs[@]}"
 
 echo "== building LazyFS at $LAZYFS_REV"
 git -C "$src" init -q
@@ -68,7 +84,7 @@ fifo_path_completed="$dir/done.fifo"
 [cache]
 apply_eviction=false
 [cache.simple]
-custom_size="1gb"
+custom_size="256mb"
 blocks_per_page=1
 [filesystem]
 log_all_operations=false
@@ -94,8 +110,23 @@ EOF
   return 1
 }
 
+# Both LazyFS processes must be running: the test fails after a timeout if
+# one dies, and this says which.
+lazyfs_alive() {
+  local name
+  local i=0
+  for name in data second; do
+    if ! kill -0 "${pids[$i]}" 2>/dev/null; then
+      echo "LazyFS for $name (pid ${pids[$i]}) is not running; see its log below" >&2
+      return 1
+    fi
+    i=$((i + 1))
+  done
+}
+
 mount_lazyfs data
 mount_lazyfs second
+lazyfs_alive
 
 echo "== running the crash test on LazyFS"
 cd "$repo"
@@ -105,7 +136,11 @@ DD_LAZYFS_SECOND_DIR="$work/second/mnt" \
 DD_LAZYFS_FIFOS="$work/data/faults.fifo,$work/second/faults.fifo" \
 DD_LAZYFS_DONE_FIFOS="$work/data/done.fifo,$work/second/done.fifo" \
   cargo test --locked -p downdelving-store --test crash lazyfs_clear_cache -- \
-  --ignored --exact --nocapture 2>&1 | tee "$out"
+  --ignored --exact --nocapture 2>&1 | tee "$out" || {
+  lazyfs_alive || true
+  exit 1
+}
+lazyfs_alive
 
 # The test skips itself when its variables are unset; make sure it ran.
 grep -q "crash test lazyfs: Stats" "$out" || {
