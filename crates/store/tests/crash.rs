@@ -1028,6 +1028,10 @@ fn diff(want: &LiveState, got: &LiveState) -> String {
     if want.holds != got.holds {
         out.push(format!("holds {:?}, expected {:?}", got.holds, want.holds));
     }
+    // Account identifiers and generations only (`LiveState::found`).
+    if want.found != got.found {
+        out.push(format!("found {:?}, expected {:?}", got.found, want.found));
+    }
     out.truncate(10);
     out.join("; ")
 }
