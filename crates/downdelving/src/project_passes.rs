@@ -26,8 +26,12 @@
 //! only these keys, each in its form: any other key is refused, by name if
 //! it is a DID, a genesis or an account and by its line otherwise, never
 //! quoted, since a key too could be a pass or a hash. A file with another
-//! hard link is refused. A label not in `project_accounts.labels`, a label given
-//! twice and a hash given twice are refused too. It is opened without
+//! hard link is refused. A label given twice and a hash given twice are
+//! refused too, and so is a label not in `project_accounts.labels` that no
+//! project account in the ledger has. A declaration for a label removed
+//! from `project_accounts.labels`, whose project account the ledger holds,
+//! is checked in its form and then set aside, so that account's pass is
+//! revoked and the start goes on (RFD 0025 Z17; see [`parse`]). It is opened without
 //! following a link and without blocking, and what is read is checked
 //! against what was looked at, so neither a link nor a FIFO put in its place
 //! after the look is read. No error quotes a value from it, and the TOML
@@ -59,9 +63,14 @@ pub const PROJECT_PASSES_FILE: &str = "project-passes.toml";
 /// The largest pass file read: far more than two passes need.
 pub const MAX_LEN: u64 = 16 * 1024;
 
-/// Parses the pass file's text, given K7's labels (see the module's
-/// documentation). No error quotes a value from it.
-pub fn parse(text: &str, labels: &[String]) -> Result<Vec<DeclaredPass>, String> {
+/// Parses the pass file's text, given K7's labels and `recorded`, the
+/// labels of the project accounts the ledger already holds (see the
+/// module's documentation). No error quotes a value from it.
+pub fn parse(
+    text: &str,
+    labels: &[String],
+    recorded: &[String],
+) -> Result<Vec<DeclaredPass>, String> {
     // The parser's message quotes the offending line, which may hold a
     // hash: only where it is is kept.
     let t: Table = text.parse().map_err(|e: toml::de::Error| {
@@ -99,7 +108,11 @@ pub fn parse(text: &str, labels: &[String]) -> Result<Vec<DeclaredPass>, String>
             .and_then(Value::as_str)
             .filter(|l| is_label(l))
             .ok_or(format!("{at}: its `label` is not a label"))?;
-        if !labels.iter().any(|l| l == label) {
+        // A label K7 does not name is refused unless the ledger holds a
+        // project account of that label: one removed from `labels`, whose
+        // declaration is set aside below (RFD 0025 Z17). A label never
+        // declared, such as a third, stays refused (#75 item 4).
+        if !labels.iter().any(|l| l == label) && !recorded.iter().any(|l| l == label) {
             return Err(format!(
                 "{at} names a label not in `project_accounts.labels` (RFD 0025 Z17)"
             ));
@@ -140,6 +153,17 @@ pub fn parse(text: &str, labels: &[String]) -> Result<Vec<DeclaredPass>, String>
             not_after,
         });
     }
+    // RFD 0025 Z17, as the S7.3 rulings read it (server issues #75, #76
+    // W2): a label removed from `labels` has its pass revoked at the next
+    // start and its record kept, and the start goes on. So a declaration
+    // for a removed label, its account recorded in the ledger and checked
+    // in its form above like any other, is set aside here: its account is
+    // left with no declaration, so `Enrolment::settle_project_passes`
+    // revokes its pass, and `gate` leaves it out of the door's set. Put
+    // back in `labels`, the label's old declaration names a revoked hash,
+    // which is refused, so it needs a new pass from
+    // `scripts/project-pass world-issue`.
+    passes.retain(|d| labels.contains(&d.label));
     Ok(passes)
 }
 
@@ -187,9 +211,14 @@ fn line_of(text: &str, k: &str) -> Option<usize> {
         .map(|i| i + 1)
 }
 
-/// Reads the pass file at `path`, given K7's labels: no declarations if it
+/// Reads the pass file at `path`, given K7's labels and the labels of the
+/// project accounts the ledger holds (as [`parse`]): no declarations if it
 /// is absent (see the module's documentation).
-pub fn read(path: &Path, labels: &[String]) -> Result<Vec<DeclaredPass>, String> {
+pub fn read(
+    path: &Path,
+    labels: &[String],
+    recorded: &[String],
+) -> Result<Vec<DeclaredPass>, String> {
     // The data directory's owner: the file must be its, as the directory
     // (mode 0700) is the server's.
     let dir = path
@@ -201,11 +230,16 @@ pub fn read(path: &Path, labels: &[String]) -> Result<Vec<DeclaredPass>, String>
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(format!("cannot inspect {}: {e}", dir.display())),
     };
-    read_owned_by(path, owner, labels)
+    read_owned_by(path, owner, labels, recorded)
 }
 
 /// [`read`], with the owner the file must have.
-fn read_owned_by(path: &Path, owner: u32, labels: &[String]) -> Result<Vec<DeclaredPass>, String> {
+fn read_owned_by(
+    path: &Path,
+    owner: u32,
+    labels: &[String],
+    recorded: &[String],
+) -> Result<Vec<DeclaredPass>, String> {
     let shown = path.display();
     let refuse = |why: &str| Err(format!("the pass file {shown} {why}"));
     let looked = match std::fs::symlink_metadata(path) {
@@ -250,7 +284,7 @@ fn read_owned_by(path: &Path, owner: u32, labels: &[String]) -> Result<Vec<Decla
     if text.len() as u64 > MAX_LEN {
         return refuse("is too large to be one");
     }
-    parse(&text, labels).map_err(|e| format!("the pass file {shown}: {e}"))
+    parse(&text, labels, recorded).map_err(|e| format!("the pass file {shown}: {e}"))
 }
 
 /// The door's gate set: each account identifier in it, with its label.
@@ -346,8 +380,18 @@ pub fn start(
             .map(named)
             .collect(),
     );
+    // Z17: the labels removed from K7's setting whose pass was revoked at
+    // this start, each with its account, which stays (the S7.3 rulings).
+    let removed = list(
+        enrolment
+            .project_accounts()
+            .iter()
+            .filter(|p| !k7.labels.contains(&p.label) && settled.revoked_from.contains(&p.account))
+            .map(named)
+            .collect(),
+    );
     let line = format!(
-        "RFD 0025 K7's setting is on: project accounts {accounts}; holding a declared pass: {served}; passes issued at this start: {}; revoked: {}",
+        "RFD 0025 K7's setting is on: project accounts {accounts}; holding a declared pass: {served}; passes issued at this start: {}; revoked: {}; removed from the setting, pass revoked at this start (Z17): {removed}",
         list(settled.issued.clone()),
         settled.revoked
     );
@@ -393,6 +437,7 @@ mod tests {
         let got = parse(
             &format!("{}{}", pass("a", HASH_A), pass("b", HASH_B)),
             &labels(),
+            &[],
         )
         .unwrap();
         assert_eq!(
@@ -415,7 +460,7 @@ mod tests {
             ]
         );
         // An empty file declares nothing.
-        assert!(parse("", &labels()).unwrap().is_empty());
+        assert!(parse("", &labels(), &[]).unwrap().is_empty());
         // Its `Debug` holds no hash.
         let shown = format!("{got:?}");
         assert!(
@@ -439,7 +484,7 @@ mod tests {
             (format!("{ok}'{HASH_B}' = 1\n"), 6),
             (format!("{ok}[{pass_key}]\nx = 1\n"), 6),
         ] {
-            let e = parse(&text, &labels()).unwrap_err();
+            let e = parse(&text, &labels(), &[]).unwrap_err();
             assert!(e.contains(&format!("the key on line {line}")), "{e}");
             for value in [pass_key, "ddpass1", HASH_B, &HASH_B[..16], &HASH_B[20..36]] {
                 assert!(!e.contains(value), "{e}");
@@ -474,9 +519,12 @@ mod tests {
             ),
             ("pass = 1\n".into(), "list of tables"),
             ("pass = [1]\n".into(), "not a table"),
-            // A label not in K7's, a third, a label given twice.
+            // A label not in K7's that no project account in the ledger
+            // has (a third, never declared), one out of its form, a label
+            // given twice.
             (pass("c", HASH_A), "not in `project_accounts.labels`"),
             (pass("A", HASH_A), "label"),
+            (format!("{}{ok}", pass("A", HASH_B)), "label"),
             (format!("{ok}{}", pass("a", HASH_B)), "at most one pass"),
             (format!("{ok}{}", pass("b", HASH_A)), "share a hash"),
             // Each field in its form.
@@ -507,7 +555,7 @@ mod tests {
             (format!("{ok}{HASH_A}"), "TOML"),
         ];
         for (text, says) in cases {
-            let e = parse(&text, &labels())
+            let e = parse(&text, &labels(), &[])
                 .err()
                 .unwrap_or_else(|| panic!("must refuse: {text}"));
             assert!(e.contains(says), "{e} (for {text})");
@@ -522,9 +570,38 @@ mod tests {
                 assert!(!e.contains(value), "{e}");
             }
         }
-        // A label K7 does not name, though the file is otherwise right.
-        let e = parse(&pass("b", HASH_B), &["a".to_string()]).unwrap_err();
-        assert!(e.contains("not in `project_accounts.labels`"), "{e}");
+    }
+
+    /// RFD 0025 Z17, as the S7.3 rulings read it: a declaration for a label
+    /// removed from K7's, whose project account the ledger holds, is set
+    /// aside, not refused, once it is in its form; one out of its form is
+    /// still refused, and so is a hash it shares. A label K7 does not name
+    /// and the ledger does not hold is refused (#75 item 4).
+    #[test]
+    fn a_removed_label_is_set_aside_and_a_never_declared_one_refused() {
+        let a = vec!["a".to_string()];
+        let recorded = vec!["a".to_string(), "b".to_string()];
+        let both = format!("{}{}", pass("a", HASH_A), pass("b", HASH_B));
+        let got = parse(&both, &a, &recorded).unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].label, "a");
+        assert!(parse(&pass("b", HASH_B), &a, &recorded).unwrap().is_empty());
+        for (text, rec) in [(both.clone(), &[][..]), (pass("c", HASH_B), &recorded[..])] {
+            let e = parse(&text, &a, rec).unwrap_err();
+            assert!(e.contains("not in `project_accounts.labels`"), "{e}");
+        }
+        let bad = pass("b", HASH_B).replace("1765000000", "-1");
+        assert!(
+            parse(&bad, &a, &recorded)
+                .unwrap_err()
+                .contains("not_after")
+        );
+        let shared = format!("{}{}", pass("a", HASH_A), pass("b", HASH_A));
+        assert!(
+            parse(&shared, &a, &recorded)
+                .unwrap_err()
+                .contains("share a hash")
+        );
     }
 
     fn scratch(tag: &str) -> PathBuf {
@@ -544,63 +621,83 @@ mod tests {
         let dir = scratch("read");
         let path = dir.join(PROJECT_PASSES_FILE);
         // Absent: nothing declared.
-        assert!(read(&path, &labels()).unwrap().is_empty());
+        assert!(read(&path, &labels(), &[]).unwrap().is_empty());
         let text = pass("a", HASH_A);
         write(&path, &text, 0o600);
-        assert_eq!(read(&path, &labels()).unwrap().len(), 1);
+        assert_eq!(read(&path, &labels(), &[]).unwrap().len(), 1);
         // Any mode but 0600.
         for mode in [0o640, 0o644, 0o604, 0o400, 0o700] {
             fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
-            let e = read(&path, &labels()).unwrap_err();
+            let e = read(&path, &labels(), &[]).unwrap_err();
             assert!(e.contains(&format!("mode {mode:04o}")), "{e}");
         }
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
         // A link, even to a good file; a dangling link; a directory; a FIFO.
         let link = dir.join("link.toml");
         std::os::unix::fs::symlink(&path, &link).unwrap();
-        assert!(read(&link, &labels()).unwrap_err().contains("is a link"));
+        assert!(
+            read(&link, &labels(), &[])
+                .unwrap_err()
+                .contains("is a link")
+        );
         let dangling = dir.join("dangling.toml");
         std::os::unix::fs::symlink(dir.join("nothing"), &dangling).unwrap();
         assert!(
-            read(&dangling, &labels())
+            read(&dangling, &labels(), &[])
                 .unwrap_err()
                 .contains("is a link")
         );
         let sub = dir.join("sub.toml");
         fs::create_dir(&sub).unwrap();
-        assert!(read(&sub, &labels()).unwrap_err().contains("regular file"));
+        assert!(
+            read(&sub, &labels(), &[])
+                .unwrap_err()
+                .contains("regular file")
+        );
         let fifo = dir.join("fifo.toml");
         let made = std::process::Command::new("mkfifo")
             .arg(&fifo)
             .status()
             .unwrap();
         assert!(made.success());
-        assert!(read(&fifo, &labels()).unwrap_err().contains("regular file"));
+        assert!(
+            read(&fifo, &labels(), &[])
+                .unwrap_err()
+                .contains("regular file")
+        );
         // Owned by someone other than the data directory's owner. Making
         // such a file needs root, so the owner expected is changed instead.
         let uid = fs::metadata(&path).unwrap().uid();
-        assert!(read_owned_by(&path, uid, &labels()).is_ok());
+        assert!(read_owned_by(&path, uid, &labels(), &[]).is_ok());
         assert!(
-            read_owned_by(&path, uid.wrapping_add(1), &labels())
+            read_owned_by(&path, uid.wrapping_add(1), &labels(), &[])
                 .unwrap_err()
                 .contains("not owned by the data directory's owner")
         );
         // A second hard link, wherever it is.
         let other = dir.join("other.toml");
         fs::hard_link(&path, &other).unwrap();
-        assert!(read(&path, &labels()).unwrap_err().contains("hard link"));
+        assert!(
+            read(&path, &labels(), &[])
+                .unwrap_err()
+                .contains("hard link")
+        );
         fs::remove_file(&other).unwrap();
-        assert!(read(&path, &labels()).is_ok());
+        assert!(read(&path, &labels(), &[]).is_ok());
         // Too large to be one.
         write(&path, &(" ".repeat(17_000) + &text), 0o600);
-        assert!(read(&path, &labels()).unwrap_err().contains("too large"));
+        assert!(
+            read(&path, &labels(), &[])
+                .unwrap_err()
+                .contains("too large")
+        );
         // Malformed: named by its path, quoting nothing.
         write(
             &path,
             &format!("{text}did = \"did:plc:abcdefghijklmnopqrstuvwx\"\n"),
             0o600,
         );
-        let e = read(&path, &labels()).unwrap_err();
+        let e = read(&path, &labels(), &[]).unwrap_err();
         assert!(
             e.contains(PROJECT_PASSES_FILE) && e.contains("`did`"),
             "{e}"

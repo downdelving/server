@@ -204,21 +204,25 @@ fn a_marked_ledger_with_no_final_newline_keeps_plain_serve_shut() {
 }
 
 #[test]
-fn plain_serve_still_starts_beside_an_empty_or_ordinary_ledger() {
-    // The check refuses only what it cannot show is a ledger this server
-    // knows. An empty ledger, and a whole one of known kinds, such as a
-    // deployment that dropped `[ledger]` leaves, start as before and are
-    // left unchanged. (No ledger at all is the other tests' case.) The
-    // ordinary entry is an acceptance by a made-up account: no DID.
+fn plain_serve_with_no_ledger_configured_stays_shut_beside_an_empty_or_ordinary_ledger() {
+    // The check refuses by name only what it cannot show is a ledger this
+    // server knows, or a marked one. An empty ledger, and a whole one of
+    // known kinds, such as a deployment that dropped `[ledger]` leaves, are
+    // not refused as unreadable; but a start that opens no ledger beside
+    // one could not revoke the project passes RFD 0025 K7 revokes at every
+    // start with its setting off, so it stays shut too, naming the off
+    // switch that works, and leaves the ledger unchanged (the S7.3
+    // rulings; server issue #76, B1). (No ledger at all is the other
+    // tests' case.) The ordinary entry is an acceptance by a made-up
+    // account: no DID.
     let ordinary = chained(&[
         r#"{"kind":"acceptance","account":"acct-abcdefghijklmnopqrstuvwxyz234567","terms":"1"}"#,
     ]);
     for text in [String::new(), ordinary] {
         let s = Scratch::new("marked-ordinary");
         fs::write(s.data().join("ledger"), &text).unwrap();
-        let mut server = Server::start(&s);
-        server.signal("TERM");
-        assert!(server.wait_exit());
+        let log = stays_shut(&s, None, "keep `[ledger]`");
+        assert!(!log.contains("cannot be checked"), "{log}");
         assert_eq!(fs::read_to_string(s.data().join("ledger")).unwrap(), text);
     }
 }

@@ -154,8 +154,11 @@ lies inside the data directory, compared by the directories' identity
 (device and inode), so neither a link in its path nor another letter case
 on a case-folding file system hides it; and a pass
 file the server would refuse (not a private regular file of its own, a
-`did` or other unknown key, a label not in K7's, two passes for a label
-or a hash, a value out of form). Neither opens the ledger's second copy,
+`did` or other unknown key, two passes for a label or a hash, a value out
+of form, a label not in K7's that no project account in the ledger has).
+A declaration for a label removed from K7's, whose project account the
+ledger holds, is set aside, as the server sets it aside and revokes that
+label's pass (Z17), and a rewrite drops it. Neither opens the ledger's second copy,
 the allowlist or the porter. Neither takes effect until plain `serve` is
 restarted, and the script says so. A rotation waits: rotate only while
 no non-project session is open (Z18). A withdrawal does not: revoking a
@@ -1066,6 +1069,44 @@ class World:
             os.close(self.lock)
             self.lock = None
 
+    def recorded_labels(self):
+        """The labels of the project accounts (`for = "project-sessions"`)
+        in the data directory's own ledger copy, or none if there is no
+        ledger. A line that does not parse, such as a torn last one, is
+        skipped. The server reads the longer of the two copies; this reads
+        only this one, so where they differ it can know fewer labels and
+        refuse a declaration the server would set aside, never the reverse
+        of a refusal."""
+        ledger = os.path.join(self.data, LEDGER)
+        if lstat_or_none(ledger) is None:
+            return set()
+        fd = open_regular(ledger, "the ledger")
+        try:
+            chunks = []
+            while True:
+                chunk = os.read(fd, 1 << 20)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+        finally:
+            os.close(fd)
+        found = set()
+        for line in b"".join(chunks).split(b"\n"):
+            try:
+                entry = json.loads(line)
+            except ValueError:
+                continue
+            records = entry.get("records") if isinstance(entry, dict) else None
+            for r in records if isinstance(records, list) else []:
+                if (
+                    isinstance(r, dict)
+                    and r.get("kind") == "account"
+                    and r.get("for") == "project-sessions"
+                    and isinstance(r.get("label"), str)
+                ):
+                    found.add(r["label"])
+        return found
+
     def read(self, labels):
         """The pass file as [(label, hash, issued, not_after)], in its order, or []
         if there is none. Refuses anything the server's parser
@@ -1092,6 +1133,7 @@ class World:
             os.close(fd)
         if len(raw) > WORLD_FILE_MAX:
             raise Refused(f"{self.file} is too large to be a pass file")
+        recorded = self.recorded_labels()
         where = self.file
         try:
             parsed = tomllib.loads(raw.decode("utf-8"))
@@ -1117,7 +1159,9 @@ class World:
             if set(p) != set(WORLD_KEYS):
                 raise Refused(f"{at} does not hold `label`, `hash`, `issued` and `not_after`")
             label, h, issued, na = p["label"], p["hash"], p["issued"], p["not_after"]
-            if not (isinstance(label, str) and LABEL.fullmatch(label) and label in labels):
+            if not (isinstance(label, str) and LABEL.fullmatch(label)):
+                raise Refused(f"{at}: its `label` is not a label")
+            if label not in labels and label not in recorded:
                 raise Refused(f"{at} names a label not in `project_accounts.labels` (RFD 0025 Z17)")
             if not (isinstance(h, str) and HASH.fullmatch(h)):
                 raise Refused(f"{at}: its `hash` is not a SHA-256 in 64 lowercase hex digits")
@@ -1130,7 +1174,12 @@ class World:
             if any(h == q[1] for q in passes):
                 raise Refused(f"{at}: two declared passes share a hash")
             passes.append((label, h, issued, na))
-        return passes
+        # RFD 0025 Z17, as the S7.3 rulings read it: a declaration for a
+        # label removed from K7's, whose project account the ledger holds,
+        # checked in its form above, is set aside, as the server sets it
+        # aside (its pass revoked at the next start), so `write` leaves it
+        # out of the file it rewrites. One never declared is refused above.
+        return [p for p in passes if p[0] in labels]
 
     def write(self, labels, passes):
         """Writes the pass file, in `labels`' order, as `write_new` does:

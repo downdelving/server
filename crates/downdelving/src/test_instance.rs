@@ -102,7 +102,7 @@ use downdelving_store::enrolment::{
     DeclaredPass, Enrolment, PROJECT_PASS_LIFETIME, Settled, check_declared_time, is_instance_id,
     new_instance,
 };
-use downdelving_store::ledger::{self, FirstEntry, Looked, Record};
+use downdelving_store::ledger::{self, FOR_PROJECT_SESSIONS, FirstEntry, Looked, Record};
 use downdelving_store::{SqliteStore, StoreLook};
 
 use crate::config::{Config, TEST_INSTANCE_FILE, TestInstance, read_test_instance};
@@ -126,6 +126,16 @@ const MARKED_STORE_PLAIN: &str = "the data directory is a scratch test instance'
 /// serves project accounts alone on every plain `serve` (Q4; the
 /// controller's ruling 1).
 pub const DOOR_WITHOUT_K7: &str = "the MCP front door is on (`[mcp] door = true`), and RFD 0025 K7's setting (`[project_accounts] on = true`) is not: on plain `serve` the door is on only while K7's setting is (RFD 0022 S5, Q4). Add K7's setting on his recorded word, or remove the door's, and start again. The server stays shut";
+
+/// Why plain `serve` refuses a start that opens no ledger (no `[ledger]`,
+/// so K7's setting is off: the configuration refuses K7 without it) on a
+/// data directory holding a ledger or a project pass file. RFD 0025 K7
+/// (founding) revokes every live project pass at every start with its
+/// setting off, which binds over RFD 0022 S6's narrower "every start that
+/// opens the ledger" (the S7.3 rulings; server issue #76, B1). A start
+/// that cannot revoke them does not start, and names the off switch that
+/// does.
+pub const K7_OFF_NO_LEDGER: &str = "the data directory holds a ledger or a project pass file, and this start's configuration opens no ledger (it has no `[ledger]`), so it cannot revoke the live project passes that RFD 0025 K7 revokes at every start with its setting off. To turn K7 off, keep `[ledger]` and remove `[project_accounts]` and `[mcp]` from the configuration, then start again (RFD 0022, \"The way back\"). The server stays shut, and nothing was changed";
 
 /// Why `serve --test-instance` refuses RFD 0025 K7's setting: a test
 /// instance's project accounts are its own file's (RFD 0023 U1), and K7's
@@ -205,6 +215,15 @@ fn decide_plain(data: &Path, config: &Config, now: u64) -> Result<Start, String>
             if look.is_marked() {
                 return Err(MARKED_PLAIN.into());
             }
+            // K7 is off here, and no ledger is opened, so nothing could
+            // revoke a project pass this ledger, or a pass file's
+            // declarations, may hold: refused, whatever they hold (see
+            // [`K7_OFF_NO_LEDGER`]).
+            if path_exists(&data.join(LEDGER_FILE))?
+                || path_exists(&data.join(PROJECT_PASSES_FILE))?
+            {
+                return Err(K7_OFF_NO_LEDGER.into());
+            }
             None
         }
         Some(second) if data_exists => {
@@ -260,8 +279,25 @@ fn decide_plain(data: &Path, config: &Config, now: u64) -> Result<Start, String>
     let declared = match &config.project_accounts {
         None => None,
         Some(k7) => {
-            let declared = project_passes::read(&data.join(PROJECT_PASSES_FILE), &k7.labels)
-                .map_err(|e| format!("{e}. The server stays shut, and nothing was changed"))?;
+            // The labels of the project accounts the ledger already holds,
+            // from what was looked at (the longer copy's entries): a label
+            // removed from K7's has its declaration set aside, and one never
+            // declared is refused (RFD 0025 Z17; the S7.3 rulings). With no
+            // ledger yet, none.
+            let recorded: Vec<String> = looked
+                .iter()
+                .flat_map(|l| &l.look.entries)
+                .flat_map(|e| &e.records)
+                .filter_map(|r| match r {
+                    Record::Account { label, for_, .. } if for_ == FOR_PROJECT_SESSIONS => {
+                        Some(label.clone())
+                    }
+                    _ => None,
+                })
+                .collect();
+            let declared =
+                project_passes::read(&data.join(PROJECT_PASSES_FILE), &k7.labels, &recorded)
+                    .map_err(|e| format!("{e}. The server stays shut, and nothing was changed"))?;
             // Plain `serve` refuses a marked ledger, so this is a served
             // world's pass file, held to each pass's own `issued` time.
             for d in &declared {

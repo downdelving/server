@@ -37,9 +37,14 @@
 //! opened or anything listens, it checks every declaration by its own
 //! clock, refuses a terms version other than the accounts' own, creates
 //! the accounts K7 names that are missing, and settles their passes. With
-//! it off, at every start that opens a ledger, it revokes every project
-//! pass, and does not read the pass file. K7 is refused with the porter's
-//! interface and with `--test-instance` (Q4; `crate::config`).
+//! it off, at every start, it revokes every project pass, and does not read
+//! the pass file: RFD 0025 K7 says "at that start", which binds over RFD
+//! 0022 S6's "every start that opens the ledger" (the S7.3 rulings; server
+//! issue #76, B1). So a start with no `[ledger]` on a data directory
+//! holding a ledger or a pass file, which could revoke nothing, is refused,
+//! naming the off switch that works (`test_instance::K7_OFF_NO_LEDGER`).
+//! K7 is refused with the porter's interface and with `--test-instance`
+//! (Q4; `crate::config`).
 //!
 //! *Scratch test instances* (RFD 0023 U2; `crate::test_instance`). Before
 //! anything in the data directory, either ledger copy or the store is
@@ -59,9 +64,9 @@
 //! the server exits non-zero with nothing listening (A6; server issues #12
 //! and #14). When no second copy is configured, a ledger found in the data
 //! directory is still read, before anything is changed and without being
-//! opened or locked (nothing relies on its being checked under a lock), and
-//! one that is not whole or holds a kind this server does not know keeps
-//! the server shut. A scratch test instance's marked ledger (RFD 0023 U2),
+//! opened or locked (nothing relies on its being checked under a lock): one
+//! that is not whole or holds a kind this server does not know keeps the
+//! server shut, and so, for K7's sake (above), does any other. A scratch test instance's marked ledger (RFD 0023 U2),
 //! configured or not, keeps plain `serve` shut by name (J1). Only the porter's
 //! interface writes to the ledger so far, and the interface needs it. The
 //! ledger is one chained file with one writer, held by the run's one
@@ -228,7 +233,9 @@ pub fn run(
             // listens: on, the project accounts are made and their passes
             // settled from the pass file; off, every project pass is
             // revoked, whatever the pass file says (RFD 0022 S6). One or
-            // the other runs at every start that opens a ledger.
+            // the other runs at every start that opens a ledger, and
+            // `decide` refuses a start that opens none where a ledger or
+            // a pass file is (RFD 0025 K7; the S7.3 rulings).
             let mut enrolment = enrolment;
             let gate = match (&mut enrolment, &config.project_accounts, declared) {
                 (Some(enrolment), Some(k7), Some(declared)) => {
@@ -250,6 +257,8 @@ pub fn run(
                     say(project_passes::revoke_all(enrolment, now)?);
                     None
                 }
+                // No ledger, and none in the data directory, nor a pass
+                // file: `decide` refuses this start otherwise (K7).
                 (None, None, _) => None,
             };
             // The store's lock comes before the use log and the socket, so

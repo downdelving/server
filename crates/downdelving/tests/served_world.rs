@@ -15,13 +15,21 @@
 //!   any ledger file is made;
 //! - the pass file refused by name, changing nothing: open to others, a
 //!   link, a `did` key, keys shaped as a pass or a hash (never quoted), a
-//!   label K7 does not name, two passes for one label,
+//!   label K7 does not name that no project account has, two passes for
+//!   one label,
 //!   a past `not_after`, a revoked hash, a DID account's pass's hash; and a
 //!   third label in K7's setting;
 //! - K7 removed: every project pass revoked at that start, the pass file
-//!   not read, the milestone's door bound and answering `look`;
-//! - a label dropped from K7's has its pass revoked and its record kept; the
-//!   milestone's door stays unbound while the front door is on;
+//!   not read, the milestone's door bound and answering `look`; a K7-off
+//!   start that would open no ledger, on a data directory holding one or a
+//!   pass file, refused, naming that off switch (the S7.3 rulings, #76 B1);
+//! - a label dropped from K7's has its pass revoked and its record kept, its
+//!   declaration left in the pass file or not, the start goes on and its
+//!   line names it; put back, it needs a new pass (Z17; the S7.3 rulings);
+//!   the milestone's door
+//!   stays unbound while the front door is on;
+//! - the front door's `initialize` instructions true on a served world
+//!   (K8.2; #76 W1);
 //! - at every start, K7 on or off, no project account keeps more than one
 //!   live pass (the F2 author's and reviewer's note);
 //! - with K7 the allowlist is not read and no binding is written (Q4);
@@ -702,6 +710,7 @@ fn a_bad_pass_file_is_refused_by_name_changing_nothing() {
             "the key on line 1",
             Box::new(|| write(&format!("{} = 1\n{good}", pass_hash(&pass(5))), 0o600)),
         ),
+        // A label K7 does not name and no project account has (Z17).
         (
             "not in `project_accounts.labels`",
             Box::new(|| write(&format!("{good}{}", decl("c", &pass(4), until)), 0o600)),
@@ -802,6 +811,212 @@ fn a_label_dropped_from_k7_has_its_pass_revoked_and_its_record_kept() {
     assert!(opens(&s, &pass(1)));
     assert!(!opens(&s, &pass(2)));
     assert!(s.server_log().contains("1 holding a declared pass"));
+    stop(server);
+}
+
+/// Z17, as the S7.3 rulings read it (#75 item 5, #76 W2): a label removed
+/// from `labels` while the pass file still declares it does not keep the
+/// server shut. Its live pass is revoked at that start, which the start
+/// line names, and its record kept; its pass never opens a session
+/// afterwards, and putting the label back with the old declaration is
+/// refused as revoked, so it needs a fresh `world-issue`. A declaration
+/// for a label K7 never named and no project account has (`c`) is still
+/// refused, changing nothing, as #75 recorded it held.
+#[test]
+fn a_label_dropped_from_k7_but_left_in_the_pass_file_is_revoked_and_the_start_goes_on() {
+    let Some(second) = second_device("sw-dropfile") else {
+        return;
+    };
+    let s = Scratch::new("sw-dropfile");
+    let until = now() + HOUR;
+    declare_passes(&s.data(), &[("a", &pass(1), until), ("b", &pass(2), until)]);
+    stop(start_front(&s, &served(&s, &second, K7_AB)));
+    let b = project_account(&s.data(), "b");
+
+    // `b` leaves `labels`; the pass file is left as it was, and a never
+    // declared label's declaration is added beside it: refused, with
+    // nothing changed, `b`'s pass still live.
+    let file = s.data().join(PROJECT_PASSES);
+    let good = fs::read_to_string(&file).unwrap();
+    fs::write(
+        &file,
+        format!(
+            "{good}[[pass]]\nlabel = \"c\"\nhash = \"{}\"\nissued = {}\nnot_after = {until}\n",
+            pass_hash(&pass(3)),
+            now()
+        ),
+    )
+    .unwrap();
+    let only_a = served(&s, &second, "[\"a\"]");
+    let before = state(&s, &second);
+    refused(
+        &s,
+        &only_a,
+        "pass number 3 names a label not in `project_accounts.labels`",
+    );
+    assert_eq!(state(&s, &second), before);
+    assert!(revoked(&s).is_empty());
+
+    // Without `c`, the start goes on and revokes `b`'s pass, naming it.
+    fs::write(&file, &good).unwrap();
+    let server = start_front(&s, &only_a);
+    assert!(
+        revoked(&s).contains(&pass_hash(&pass(2))),
+        "b's pass is live"
+    );
+    assert!(!revoked(&s).contains(&pass_hash(&pass(1))));
+    assert!(
+        s.server_log().contains(&format!(
+            "removed from the setting, pass revoked at this start (Z17): b {b}"
+        )),
+        "{}",
+        s.server_log()
+    );
+    // `b`'s record stays; no account is made for `c`, nor a pass for it.
+    assert_eq!(project_account(&s.data(), "b"), b);
+    assert!(!ledger_records(&s.data()).iter().any(|r| matches!(
+        r,
+        Record::Account { label, .. } if label == "c"
+    )));
+    assert!(
+        !pass_records(&s)
+            .iter()
+            .any(|(_, h, _)| *h == pass_hash(&pass(3)))
+    );
+    assert!(opens(&s, &pass(1)));
+    assert!(!opens(&s, &pass(2)));
+    stop(server);
+    // Again, with the same file: nothing left to revoke, and b stays out.
+    let server = start_front(&s, &only_a);
+    assert!(!opens(&s, &pass(2)));
+    assert!(
+        s.server_log()
+            .contains("removed from the setting, pass revoked at this start (Z17): none")
+    );
+    stop(server);
+
+    // `b` back in `labels`, its old declaration still in the file: refused
+    // as revoked, and nothing written.
+    let both = served(&s, &second, K7_AB);
+    let before = state(&s, &second);
+    refused(
+        &s,
+        &both,
+        "the pass declared for project account b is revoked",
+    );
+    assert_eq!(state(&s, &second), before);
+    // A fresh pass for `b` opens; the old one never does.
+    declare_passes(&s.data(), &[("a", &pass(1), until), ("b", &pass(4), until)]);
+    let server = start_front(&s, &both);
+    assert!(opens(&s, &pass(4)));
+    assert!(!opens(&s, &pass(2)));
+    assert_eq!(project_account(&s.data(), "b"), b);
+    stop(server);
+    no_pass_or_hash(&s.server_log(), &[pass(1), pass(2), pass(3), pass(4)]);
+}
+
+/// RFD 0025 K7 binds over RFD 0022 S6's "every start that opens the
+/// ledger" (the S7.3 rulings; #76 B1). A start with K7 off whose
+/// configuration opens no ledger, on a data directory holding a ledger or
+/// a project pass file, could not revoke the project passes K7 says it
+/// revokes, so it is refused: exit 1, nothing written, and its message
+/// names the off switch that works. That switch then revokes them.
+#[test]
+fn a_k7_off_start_that_opens_no_ledger_is_refused_where_a_ledger_or_pass_file_is() {
+    let Some(second) = second_device("sw-noledger") else {
+        return;
+    };
+    let s = Scratch::new("sw-noledger");
+    let until = now() + HOUR;
+    declare_passes(&s.data(), &[("a", &pass(1), until), ("b", &pass(2), until)]);
+    stop(start_front(&s, &served(&s, &second, K7_AB)));
+
+    // A configuration with no `[ledger]`, and none at all.
+    let bare = s.root.join("bare.toml");
+    fs::write(&bare, "").unwrap();
+    let refuse = |config: Option<&Path>| {
+        let before = state(&s, &second);
+        let log_before = s.server_log().len();
+        // Killed on drop if it started after all.
+        let mut server = Server {
+            child: Server::spawn_args(&s, config, &[]),
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        let status = loop {
+            if let Some(status) = server.child.try_wait().unwrap() {
+                break status;
+            }
+            assert!(std::time::Instant::now() < deadline, "it did not exit");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert_eq!(status.code(), Some(1), "{}", s.server_log());
+        let log = s.server_log()[log_before..].to_string();
+        for says in [
+            "RFD 0025 K7",
+            "keep `[ledger]`",
+            "remove `[project_accounts]` and `[mcp]`",
+            "nothing was changed",
+        ] {
+            assert!(log.contains(says), "expected {says:?} in:\n{log}");
+        }
+        assert!(!s.socket().exists() && !front_socket(&s).exists());
+        assert_eq!(state(&s, &second), before);
+        no_pass_or_hash(&log, &[pass(1), pass(2)]);
+    };
+    refuse(None);
+    refuse(Some(&bare));
+    assert!(revoked(&s).is_empty(), "a revocation was written");
+
+    // A pass file alone, with no ledger, is refused the same way.
+    let t = Scratch::new("sw-noledger-file");
+    declare_passes(&t.data(), &[("a", &pass(5), until)]);
+    let before = tree(&t.data());
+    let mut server = Server {
+        child: Server::spawn_args(&t, None, &[]),
+    };
+    assert!(!server.wait_exit(), "the server started");
+    let log = t.server_log();
+    assert!(log.contains("keep `[ledger]`"), "{log}");
+    assert_eq!(tree(&t.data()), before);
+
+    // The off switch it names: keep `[ledger]`, drop the rest.
+    stop(Server::start_with(&s, &way_back(&s, &second)));
+    let gone = revoked(&s);
+    for p in [pass(1), pass(2)] {
+        assert!(gone.contains(&pass_hash(&p)), "not revoked");
+    }
+}
+
+/// RFD 0025 K8.2 (#76 W1): the front door's `initialize` instructions are
+/// one neutral text, true on any world, so a served world's door does not
+/// call itself a test instance.
+#[test]
+fn the_front_doors_instructions_are_true_on_a_served_world() {
+    let Some(second) = second_device("sw-init") else {
+        return;
+    };
+    let s = Scratch::new("sw-init");
+    declare_passes(&s.data(), &[("a", &pass(1), now() + HOUR)]);
+    let server = start_front(&s, &served(&s, &second, "[\"a\"]"));
+    let mut stream = UnixStream::connect(front_socket(&s)).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(15)))
+        .unwrap();
+    writeln!(stream, "{}", pass(1)).unwrap();
+    writeln!(
+        stream,
+        r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{"protocolVersion":"2025-06-18","capabilities":{{}},"clientInfo":{{"name":"t","version":"0"}}}}}}"#
+    )
+    .unwrap();
+    let mut line = String::new();
+    BufReader::new(&stream).read_line(&mut line).unwrap();
+    let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+    let said = v["result"]["instructions"].as_str().unwrap().to_string();
+    assert!(said.contains("Downdelving"), "{said}");
+    for never in ["test instance", "scratch", "served", "project", "owner"] {
+        assert!(!said.to_lowercase().contains(never), "{said}");
+    }
+    drop(stream);
     stop(server);
 }
 

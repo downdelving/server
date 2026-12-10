@@ -222,7 +222,10 @@ pub static MCP_FRONT_DOOR: Door = Door {
     project_accounts: Some(PROJECT_ACCOUNTS_SETTING),
     not_bound_when: None,
     log: crate::front::DOOR_LOG,
-    instructions: "This is Downdelving's MCP front door, on a test instance. Call `wait` with a timeout of 0 first: it shows what this session is told as it opens.",
+    // One neutral text, true on every world it is bound on, a test
+    // instance or a served one, and the same whatever account opens the
+    // session (RFD 0025 K8.2; server issue #76, W1).
+    instructions: "This is Downdelving's MCP front door. Call `wait` with a timeout of 0 first: it shows what this session is told as it opens.",
     transport: Transport::UnixSocket,
     socket_dir: "mcp",
     socket_name: "mcp.sock",
