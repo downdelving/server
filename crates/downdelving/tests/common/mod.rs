@@ -54,8 +54,14 @@ pub struct Scratch {
 
 impl Scratch {
     pub fn new(tag: &str) -> Scratch {
+        Scratch::new_in(&std::env::temp_dir(), tag)
+    }
+
+    /// [`Scratch::new`], under `base` rather than the temporary directory
+    /// (a LazyFS mount, for the use log's crash test).
+    pub fn new_in(base: &Path, tag: &str) -> Scratch {
         // Short, because a Unix socket's path is limited to about 100 bytes.
-        let root = std::env::temp_dir().join(format!("dd-{tag}-{}", std::process::id()));
+        let root = base.join(format!("dd-{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixture/world");
         copy_tree(&fixture, &root.join("world"));

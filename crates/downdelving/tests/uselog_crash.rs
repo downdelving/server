@@ -27,9 +27,11 @@
 //!   `stop` that names no unanswered call and no open session.
 //!
 //! *What it does not show.* That any storage keeps what was synced across a
-//! power loss: a process kill leaves the kernel's page cache intact, so a
-//! missing `fsync` does not show here (RFD 0026 PL1, "What is risked"; the
-//! store's LazyFS run is the nearest thing, and covers only the store).
+//! power loss (RFD 0026 PL1, "What is risked"). And a process kill leaves
+//! the kernel's page cache intact, so a missing `fsync` does not show in
+//! the plain kill loop; it shows in the same loop on LazyFS
+//! ([`lazyfs_clear_cache`], Linux only), which drops everything unsynced
+//! after each kill.
 //!
 //! *How.* The parent, this test, is the client. It writes a world of five
 //! rooms in a ring (`east` and `west` from each) into a scratch directory,
@@ -66,6 +68,9 @@
 //! ```text
 //! DD_CRASH_ITERATIONS=1000 cargo test -p downdelving --test uselog_crash -- --ignored --exact kill_loop_long --nocapture
 //! ```
+//!
+//! The LazyFS run needs a LazyFS mount; `scripts/lazyfs-crash-test.sh` sets
+//! one up and runs it, weekly in the `crash` workflow.
 
 mod common;
 
@@ -131,30 +136,34 @@ fn seed() -> u64 {
 
 /// Replaces the scratch directory's world with the ring.
 fn write_ring(world: &Path) {
+    // Synced, so that LazyFS's dropping what is unsynced (see
+    // `lazyfs_clear_cache`) leaves the world whole.
+    let put = |path: PathBuf, text: &str| {
+        let mut f = fs::File::create(&path).unwrap();
+        f.write_all(text.as_bytes()).unwrap();
+        f.sync_all().unwrap();
+    };
     let _ = fs::remove_dir_all(world);
     let places = world.join("areas/ring/places");
     fs::create_dir_all(&places).unwrap();
     fs::create_dir_all(world.join("characters")).unwrap();
-    fs::write(
+    put(
         world.join("world.toml"),
         "# The use log's crash test: not canon.\nformat = 1\nstart = [\"areas/ring/places/r0\"]\nclock_scale = 1\n",
-    )
-    .unwrap();
-    fs::write(world.join("areas/ring/area.toml"), "name = \"Ring\"\n").unwrap();
-    fs::write(
+    );
+    put(world.join("areas/ring/area.toml"), "name = \"Ring\"\n");
+    put(
         world.join("characters/walker.md"),
         "+++\nname = \"Walker\"\n+++\n\nWalks the ring.\n",
-    )
-    .unwrap();
+    );
     for n in 0..ROOMS {
         let (east, west) = ((n + 1) % ROOMS, (n + ROOMS - 1) % ROOMS);
-        fs::write(
+        put(
             places.join(format!("r{n}.md")),
-            format!(
+            &format!(
                 "+++\nname = \"Room {n}\"\n\n[[exits]]\nname = \"east\"\nto = \"areas/ring/places/r{east}\"\n\n[[exits]]\nname = \"west\"\nto = \"areas/ring/places/r{west}\"\n+++\n\nRoom {n} of the ring.\n"
             ),
-        )
-        .unwrap();
+        );
     }
 }
 
@@ -783,12 +792,18 @@ fn last_run(s: &Scratch, st: &mut State) -> Result<(), String> {
     }
 }
 
-/// Runs the loop with `iterations` kills, and panics with the seed and the
-/// kept directory if a check fails.
-fn kill_loop_of(tag: &str, iterations: u64) -> Stats {
+/// Runs the loop with `iterations` kills in a scratch directory under
+/// `base`, calling `after_kill` after each kill and before its check, and
+/// panics with the seed and the kept directory if a check fails.
+fn kill_loop_of(
+    base: &Path,
+    tag: &str,
+    iterations: u64,
+    after_kill: &mut dyn FnMut() -> Result<(), String>,
+) -> Stats {
     let seed = seed();
     println!("use log crash test {tag}: seed {seed} (repeat with DD_CRASH_SEED={seed})");
-    let s = Scratch::new(tag);
+    let s = Scratch::new_in(base, tag);
     write_ring(&s.world());
     let mut r = Rng::new(seed);
     let mut st = State {
@@ -800,6 +815,7 @@ fn kill_loop_of(tag: &str, iterations: u64) -> Stats {
     let mut outcome = Ok(());
     for k in 0..iterations {
         let step = one_run(&s, &mut r, &mut st, &mut stats)
+            .and_then(|sent| after_kill().map(|()| sent))
             .and_then(|sent| check(&s, &mut st, &sent, &mut stats))
             .and_then(|()| {
                 if r.below(4) == 0 && tear(&s, &mut st, &mut r)? {
@@ -817,7 +833,7 @@ fn kill_loop_of(tag: &str, iterations: u64) -> Stats {
         outcome.and_then(|()| last_run(&s, &mut st).map_err(|w| format!("last run: {w}")));
     if let Err(why) = outcome {
         // Kept for a look: the scratch directory removes itself on drop.
-        let kept = std::env::temp_dir().join(format!("dd-uselog-crash-{seed:x}"));
+        let kept = base.join(format!("dd-uselog-crash-{seed:x}"));
         let _ = fs::remove_dir_all(&kept);
         let _ = fs::rename(&s.root, &kept);
         panic!(
@@ -836,7 +852,7 @@ fn kill_loop_of(tag: &str, iterations: u64) -> Stats {
 /// The kill loop, kept short for every `cargo test`.
 #[test]
 fn kill_loop() {
-    let stats = kill_loop_of("ulk", 30);
+    let stats = kill_loop_of(&std::env::temp_dir(), "ulk", 30, &mut || Ok(()));
     assert_eq!(stats.iterations, 30);
 }
 
@@ -848,6 +864,89 @@ fn kill_loop_long() {
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(500);
-    let stats = kill_loop_of("ulkl", iterations);
+    let stats = kill_loop_of(&std::env::temp_dir(), "ulkl", iterations, &mut || Ok(()));
+    assert_eq!(stats.iterations, iterations);
+}
+
+/// The same loop and checks with the data directory on LazyFS (Ramos et
+/// al., VLDB 2024), a FUSE filesystem that keeps written data in its own
+/// cache until it is synced. After each kill the parent has it drop that
+/// cache (`lazyfs::clear-cache`), so whatever was written and not synced is
+/// lost, as a power cut of the whole machine on flush-honouring storage
+/// would lose it; then it checks, through the mount, as above.
+///
+/// What it adds to the kill loop: a record written and not synced before
+/// its act (a missing `fsync`) shows here, as a commit without its `call`
+/// record or an answered call without its records, and not there. What it
+/// does not cover: a missing `fsync` of a directory, since LazyFS passes
+/// creates, renames and unlinks straight to the disk beneath; nor any
+/// device question. The world files are written synced (`write_ring`).
+///
+/// Needs `DD_LAZYFS_UL_DIR`, a directory on the mount; `DD_LAZYFS_UL_FIFO`,
+/// its faults FIFO; and `DD_LAZYFS_UL_DONE_FIFO`, its
+/// `fifo_path_completed`. Without them it is skipped. A mount of its own,
+/// not the store's test's: LazyFS writes to its completion FIFO after each
+/// command, and the store's test closes its reader when it ends.
+/// `DD_CRASH_ITERATIONS` sets the kills (200 if unset).
+/// `scripts/lazyfs-crash-test.sh` sets all this up.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "needs a LazyFS mount; see scripts/lazyfs-crash-test.sh"]
+fn lazyfs_clear_cache() {
+    let (Ok(dir), Ok(fifo), Ok(done)) = (
+        std::env::var("DD_LAZYFS_UL_DIR"),
+        std::env::var("DD_LAZYFS_UL_FIFO"),
+        std::env::var("DD_LAZYFS_UL_DONE_FIFO"),
+    ) else {
+        println!("skipped: the DD_LAZYFS_UL_ variables are not all set");
+        return;
+    };
+    let iterations = std::env::var("DD_CRASH_ITERATIONS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(200);
+    // Every open, write and read of a FIFO is on a thread of its own and
+    // waited for at most `WAIT`, so a LazyFS that has died fails the test
+    // rather than hanging it. The completion FIFO is read for the whole run
+    // by one thread, since closing it between commands would break LazyFS's
+    // writes to it.
+    const WAIT: Duration = Duration::from_secs(20);
+    let (tx, answers) = mpsc::channel();
+    std::thread::spawn(move || match fs::File::open(&done) {
+        Ok(f) => {
+            for line in BufReader::new(f).lines() {
+                let end = line.is_err();
+                if tx.send(line).is_err() || end {
+                    break;
+                }
+            }
+        }
+        Err(e) => {
+            let _ = tx.send(Err(e));
+        }
+    });
+    let mut clear = || -> Result<(), String> {
+        let (tx, sent) = mpsc::channel();
+        let path = fifo.clone();
+        std::thread::spawn(move || {
+            let r = fs::OpenOptions::new()
+                .write(true)
+                .open(&path)
+                .and_then(|mut f| f.write_all(b"lazyfs::clear-cache\n"));
+            let _ = tx.send(r);
+        });
+        match sent.recv_timeout(WAIT) {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => return Err(format!("cannot write {fifo}: {e}")),
+            Err(_) => return Err(format!("LazyFS took no command on {fifo} within {WAIT:?}")),
+        }
+        match answers.recv_timeout(WAIT) {
+            Ok(Ok(line)) if line.trim() == "finished::clear-cache" => Ok(()),
+            Ok(Ok(line)) => Err(format!("LazyFS answered {line:?} to clear-cache")),
+            Ok(Err(e)) => Err(format!("cannot read LazyFS's answer: {e}")),
+            Err(_) => Err(format!("LazyFS did not answer clear-cache within {WAIT:?}")),
+        }
+    };
+    let stats = kill_loop_of(Path::new(&dir), "ulz", iterations, &mut clear);
     assert_eq!(stats.iterations, iterations);
 }

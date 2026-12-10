@@ -1,20 +1,24 @@
 #!/usr/bin/env bash
-# Runs the store's crash tests on LazyFS, on an Ubuntu machine such as a
-# GitHub runner. Linux only. The `crash` workflow,
+# Runs the store's and the use log's crash tests on LazyFS, on an Ubuntu
+# machine such as a GitHub runner. Linux only. The `crash` workflow,
 # .github/workflows/crash.yml, runs it.
 #
 # It installs LazyFS's build dependencies with apt (so it needs sudo), builds
 # LazyFS at a pinned commit, mounts it twice (one mount for the data
 # directory, one for the ledger's second copy, so that they are on different
 # devices as RFD 0006 P32 requires), runs `lazyfs_clear_cache` from
-# crates/store/tests/crash.rs against the mounts, and unmounts. The test
-# itself, and what it does and does not show, is documented there: it tests
-# write ordering and recovery when all unsynced data is lost, not whether
-# any real disk honours a flush.
+# crates/store/tests/crash.rs against the mounts; then mounts it a third time
+# and runs `lazyfs_clear_cache` from crates/downdelving/tests/uselog_crash.rs
+# (the real server, its data directory on the mount) against that; and
+# unmounts. Each test, and what it does and does not show, is documented in
+# its file: they test write ordering and recovery when all unsynced data is
+# lost, not whether any real disk honours a flush. The use log's test has a
+# mount of its own because LazyFS writes to its completion FIFO after every
+# command, and the store's test closes its reader of that FIFO when it ends.
 #
 # LazyFS: https://github.com/dsrhaslab/lazyfs (Ramos et al., VLDB 2024).
-# DD_CRASH_ITERATIONS sets the number of kills (the test's default if unset);
-# DD_CRASH_SEED repeats a run.
+# DD_CRASH_ITERATIONS sets the number of kills in each test (the tests'
+# defaults if unset); DD_CRASH_SEED repeats a run.
 #
 # On Ubuntu 24.04 (noble) the FUSE packages are installed at pinned
 # versions, from the release pocket so that they stay available; g++ and
@@ -54,13 +58,14 @@ git -C "$src" checkout -q FETCH_HEAD
 (cd "$src/lazyfs" && ./build.sh)
 
 pids=()
+names=()
 cleanup() {
-  for name in data second; do
+  for name in "${names[@]}"; do
     fusermount3 -u "$work/$name/mnt" 2>/dev/null ||
       fusermount3 -uz "$work/$name/mnt" 2>/dev/null || true
   done
   for p in "${pids[@]}"; do kill "$p" 2>/dev/null || true; done
-  for name in data second; do
+  for name in "${names[@]}"; do
     if [ -f "$work/$name/lazyfs.log" ]; then
       echo "== LazyFS's log for $name (last 30 lines)"
       tail -n 30 "$work/$name/lazyfs.log" || true
@@ -97,6 +102,7 @@ EOF
     -o modules=subdir -o subdir="$dir/root" -f > "$dir/lazyfs.log" 2>&1 &
   local pid=$!
   pids+=("$pid")
+  names+=("$1")
   for _ in $(seq 1 60); do
     if mountpoint -q "$dir/mnt"; then return 0; fi
     if ! kill -0 "$pid" 2>/dev/null; then
@@ -109,12 +115,12 @@ EOF
   return 1
 }
 
-# Both LazyFS processes must be running: the test fails after a timeout if
-# one dies, and this says which.
+# Every LazyFS process mounted so far must be running: a test fails after a
+# timeout if one dies, and this says which.
 lazyfs_alive() {
   local name
   local i=0
-  for name in data second; do
+  for name in "${names[@]}"; do
     if ! kill -0 "${pids[$i]}" 2>/dev/null; then
       echo "LazyFS for $name (pid ${pids[$i]}) is not running; see its log below" >&2
       return 1
@@ -144,5 +150,25 @@ lazyfs_alive
 # The test skips itself when its variables are unset; make sure it ran.
 grep -q "crash test lazyfs: Stats" "$out" || {
   echo "the LazyFS crash test did not run" >&2
+  exit 1
+}
+
+mount_lazyfs uselog
+lazyfs_alive
+
+echo "== running the use log's crash test on LazyFS"
+out="$work/uselog-test.log"
+DD_LAZYFS_UL_DIR="$work/uselog/mnt" \
+DD_LAZYFS_UL_FIFO="$work/uselog/faults.fifo" \
+DD_LAZYFS_UL_DONE_FIFO="$work/uselog/done.fifo" \
+  cargo test --locked -p downdelving --test uselog_crash lazyfs_clear_cache -- \
+  --ignored --exact --nocapture 2>&1 | tee "$out" || {
+  lazyfs_alive || true
+  exit 1
+}
+lazyfs_alive
+
+grep -q "use log crash test ulz: Stats" "$out" || {
+  echo "the use log's LazyFS crash test did not run" >&2
   exit 1
 }
