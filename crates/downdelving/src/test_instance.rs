@@ -127,6 +127,16 @@ const MARKED_STORE_PLAIN: &str = "the data directory is a scratch test instance'
 /// controller's ruling 1).
 pub const DOOR_WITHOUT_K7: &str = "the MCP front door is on (`[mcp] door = true`), and RFD 0025 K7's setting (`[project_accounts] on = true`) is not: on plain `serve` the door is on only while K7's setting is (RFD 0022 S5, Q4). Add K7's setting on his recorded word, or remove the door's, and start again. The server stays shut";
 
+/// Why plain `serve` refuses a start that opens no ledger (no `[ledger]`,
+/// so K7's setting is off: the configuration refuses K7 without it) on a
+/// data directory holding a ledger or a project pass file. RFD 0025 K7
+/// (founding) revokes every live project pass at every start with its
+/// setting off, which binds over RFD 0022 S6's narrower "every start that
+/// opens the ledger" (the S7.3 rulings; server issue #76, B1). A start
+/// that cannot revoke them does not start, and names the off switch that
+/// does.
+pub const K7_OFF_NO_LEDGER: &str = "the data directory holds a ledger or a project pass file, and this start's configuration opens no ledger (it has no `[ledger]`), so it cannot revoke the live project passes that RFD 0025 K7 revokes at every start with its setting off. To turn K7 off, keep `[ledger]` and remove `[project_accounts]` and `[mcp]` from the configuration, then start again (RFD 0022, \"The way back\"). The server stays shut, and nothing was changed";
+
 /// Why `serve --test-instance` refuses RFD 0025 K7's setting: a test
 /// instance's project accounts are its own file's (RFD 0023 U1), and K7's
 /// are a served world's (RFD 0022 S6).
@@ -204,6 +214,15 @@ fn decide_plain(data: &Path, config: &Config, now: u64) -> Result<Start, String>
                 .map_err(|e| format!("the ledger cannot be checked: {e}"))?;
             if look.is_marked() {
                 return Err(MARKED_PLAIN.into());
+            }
+            // K7 is off here, and no ledger is opened, so nothing could
+            // revoke a project pass this ledger, or a pass file's
+            // declarations, may hold: refused, whatever they hold (see
+            // [`K7_OFF_NO_LEDGER`]).
+            if path_exists(&data.join(LEDGER_FILE))?
+                || path_exists(&data.join(PROJECT_PASSES_FILE))?
+            {
+                return Err(K7_OFF_NO_LEDGER.into());
             }
             None
         }

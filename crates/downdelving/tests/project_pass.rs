@@ -1491,8 +1491,13 @@ fn world_modes_refuse_a_pass_file_the_server_would_refuse() {
     check("not a setting");
     let err = String::from_utf8_lossy(&w.issue("b", &[]).stderr).to_string();
     assert!(!err.contains("0000000007"), "{err}");
+    // A label K7 does not name is set aside, as the server sets it aside
+    // (RFD 0025 Z17; the S7.3 rulings), and a rewrite drops it.
     rewrite(&good.replace("label = \"a\"", "label = \"c\""), 0o600);
-    check("not in");
+    ok(&w.issue("b", &[]));
+    let labels: Vec<String> = w.declared().into_iter().map(|d| d.0).collect();
+    assert_eq!(labels, ["b"]);
+    rewrite(&good, 0o600);
     rewrite(&format!("{good}{good}"), 0o600);
     check("at most one pass");
     rewrite(&good.replace("hash = \"", "hash = \"X"), 0o600);

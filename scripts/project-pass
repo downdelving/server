@@ -154,8 +154,10 @@ lies inside the data directory, compared by the directories' identity
 (device and inode), so neither a link in its path nor another letter case
 on a case-folding file system hides it; and a pass
 file the server would refuse (not a private regular file of its own, a
-`did` or other unknown key, a label not in K7's, two passes for a label
-or a hash, a value out of form). Neither opens the ledger's second copy,
+`did` or other unknown key, two passes for a label or a hash, a value out
+of form). A declaration for a label not in K7's is set aside, as the
+server sets it aside and revokes that label's pass (Z17), and a rewrite
+drops it. Neither opens the ledger's second copy,
 the allowlist or the porter. Neither takes effect until plain `serve` is
 restarted, and the script says so. A rotation waits: rotate only while
 no non-project session is open (Z18). A withdrawal does not: revoking a
@@ -1117,8 +1119,8 @@ class World:
             if set(p) != set(WORLD_KEYS):
                 raise Refused(f"{at} does not hold `label`, `hash`, `issued` and `not_after`")
             label, h, issued, na = p["label"], p["hash"], p["issued"], p["not_after"]
-            if not (isinstance(label, str) and LABEL.fullmatch(label) and label in labels):
-                raise Refused(f"{at} names a label not in `project_accounts.labels` (RFD 0025 Z17)")
+            if not (isinstance(label, str) and LABEL.fullmatch(label)):
+                raise Refused(f"{at}: its `label` is not a label")
             if not (isinstance(h, str) and HASH.fullmatch(h)):
                 raise Refused(f"{at}: its `hash` is not a SHA-256 in 64 lowercase hex digits")
             if type(issued) is not int or not 0 <= issued < 2**63:
@@ -1130,7 +1132,11 @@ class World:
             if any(h == q[1] for q in passes):
                 raise Refused(f"{at}: two declared passes share a hash")
             passes.append((label, h, issued, na))
-        return passes
+        # RFD 0025 Z17, as the S7.3 rulings read it: a declaration for a
+        # label K7 does not name, checked in its form above, is set aside,
+        # as the server sets it aside (its pass revoked at the next start),
+        # so `write` leaves it out of the file it rewrites.
+        return [p for p in passes if p[0] in labels]
 
     def write(self, labels, passes):
         """Writes the pass file, in `labels`' order, as `write_new` does:

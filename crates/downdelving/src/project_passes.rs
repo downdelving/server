@@ -26,8 +26,10 @@
 //! only these keys, each in its form: any other key is refused, by name if
 //! it is a DID, a genesis or an account and by its line otherwise, never
 //! quoted, since a key too could be a pass or a hash. A file with another
-//! hard link is refused. A label not in `project_accounts.labels`, a label given
-//! twice and a hash given twice are refused too. It is opened without
+//! hard link is refused. A label given twice and a hash given twice are
+//! refused too. A declaration for a label not in `project_accounts.labels`
+//! is checked in its form and then set aside, so that account's pass is
+//! revoked (RFD 0025 Z17; see [`parse`]). It is opened without
 //! following a link and without blocking, and what is read is checked
 //! against what was looked at, so neither a link nor a FIFO put in its place
 //! after the look is read. No error quotes a value from it, and the TOML
@@ -99,11 +101,6 @@ pub fn parse(text: &str, labels: &[String]) -> Result<Vec<DeclaredPass>, String>
             .and_then(Value::as_str)
             .filter(|l| is_label(l))
             .ok_or(format!("{at}: its `label` is not a label"))?;
-        if !labels.iter().any(|l| l == label) {
-            return Err(format!(
-                "{at} names a label not in `project_accounts.labels` (RFD 0025 Z17)"
-            ));
-        }
         let hash = p
             .get("hash")
             .and_then(Value::as_str)
@@ -140,6 +137,16 @@ pub fn parse(text: &str, labels: &[String]) -> Result<Vec<DeclaredPass>, String>
             not_after,
         });
     }
+    // RFD 0025 Z17, as the S7.3 rulings read it (server issues #75, #76
+    // W2): a label removed from `labels` has its pass revoked at the next
+    // start and its record kept, and the start goes on. So a declaration
+    // for a label K7 does not name, checked in its form above like any
+    // other, is set aside here: its account, if it has one, is left with no
+    // declaration, so `Enrolment::settle_project_passes` revokes its pass,
+    // and `gate` leaves it out of the door's set. Put back in `labels`, the
+    // label's old declaration names a revoked hash, which is refused, so it
+    // needs a new pass from `scripts/project-pass world-issue`.
+    passes.retain(|d| labels.contains(&d.label));
     Ok(passes)
 }
 
@@ -474,9 +481,9 @@ mod tests {
             ),
             ("pass = 1\n".into(), "list of tables"),
             ("pass = [1]\n".into(), "not a table"),
-            // A label not in K7's, a third, a label given twice.
-            (pass("c", HASH_A), "not in `project_accounts.labels`"),
+            // A label out of its form, a label given twice.
             (pass("A", HASH_A), "label"),
+            (format!("{}{ok}", pass("A", HASH_B)), "label"),
             (format!("{ok}{}", pass("a", HASH_B)), "at most one pass"),
             (format!("{ok}{}", pass("b", HASH_A)), "share a hash"),
             // Each field in its form.
@@ -522,9 +529,23 @@ mod tests {
                 assert!(!e.contains(value), "{e}");
             }
         }
-        // A label K7 does not name, though the file is otherwise right.
-        let e = parse(&pass("b", HASH_B), &["a".to_string()]).unwrap_err();
-        assert!(e.contains("not in `project_accounts.labels`"), "{e}");
+    }
+
+    /// RFD 0025 Z17, as the S7.3 rulings read it: a declaration for a label
+    /// K7 does not name is set aside, not refused, once it is in its form;
+    /// one out of its form is still refused, and so is a hash it shares.
+    #[test]
+    fn a_label_k7_does_not_name_is_set_aside() {
+        let a = vec!["a".to_string()];
+        let got = parse(&format!("{}{}", pass("a", HASH_A), pass("b", HASH_B)), &a).unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].label, "a");
+        assert!(parse(&pass("b", HASH_B), &a).unwrap().is_empty());
+        assert!(parse(&pass("c", HASH_B), &labels()).unwrap().is_empty());
+        let bad = pass("b", HASH_B).replace("1765000000", "-1");
+        assert!(parse(&bad, &a).unwrap_err().contains("not_after"));
+        let shared = format!("{}{}", pass("a", HASH_A), pass("b", HASH_A));
+        assert!(parse(&shared, &a).unwrap_err().contains("share a hash"));
     }
 
     fn scratch(tag: &str) -> PathBuf {
