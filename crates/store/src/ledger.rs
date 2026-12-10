@@ -880,23 +880,28 @@ const GENESIS_PAST_ENTRY_0: &str =
     "shows a genesis record after entry 0, where this server never writes one";
 
 /// Checks a torn last line, which [`open`] would cut, for every record kind
-/// it shows, without parsing it (it is torn). Every `"kind"` key must be
-/// followed, as this module writes it, by `:"`, a value of lowercase letters
-/// and hyphens, and a closing quote, and the value must be a kind this
-/// server knows other than `genesis`; where the line ends part way, what is
-/// there must be the start of that form and of such a kind. Anything else,
-/// an escape or a space included, is refused: the line may hold a kind
-/// this server does not know, or a test instance's mark. A line torn before
-/// its first record's kind shows none and passes, as there is nothing to
-/// see.
+/// it shows, without parsing it (it is torn). It walks the line keeping
+/// track of JSON strings, so that only a `"kind"` that starts outside a
+/// string and is followed by `:` is taken as a record's kind; a string
+/// `"kind"` elsewhere, such as an account labelled `kind`, is a value and
+/// passes (the review of #80, I1). Every such key must be followed, as this
+/// module writes it, by `:"`, a value of lowercase letters and hyphens, and
+/// a closing quote, and the value must be a kind this server knows other
+/// than `genesis`; where the line ends part way, what is there must be the
+/// start of that form and of such a kind. Anything else, an escape or a
+/// space included, is refused: the line may hold a kind this server does
+/// not know, or a test instance's mark. A line torn before its first
+/// record's kind shows none and passes, as there is nothing to see.
 ///
 /// `first` says the line would be entry 0, with no whole entry before it.
-/// Only there may it be a mark ([`TORN_GENESIS`]), and so only there is a
-/// line torn right after `"kind":"`, whose empty value starts `genesis` as
-/// it starts every kind, refused as one (J1). After a whole entry such a
-/// line is an ordinary append's that never finished, and passes; a value
-/// that is `genesis` or starts it, `g` and on, is refused there as
-/// [`GENESIS_PAST_ENTRY_0`] (the review of #79).
+/// Only there may it be a mark ([`TORN_GENESIS`]), and a mark stands alone
+/// in entry 0 (U2); so only a line torn right after entry 0's first
+/// `"kind":"`, whose empty value starts `genesis` as it starts every kind,
+/// is refused as one (J1). Once a whole kind has been seen, or after a
+/// whole entry, such a line is an ordinary append's that never finished,
+/// and passes (the reviews of #79 and #80, I2); a value that is `genesis`
+/// or starts it, `g` and on, is still refused, as [`TORN_GENESIS`] in entry
+/// 0 and as [`GENESIS_PAST_ENTRY_0`] after it.
 fn torn_kinds_known(tail: &[u8], first: bool) -> Result<(), String> {
     let genesis = || {
         if first {
@@ -905,45 +910,78 @@ fn torn_kinds_known(tail: &[u8], first: bool) -> Result<(), String> {
             GENESIS_PAST_ENTRY_0
         }
     };
+    const FORM: &str = "holds a record kind not in the form this server writes";
     const KEY: &[u8] = b"\"kind\"";
+    // Whether a whole kind has been seen earlier in the line.
+    let mut seen = false;
     let mut at = 0;
-    while let Some(found) = tail[at..].windows(KEY.len()).position(|w| w == KEY) {
-        let rest = &tail[at + found + KEY.len()..];
-        if rest.len() < 2 {
-            if !b":\"".starts_with(rest) {
-                return Err("holds a record kind not in the form this server writes".into());
-            }
-            return Ok(());
+    while at < tail.len() {
+        if tail[at] != b'"' {
+            at += 1;
+            continue;
         }
-        if &rest[..2] != b":\"" {
-            return Err("holds a record kind not in the form this server writes".into());
-        }
-        let value = &rest[2..];
-        let end = value
-            .iter()
-            .position(|&b| !(b.is_ascii_lowercase() || b == b'-'));
-        match end {
-            Some(n) if value[n] == b'"' => {
-                if &value[..n] == GENESIS_KIND.as_bytes() {
-                    return Err(genesis().into());
-                }
-                if !KNOWN_KINDS.iter().any(|k| k.as_bytes() == &value[..n]) {
-                    return Err("holds a record kind this server does not know".into());
-                }
-                at += found + KEY.len() + 2 + n + 1;
-            }
-            Some(_) => {
-                return Err("holds a record kind not in the form this server writes".into());
-            }
-            None => {
-                if GENESIS_KIND.as_bytes().starts_with(value) && (first || !value.is_empty()) {
-                    return Err(genesis().into());
-                }
-                if !KNOWN_KINDS.iter().any(|k| k.as_bytes().starts_with(value)) {
-                    return Err("holds a record kind this server does not know".into());
+        // A string starts here, outside any other.
+        let after = &tail[at + 1..];
+        if tail[at..].starts_with(KEY) && tail.get(at + KEY.len()).is_none_or(|&b| b == b':') {
+            // A key `"kind"`, or the line ends right after `"kind"`.
+            let rest = &tail[at + KEY.len()..];
+            if rest.len() < 2 {
+                if !b":\"".starts_with(rest) {
+                    return Err(FORM.into());
                 }
                 return Ok(());
             }
+            if &rest[..2] != b":\"" {
+                return Err(FORM.into());
+            }
+            let value = &rest[2..];
+            let end = value
+                .iter()
+                .position(|&b| !(b.is_ascii_lowercase() || b == b'-'));
+            match end {
+                Some(n) if value[n] == b'"' => {
+                    if &value[..n] == GENESIS_KIND.as_bytes() {
+                        return Err(genesis().into());
+                    }
+                    if !KNOWN_KINDS.iter().any(|k| k.as_bytes() == &value[..n]) {
+                        return Err("holds a record kind this server does not know".into());
+                    }
+                    seen = true;
+                    at += KEY.len() + 2 + n + 1;
+                }
+                Some(_) => return Err(FORM.into()),
+                None => {
+                    let may_be_mark = first && !seen;
+                    if GENESIS_KIND.as_bytes().starts_with(value)
+                        && (may_be_mark || !value.is_empty())
+                    {
+                        return Err(genesis().into());
+                    }
+                    if !KNOWN_KINDS.iter().any(|k| k.as_bytes().starts_with(value)) {
+                        return Err("holds a record kind this server does not know".into());
+                    }
+                    return Ok(());
+                }
+            }
+            continue;
+        }
+        // Any other string: skip to its closing quote, past escapes. A line
+        // torn inside it ends here.
+        let mut i = 0;
+        let mut escaped = false;
+        let close = loop {
+            match after.get(i) {
+                None => break None,
+                Some(_) if escaped => escaped = false,
+                Some(b'\\') => escaped = true,
+                Some(b'"') => break Some(i),
+                Some(_) => {}
+            }
+            i += 1;
+        };
+        match close {
+            Some(i) => at += 1 + i + 1,
+            None => return Ok(()),
         }
     }
     Ok(())
@@ -970,7 +1008,7 @@ fn look_inner(primary: &Path, second: &Path, devices: bool) -> Result<Looked, Le
     for i in 0..2 {
         if found[i].is_none() && found[1 - i].as_ref().is_some_and(|f| !f.text.is_empty()) {
             return err(format!(
-                "{} of the ledger, {}, is missing while {} has entries; is the right device mounted there?",
+                "{} of the ledger, {}, is missing while {} is not empty; is the right device mounted there?",
                 NAMES[i],
                 paths[i].display(),
                 NAMES[1 - i]

@@ -114,6 +114,24 @@ use crate::uselog::sync_dir;
 /// J1, U2). Names no instance or account.
 pub const MARKED_PLAIN: &str = "the data directory is a scratch test instance's (RFD 0023 U2): its ledger is marked, and plain `serve` never serves a test instance (J1); start it with `--test-instance`, or use another data directory. The server stays shut";
 
+/// Why plain `serve` refuses a ledger whose only line is torn where a
+/// scratch test instance's mark would stand (RFD 0023 J1). The ledger
+/// cannot tell a test instance's first start from an ordinary first entry
+/// stopped mid-write, so this says both, and does not call the directory a
+/// test instance's (the review of #80). Names no instance or account.
+pub const TORN_FIRST_PLAIN: &str = "the ledger's only line is torn where a scratch test instance's mark would stand (RFD 0023 J1): either a test instance's first start or an ordinary first entry stopped while it was being written, and it was never answered. As plain `serve` never serves a test instance, it will not cut a line that may be one's mark. If this data directory is a served world's, cut the torn line from both ledger copies by hand and start again; if it was made by `--test-instance`, delete it and its second copy, and start again. The server stays shut";
+
+/// Plain `serve`'s refusal of a ledger [`ledger::Look`] shows marked:
+/// [`TORN_FIRST_PLAIN`] where only a torn line shows the mark, else
+/// [`MARKED_PLAIN`].
+fn marked_plain(look: &ledger::Look) -> String {
+    if look.torn_genesis && !ledger::is_marked(&look.entries) {
+        TORN_FIRST_PLAIN.into()
+    } else {
+        MARKED_PLAIN.into()
+    }
+}
+
 /// Why plain `serve` refuses a scratch-instance profile
 /// (`[test_instance] profile = true`, RFD 0023 U8), on any data directory.
 pub const PROFILE_PLAIN: &str = "the configuration is a scratch-instance profile (`[test_instance] profile = true`, RFD 0023 U8), and plain `serve` never starts with one (J1); start it with `--test-instance`, or use another configuration. The server stays shut";
@@ -213,7 +231,7 @@ fn decide_plain(data: &Path, config: &Config, now: u64) -> Result<Start, String>
             let look = ledger::check_unopened(&data.join(LEDGER_FILE))
                 .map_err(|e| format!("the ledger cannot be checked: {e}"))?;
             if look.is_marked() {
-                return Err(MARKED_PLAIN.into());
+                return Err(marked_plain(&look));
             }
             // K7 is off here, and no ledger is opened, so nothing could
             // revoke a project pass this ledger, or a pass file's
@@ -231,17 +249,16 @@ fn decide_plain(data: &Path, config: &Config, now: u64) -> Result<Start, String>
             // A test instance's own copy is marked whatever its second copy
             // is: under a test instance's profile `ledger.second` names a
             // directory, so the look below cannot get that far.
-            if matches!(
-                ledger::first_entry(&primary),
-                Ok(FirstEntry::Genesis(_) | FirstEntry::TornGenesis)
-            ) {
-                return Err(MARKED_PLAIN.into());
+            match ledger::first_entry(&primary) {
+                Ok(FirstEntry::Genesis(_)) => return Err(MARKED_PLAIN.into()),
+                Ok(FirstEntry::TornGenesis) => return Err(TORN_FIRST_PLAIN.into()),
+                _ => {}
             }
             let looked = ledger::look(&primary, second).map_err(|e| {
                 format!("the ledger cannot be opened, so the server stays shut: {e}")
             })?;
             if looked.look.is_marked() {
-                return Err(MARKED_PLAIN.into());
+                return Err(marked_plain(&looked.look));
             }
             Some(Box::new(looked))
         }
@@ -253,7 +270,7 @@ fn decide_plain(data: &Path, config: &Config, now: u64) -> Result<Start, String>
                 format!("the ledger's second copy cannot be checked, so the server stays shut: {e}")
             })?;
             if look.is_marked() {
-                return Err(MARKED_PLAIN.into());
+                return Err(marked_plain(&look));
             }
             None
         }
@@ -415,7 +432,7 @@ fn decide_test_instance(data: &Path, config: &Config) -> Result<Start, String> {
         }
         FirstEntry::TornGenesis => {
             return Err(format!(
-                "the ledger ends in a torn genesis record: this instance's first start stopped while writing its mark, so it never became a test instance. Delete {} and its second copy's directory, and start again. The server stays shut",
+                "the ledger's only line may be a torn genesis record (RFD 0023 J1): a first start stopped while writing it, and it was never answered. It is either a test instance's mark, so that instance never came to be, or an ordinary first entry. Only if {} was made by `--test-instance`, delete it and its second copy's directory, and start again; if it is a served world's, do not delete it: cut the torn line from both ledger copies by hand. The server stays shut",
                 data.display()
             ));
         }
@@ -451,6 +468,11 @@ fn decide_test_instance(data: &Path, config: &Config) -> Result<Start, String> {
             )
         });
     }
+    // A guard, effectively unreachable (the review of #80, M1): only a copy
+    // whose torn line is its entry 0 shows a torn genesis. The data
+    // directory's copy is refused above as `FirstEntry::TornGenesis`, and a
+    // second copy holding only a torn line beside a whole genesis is refused
+    // by `ledger::look` first, as holding no entry (A6).
     if looked.look.torn_genesis {
         return Err(format!(
             "the ledger ends in a torn genesis record: this instance's first start stopped while writing its mark, so it never became a test instance. Delete {} and the ledger's second copy, and start again. The server stays shut",
