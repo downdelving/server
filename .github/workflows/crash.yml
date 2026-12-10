@@ -1,0 +1,47 @@
+# Crash-consistency tests of the store and the ledger, at length (RFD 0006
+# P20 a, and the ordering half of P20 b): the long kill loop, and the same
+# loop on LazyFS, which drops everything not synced after each kill. They
+# test write ordering and recovery; they do not show that any disk honours a
+# flush. See crates/store/tests/crash.rs. The short kill loop also runs in
+# `ci` with every `cargo test`.
+#
+# Weekly, by hand, and on pull requests that touch the store (its ledger
+# included), these tests or the script: building LazyFS from source and
+# running both loops takes several minutes.
+name: crash
+
+on:
+  schedule:
+    - cron: "41 4 * * 1"
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "crates/store/**"
+      - "Cargo.lock"
+      - "scripts/lazyfs-crash-test.sh"
+      - ".github/workflows/crash.yml"
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  crash:
+    # 24.04, not ubuntu-latest: the script pins its apt packages to noble's.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - name: Kill loop, long
+        env:
+          DD_CRASH_ITERATIONS: "300"
+        run: cargo test --locked -p downdelving-store --test crash kill_loop_long -- --ignored --exact --nocapture
+      - name: Kill loop on LazyFS
+        env:
+          DD_CRASH_ITERATIONS: "200"
+        run: scripts/lazyfs-crash-test.sh
