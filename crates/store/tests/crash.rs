@@ -792,7 +792,16 @@ fn tear(dirs: &Dirs, model: &mut Model, r: &mut Rng) -> Result<bool, String> {
         return Ok(false);
     }
     let next = model.lines(k + 1)[k].clone();
-    let cut = 1 + r.below(next.len() as u64 - 1) as usize;
+    let mut cut = 1 + r.below(next.len() as u64 - 1) as usize;
+    // A torn line that ends just inside a record's kind, `"kind":"`, could
+    // be the start of a genesis record, which the ledger never cuts (RFD
+    // 0023 J1): it refuses to open, by design, and the loop could not go
+    // on. Cut one byte later, where the kind's first letter (never `g`
+    // here) shows that it is not one. A kill cannot tear a line itself (see
+    // above), so this narrows only what the parent writes.
+    if next.as_bytes()[..cut].ends_with(b"\"kind\":\"") {
+        cut += 1;
+    }
     let mut f = fs::OpenOptions::new()
         .append(true)
         .open(path)
