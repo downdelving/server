@@ -20,16 +20,54 @@
 //! the `stop` record. If the world loop stops on its own (a panic), the
 //! server does the same and exits non-zero.
 //!
+//! *The front door* (RFD 0012 W2, W5; `crate::front`), on the branch that
+//! carries it, is bound only when the configuration says `[mcp] door =
+//! true`, on plain `serve` only with RFD 0025 K7's setting on too (RFD 0022
+//! S5), and then the milestone's door is not: one run serves one door,
+//! so a back-door session never plays a character a front-door session
+//! holds (W8; RFD 0011 Z10; plan section 3). Its socket is `mcp/mcp.sock`
+//! and its log `door.log`. The policy the configuration names (RFD 0009
+//! Y1) is read before anything listens, and one that cannot be read keeps
+//! the server shut.
+//!
+//! *A served world's project accounts* (RFD 0022 S6; RFD 0025 K7, Z17,
+//! Z18; `crate::project_passes`). With K7's setting on, plain `serve` reads
+//! `<data>/project-passes.toml` before anything is changed, refusing it in
+//! its form; then, after the ledger is replayed and before the store is
+//! opened or anything listens, it checks every declaration by its own
+//! clock, refuses a terms version other than the accounts' own, creates
+//! the accounts K7 names that are missing, and settles their passes. With
+//! it off, at every start, it revokes every project pass, and does not read
+//! the pass file: RFD 0025 K7 says "at that start", which binds over RFD
+//! 0022 S6's "every start that opens the ledger" (the S7.3 rulings; server
+//! issue #76, B1). So a start with no `[ledger]` on a data directory
+//! holding a ledger or a pass file, which could revoke nothing, is refused,
+//! naming the off switch that works (`test_instance::K7_OFF_NO_LEDGER`).
+//! K7 is refused with the porter's interface and with `--test-instance`
+//! (Q4; `crate::config`).
+//!
+//! *Scratch test instances* (RFD 0023 U2; `crate::test_instance`). Before
+//! anything in the data directory, either ledger copy or the store is
+//! created or changed, `serve` decides from what it finds. Plain `serve`
+//! refuses a marked ledger (configured or not), a marked store and any
+//! declared project account. `serve --test-instance` makes a new instance
+//! at a path that does not exist, writing its genesis durably before
+//! anything else, or reopens a marked one, and refuses everything else by
+//! name. On such an instance the MCP front door accepts project passes,
+//! issued here at start from the instance's own file, which RFD 0023's
+//! change to RFD 0008 I14 says does not make it a back door there (see
+//! `crate::front`). The door's row and `doors`'s output are unchanged (J4).
+//!
 //! *The ledger* is opened and replayed at start when the configuration names
 //! its second copy, before the store is opened and before anything listens. If
 //! it cannot be shown whole, or its records cannot be read with certainty,
 //! the server exits non-zero with nothing listening (A6; server issues #12
 //! and #14). When no second copy is configured, a ledger found in the data
 //! directory is still read, before anything is changed and without being
-//! opened or locked (nothing relies on its being checked under a lock), and
-//! one that is not whole or holds a kind this server does not
-//! know keeps the server shut: so a scratch test instance's marked ledger
-//! (RFD 0023 U2) is never served by plain `serve` (J1). Only the porter's
+//! opened or locked (nothing relies on its being checked under a lock): one
+//! that is not whole or holds a kind this server does not know keeps the
+//! server shut, and so, for K7's sake (above), does any other. A scratch test instance's marked ledger (RFD 0023 U2),
+//! configured or not, keeps plain `serve` shut by name (J1). Only the porter's
 //! interface writes to the ledger so far, and the interface needs it. The
 //! ledger is one chained file with one writer, held by the run's one
 //! `Enrolment` behind one lock
@@ -43,10 +81,11 @@ use std::fs;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use downdelving_content::{Problem, World};
 use downdelving_core::WorldHandle;
+use downdelving_core::policy::Policy;
 use downdelving_store::SqliteStore;
 use downdelving_store::enrolment::Enrolment;
 use downdelving_store::ledger;
@@ -56,8 +95,11 @@ use tokio::task::JoinSet;
 
 use crate::config::Config;
 use crate::door;
-use crate::doors::{DOORS, PORTER_INTERFACE};
+use crate::doors::{MCP_FRONT_DOOR, MILESTONE_SOCKET_DOOR, PORTER_INTERFACE};
+use crate::front::{self, DoorLog, Front};
 use crate::interface::{self, Handler, InterfaceLog, Shared, SharedEnrolment};
+use crate::project_passes;
+use crate::test_instance;
 use crate::uselog::{UseLog, sync_dir, utc_timestamp};
 
 /// The live state store's file name in the data directory.
@@ -71,6 +113,17 @@ pub const LEDGER_FILE: &str = "ledger";
 struct PorterInterface {
     enrolment: SharedEnrolment,
     terms: String,
+}
+
+/// The front door, ready to bind: the shared live-pass table, the terms
+/// version in force, and the gate set: the project accounts it may open a
+/// session for (RFD 0022 Q4, S6; `crate::project_passes::gate`). Every
+/// start that binds the door sets it, plain `serve` from the pass file and
+/// `--test-instance` from the instance's own file.
+struct FrontDoor {
+    enrolment: SharedEnrolment,
+    terms: String,
+    project_only: Option<project_passes::Gate>,
 }
 
 /// How long connections are given, at a stop, to finish the calls already
@@ -87,7 +140,18 @@ fn say_problems(kind: &str, problems: &[Problem]) {
     }
 }
 
-pub fn run(world_dir: PathBuf, data_dir: PathBuf, config: Config) -> Result<(), String> {
+pub fn run(
+    world_dir: PathBuf,
+    data_dir: PathBuf,
+    config: Config,
+    test_instance: bool,
+) -> Result<(), String> {
+    // A scratch-instance profile (`[test_instance] profile = true`, RFD
+    // 0023 U8) is never plain `serve`'s, whatever the data directory holds:
+    // refused first, before anything is read, made or bound (J1).
+    if config.test_instance_only && !test_instance {
+        return Err(test_instance::PROFILE_PLAIN.into());
+    }
     let (world, findings) = World::load(&world_dir).map_err(|errors| {
         say_problems("error", &errors);
         format!(
@@ -98,58 +162,155 @@ pub fn run(world_dir: PathBuf, data_dir: PathBuf, config: Config) -> Result<(), 
     })?;
     say_problems("finding", &findings);
 
-    // With no `[ledger]`, a ledger left in the data directory is still
-    // checked, changing nothing, before anything else: a marked one (RFD
-    // 0023 U2), or any this server cannot read with certainty, keeps the
-    // server shut (J1; A6).
-    if config.ledger_second.is_none() {
-        ledger::check_unopened(&data_dir.join(LEDGER_FILE))
-            .map_err(|e| format!("the ledger cannot be checked: {e}"))?;
-    }
+    // The policy (RFD 0009 Y1), read once, before anything is opened or
+    // listens: one that cannot be read would allow nothing (Y17 item 4), so
+    // the server stays shut.
+    let policy = match &config.policy {
+        None => None,
+        Some(path) => Some(
+            Policy::load(path)
+                .map_err(|e| format!("{e}; the server stays shut (RFD 0009 Y1, Y17)"))?,
+        ),
+    };
 
-    prepare_data_dir(&data_dir)?;
+    // Decided before anything is created or changed: whether this start
+    // may go on, plain or as a scratch test instance (RFD 0023 U2; see
+    // `crate::test_instance`). With no `[ledger]`, a ledger left in the
+    // data directory is still checked, changing nothing: a marked one, or
+    // any this server cannot read with certainty, keeps the server shut
+    // (J1; A6). With `[ledger]`, both copies are looked at and held, and
+    // opened only below. The server's own clock (RFD 0019 M14) is read
+    // first, for a test instance's records and a served world's declared
+    // passes, whose `not_after` `decide` checks before anything is made.
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| "the clock is before 1970; the server stays shut".to_string())?
+        .as_secs();
+    let start = test_instance::decide(&data_dir, &config, test_instance, now)?;
+
+    // A new test instance makes its own data directory, refusing one that
+    // appeared since `decide` looked (`test_instance::begin`).
+    if !matches!(start, test_instance::Start::New { .. }) {
+        prepare_data_dir(&data_dir)?;
+    }
 
     // The ledger, if configured, before the store and before anything
     // listens (A6). It comes first so that a ledger that keeps the server
-    // shut, a marked one (RFD 0023 J1) included, leaves the data directory
-    // as it was found: `ledger::open` changes nothing until it knows the
-    // ledger opens. Its copies' locks stop a second server here, before it
-    // touches the store.
-    let enrolment = match &config.ledger_second {
-        None => None,
-        Some(second) => {
-            let opened = ledger::open(&data_dir.join(LEDGER_FILE), second).map_err(|e| {
-                format!("the ledger cannot be opened, so the server stays shut: {e}")
-            })?;
-            for note in &opened.notes {
-                say(format!("ledger: {note}"));
-            }
-            let entries = opened.entries.len();
-            let enrolment = Enrolment::start(opened.ledger, &opened.entries).map_err(|e| {
-                format!("the ledger cannot be replayed, so the server stays shut: {e}")
-            })?;
-            say(format!("ledger: {entries} entries replayed"));
-            Some(enrolment)
+    // shut leaves the data directory as it was found: it was looked at
+    // above, and `ledger::open` changes nothing until it knows the ledger
+    // opens. Its copies' locks stop a second server here, before it
+    // touches the store. A test instance's store is opened with it.
+    let (enrolment, store, gate) = match start {
+        test_instance::Start::Plain { looked, declared } => {
+            let opened = match (looked, &config.ledger_second) {
+                (Some(looked), _) => Some((*looked).open()),
+                (None, Some(second)) => Some(ledger::open(&data_dir.join(LEDGER_FILE), second)),
+                (None, None) => None,
+            };
+            let enrolment = match opened {
+                None => None,
+                Some(opened) => {
+                    let opened = opened.map_err(|e| {
+                        format!("the ledger cannot be opened, so the server stays shut: {e}")
+                    })?;
+                    for note in &opened.notes {
+                        say(format!("ledger: {note}"));
+                    }
+                    let entries = opened.entries.len();
+                    let enrolment =
+                        Enrolment::start(opened.ledger, &opened.entries, now).map_err(|e| {
+                            format!("the ledger cannot be replayed, so the server stays shut: {e}")
+                        })?;
+                    // Looked at above already; replay says it again.
+                    if enrolment.instance().is_some() {
+                        return Err(test_instance::MARKED_PLAIN.into());
+                    }
+                    say(format!("ledger: {entries} entries replayed"));
+                    Some(enrolment)
+                }
+            };
+            // RFD 0025 K7, before the store is opened and before anything
+            // listens: on, the project accounts are made and their passes
+            // settled from the pass file; off, every project pass is
+            // revoked, whatever the pass file says (RFD 0022 S6). One or
+            // the other runs at every start that opens a ledger, and
+            // `decide` refuses a start that opens none where a ledger or
+            // a pass file is (RFD 0025 K7; the S7.3 rulings).
+            let mut enrolment = enrolment;
+            let gate = match (&mut enrolment, &config.project_accounts, declared) {
+                (Some(enrolment), Some(k7), Some(declared)) => {
+                    // The configuration refuses K7 without the terms.
+                    let terms = config
+                        .terms
+                        .as_deref()
+                        .ok_or("RFD 0025 K7's setting needs `porter.terms`")?;
+                    let (gate, line) = project_passes::start(enrolment, now, k7, &declared, terms)?;
+                    say(line);
+                    Some(gate)
+                }
+                // The configuration refuses K7 without the ledger.
+                (None, Some(_), _) => return Err("RFD 0025 K7's setting needs the ledger".into()),
+                (_, Some(_), None) => {
+                    return Err("RFD 0025 K7's setting is on and the pass file was not read".into());
+                }
+                (Some(enrolment), None, _) => {
+                    say(project_passes::revoke_all(enrolment, now)?);
+                    None
+                }
+                // No ledger, and none in the data directory, nor a pass
+                // file: `decide` refuses this start otherwise (K7).
+                (None, None, _) => None,
+            };
+            // The store's lock comes before the use log and the socket, so
+            // a second server on this data directory stops here if the
+            // ledger did not stop it.
+            let store = SqliteStore::open(&data_dir.join(STORE_FILE)).map_err(|e| e.to_string())?;
+            (enrolment, store, gate)
+        }
+        test_instance::Start::New { root } => {
+            let (enrolment, store, instance) = test_instance::begin(&data_dir, &root, now)?;
+            say(format!(
+                "a new scratch test instance, {instance}, is marked (RFD 0023 U2); it has no project accounts until its own file declares them"
+            ));
+            // No project account yet: the door opens no session.
+            (Some(enrolment), store, Some(project_passes::Gate::new()))
+        }
+        test_instance::Start::Reopen(r) => {
+            let (enrolment, store, line, gate) = test_instance::reopen(*r, &data_dir, now, say)?;
+            say(line);
+            (Some(enrolment), store, Some(gate))
         }
     };
-
-    // The store's lock comes before the use log and the socket, so a second
-    // server on this data directory stops here if the ledger did not stop it.
-    let store = SqliteStore::open(&data_dir.join(STORE_FILE)).map_err(|e| e.to_string())?;
     let store: Box<dyn downdelving_store::Store> = Box::new(store);
     #[cfg(test)]
     let store = tests::wrap_store(store);
-    let porter = match (config.porter, enrolment) {
+    // One table, for the interface and the front door alike (M14).
+    let enrolment = enrolment.map(interface::share);
+    let porter = match (config.porter, &enrolment) {
         (Some(p), Some(enrolment)) => Some(PorterInterface {
-            enrolment: interface::share(enrolment),
+            enrolment: enrolment.clone(),
             terms: p.terms,
         }),
         // The configuration refuses the interface without the ledger.
         (Some(_), None) => return Err("the porter's interface needs the ledger".into()),
         (None, _) => None,
     };
+    let front = match (config.mcp, enrolment) {
+        (Some(_), Some(_)) if gate.is_none() => {
+            // `decide` refuses the door on plain `serve` without K7.
+            return Err("the MCP front door needs RFD 0025 K7's setting on plain `serve`".into());
+        }
+        (Some(m), Some(enrolment)) => Some(FrontDoor {
+            enrolment,
+            terms: m.terms,
+            project_only: gate,
+        }),
+        // The configuration refuses the front door without the ledger.
+        (Some(_), None) => return Err("the MCP front door needs the ledger".into()),
+        (None, _) => None,
+    };
     let (handle, world_loop, notes) =
-        downdelving_core::start(world, store).map_err(|e| e.to_string())?;
+        downdelving_core::start_with_policy(world, store, policy).map_err(|e| e.to_string())?;
     for note in notes {
         say(note);
     }
@@ -167,7 +328,14 @@ pub fn run(world_dir: PathBuf, data_dir: PathBuf, config: Config) -> Result<(), 
         .enable_all()
         .build()
         .map_err(|e| format!("cannot start the runtime: {e}"))?;
-    let result = runtime.block_on(listen(&world_dir, &data_dir, handle, log.clone(), porter));
+    let result = runtime.block_on(listen(
+        &world_dir,
+        &data_dir,
+        handle,
+        log.clone(),
+        porter,
+        front,
+    ));
     // Connections have finished, or been given up on after DRAIN. Dropping
     // the runtime's tasks drops every world handle, so the world loop
     // finishes any command still queued (each logged before it was queued),
@@ -221,6 +389,7 @@ async fn listen(
     world: WorldHandle,
     log: Arc<UseLog>,
     porter: Option<PorterInterface>,
+    front: Option<FrontDoor>,
 ) -> Result<(), String> {
     // Signal handlers go in before the socket exists, so that nobody who can
     // reach the door can see a server that SIGHUP would kill.
@@ -259,18 +428,50 @@ async fn listen(
         }
     };
 
-    // The row is taken from the table `doors` prints. Serving more than one
-    // door would need a listener and an accept loop for each.
-    let &[row] = DOORS else {
-        return Err("this server serves exactly one door".to_string());
+    // Each door is bound from its row in the table `doors` prints. One run
+    // binds the milestone's door or the front door, never both (RFD 0012
+    // W2; plan section 3): the milestone's door is not bound in a run that
+    // turns the front door on.
+    let (milestone, front) = match front {
+        None => {
+            let row = &MILESTONE_SOCKET_DOOR;
+            let listener = door::bind(data_dir, row)?;
+            let socket = row.socket_path(data_dir);
+            say(format!(
+                "serving {} on {}",
+                world_dir.display(),
+                socket.display()
+            ));
+            (Some((listener, socket)), None)
+        }
+        Some(f) => {
+            let row = &MCP_FRONT_DOOR;
+            let listener = door::bind(data_dir, row)?;
+            let socket = row.socket_path(data_dir);
+            let own_uid = fs::metadata(&socket)
+                .map(|m| std::os::unix::fs::MetadataExt::uid(&m))
+                .map_err(|e| format!("cannot inspect {}: {e}", socket.display()))?;
+            let shared = Arc::new(Front::new(
+                f.enrolment,
+                DoorLog::open(data_dir)?,
+                own_uid,
+                &f.terms,
+                front::Limits::default(),
+                f.project_only,
+            ));
+            say(format!(
+                "serving {} on {}, the MCP front door, for project accounts only ({} holding a declared pass), terms version {}; the milestone's door is not bound in this run",
+                world_dir.display(),
+                socket.display(),
+                shared
+                    .project_only
+                    .as_ref()
+                    .map_or(0, project_passes::Gate::len),
+                shared.terms
+            ));
+            (None, Some((listener, shared, socket)))
+        }
     };
-    let listener = door::bind(data_dir, row)?;
-    let socket = row.socket_path(data_dir);
-    say(format!(
-        "serving {} on {}",
-        world_dir.display(),
-        socket.display()
-    ));
 
     // Reloads run one at a time in their own task, so the door keeps
     // accepting while a new snapshot is built. Signals that arrive during a
@@ -289,10 +490,15 @@ async fn listen(
     let mut connections = JoinSet::new();
     let died = loop {
         tokio::select! {
-            accepted = listener.accept() => match accepted {
+            accepted = async {
+                match &milestone {
+                    Some((l, _)) => l.accept().await,
+                    None => std::future::pending().await,
+                }
+            } => match accepted {
                 Ok((stream, _)) => {
                     connections.spawn(door::serve_connection(
-                        row,
+                        &MILESTONE_SOCKET_DOOR,
                         stream,
                         world.clone(),
                         log.clone(),
@@ -300,6 +506,23 @@ async fn listen(
                     ));
                 }
                 Err(e) => say(format!("accept failed: {e}")),
+            },
+            accepted = async {
+                match &front {
+                    Some((l, _, _)) => l.accept().await,
+                    None => std::future::pending().await,
+                }
+            } => match (accepted, &front) {
+                (Ok((stream, _)), Some((_, shared, _))) => {
+                    connections.spawn(front::serve_connection(
+                        stream,
+                        shared.clone(),
+                        world.clone(),
+                        stopping.clone(),
+                    ));
+                }
+                (Err(e), _) => say(format!("the front door: accept failed: {e}")),
+                (Ok(_), None) => {}
             },
             accepted = async {
                 match &porter {
@@ -327,8 +550,14 @@ async fn listen(
         }
     };
     reloader.abort();
-    drop(listener);
-    let _ = fs::remove_file(&socket);
+    if let Some((l, socket)) = milestone {
+        drop(l);
+        let _ = fs::remove_file(socket);
+    }
+    if let Some((l, _, socket)) = front {
+        drop(l);
+        let _ = fs::remove_file(socket);
+    }
     if let Some((l, _, path)) = porter {
         drop(l);
         let _ = fs::remove_file(path);

@@ -577,3 +577,24 @@ fn debug_never_shows_a_hash_or_account() {
     let shown = format!("{table:?}");
     assert_eq!(shown, "PassTable { passes: 2, revoked: 1, unrecorded: 0 }");
 }
+
+/// RFD 0008 G4 ("tells its account either way"; RFD 0012 W12): the account
+/// of an issued pass is found whatever its state, and of no other.
+#[test]
+fn the_account_of_an_issued_pass_is_found_live_expired_or_revoked() {
+    let d = dir("account-of");
+    let (mut opened, mut table) = d.start();
+    issue(&mut opened, &mut table, 1, 100, 1_000);
+    issue(&mut opened, &mut table, 2, 100, 200);
+    issue(&mut opened, &mut table, 3, 100, 1_000);
+    table
+        .revoke(&mut opened.ledger, 150, &pass_hash(&pass(3)))
+        .unwrap();
+    for n in 1..=3 {
+        assert_eq!(
+            table.account_of(&pass_hash(&pass(n))),
+            Some(format!("acct-{n}").as_str())
+        );
+    }
+    assert_eq!(table.account_of(&pass_hash(&pass(4))), None);
+}

@@ -209,6 +209,7 @@ fn store_command(seed: u64, i: u64) -> Change {
         clock: i,
         positions,
         holds,
+        found: Vec::new(),
     }
 }
 
@@ -449,6 +450,10 @@ struct Stats {
     killed_at_ack: u64,
     full_checks: u64,
     ledger_catch_ups: u64,
+    /// Kills between the two writes of an unacknowledged entry 0, which
+    /// `ledger::open` refuses by design, mended as a person would (see
+    /// `entry0_refused`).
+    entry0_refused: u64,
     /// Torn last lines written into a copy after a kill (see `tear`).
     torn_written: u64,
     /// Kills after which some copy ended in a torn line.
@@ -741,6 +746,9 @@ fn run(dirs: &Dirs, seed: u64, plan: Plan<'_>) -> Result<Stats, String> {
             stats.killed_while_opening += 1;
         }
         (plan.after_kill)().map_err(at)?;
+        if entry0_refused(dirs, &acked).map_err(at)? {
+            stats.entry0_refused += 1;
+        }
         if r.below(4) == 0 && tear(dirs, &mut model, &mut r).map_err(at)? {
             stats.torn_written += 1;
         }
@@ -760,6 +768,47 @@ fn run(dirs: &Dirs, seed: u64, plan: Plan<'_>) -> Result<Stats, String> {
     Ok(stats)
 }
 
+/// A kill between the two writes of entry 0 leaves the data directory's
+/// copy holding it whole and the second copy none, and [`ledger::open`]
+/// refuses that by design: such a crash keeps the server shut, for a person
+/// (RFD 0006 A6, server #64; the review of #80). Where entry 0 was never
+/// acknowledged, this checks the refusal and that it changed nothing, then
+/// mends it as that person would: entry 0 was never answered, so both copies
+/// are emptied, a faithful roll back. Returns whether it mended. With entry
+/// 0 acknowledged the state is a real failure, which `check_files` reports.
+fn entry0_refused(dirs: &Dirs, acked: &Acked) -> Result<bool, String> {
+    let p = paths(dirs);
+    if acked.ledger != 0 || !p.primary.exists() || !p.second.exists() {
+        return Ok(false);
+    }
+    let texts = [read_or_empty(&p.primary)?, read_or_empty(&p.second)?];
+    let count = |t: &[u8]| t.iter().filter(|&&b| b == b'\n').count();
+    if !(count(&texts[0]) == 1 && texts[0].ends_with(b"\n") && count(&texts[1]) == 0) {
+        return Ok(false);
+    }
+    match ledger::open(&p.primary, &p.second) {
+        Ok(_) => {
+            return Err(
+                "the ledger opened with entry 0 in the data directory's copy alone; A6 refuses that"
+                    .into(),
+            );
+        }
+        Err(e) if e.to_string().contains("holds no entry") => {}
+        Err(e) => return Err(format!("entry 0 in one copy alone, refused unlike A6: {e}")),
+    }
+    for (path, was) in [(&p.primary, &texts[0]), (&p.second, &texts[1])] {
+        if &read_or_empty(path)? != was {
+            return Err(format!("a refused open changed {}", path.display()));
+        }
+        fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .and_then(|f| f.set_len(0).and_then(|()| f.sync_all()))
+            .map_err(|e| format!("cannot empty {}: {e}", path.display()))?;
+    }
+    Ok(true)
+}
+
 /// Writes a torn last line into one ledger copy, as a power cut part way
 /// through an append may leave it on storage that persists some of an
 /// unsynced write: a strict prefix of the next entry, as the model has it,
@@ -767,31 +816,37 @@ fn run(dirs: &Dirs, seed: u64, plan: Plan<'_>) -> Result<Stats, String> {
 /// whole or absent, and LazyFS drops an unsynced write whole; this is what
 /// makes the ledger's torn-line cut reachable here.
 ///
-/// Only where a crash could tear: the data directory's copy is written
-/// first, so it is torn at entry `k` only when both copies hold `k`; the
-/// second copy is torn at entry `k` when the data directory's copy holds
-/// `k` or `k + 1`. A copy that already ends torn is left alone. Returns
-/// whether it wrote one.
+/// Only where a crash could tear (the review of #80): an append happens
+/// only once both copies exist; the data directory's copy is written and
+/// synced first, so it is torn at entry `k` only when both copies hold `k`,
+/// and the second copy is torn at entry `k` only when the data directory's
+/// copy holds `k + 1`. A copy that already ends torn is left alone. An
+/// entry 0 torn right after its first `"kind":"` may be a test instance's
+/// mark and is never cut (RFD 0023 J1), so such a cut is moved back one
+/// byte. Returns whether it wrote one.
 fn tear(dirs: &Dirs, model: &mut Model, r: &mut Rng) -> Result<bool, String> {
     let p = paths(dirs);
+    if !p.primary.exists() || !p.second.exists() {
+        return Ok(false);
+    }
     let texts = [read_or_empty(&p.primary)?, read_or_empty(&p.second)?];
     if texts.iter().any(|t| t.last().is_some_and(|&b| b != b'\n')) {
         return Ok(false);
     }
     let count = |t: &[u8]| t.iter().filter(|&&b| b == b'\n').count();
     let (k0, k1) = (count(&texts[0]), count(&texts[1]));
-    let (path, k) = match (r.below(2), k0.cmp(&k1)) {
-        (0, std::cmp::Ordering::Equal) => (&p.primary, k0),
-        (_, std::cmp::Ordering::Equal | std::cmp::Ordering::Greater) if k0 <= k1 + 1 => {
-            (&p.second, k1)
-        }
-        _ => return Ok(false),
-    };
-    if !path.exists() {
+    let (path, k) = if k0 == k1 {
+        (&p.primary, k0)
+    } else if k0 == k1 + 1 {
+        (&p.second, k1)
+    } else {
         return Ok(false);
-    }
+    };
     let next = model.lines(k + 1)[k].clone();
-    let cut = 1 + r.below(next.len() as u64 - 1) as usize;
+    let mut cut = 1 + r.below(next.len() as u64 - 1) as usize;
+    if k == 0 && next.as_bytes()[..cut].ends_with(br#""kind":""#) {
+        cut -= 1;
+    }
     let mut f = fs::OpenOptions::new()
         .append(true)
         .open(path)
@@ -982,7 +1037,7 @@ fn check_recovered(
         }
     }
     let entries = opened.entries;
-    let enrolment = Enrolment::start(opened.ledger, &entries)
+    let enrolment = Enrolment::start(opened.ledger, &entries, TIME0 + n as u64)
         .map_err(|e| format!("replaying the ledger: {e}"))?;
     let seed = model.seed;
     for j in 0..n as u64 {
@@ -1026,6 +1081,10 @@ fn diff(want: &LiveState, got: &LiveState) -> String {
     }
     if want.holds != got.holds {
         out.push(format!("holds {:?}, expected {:?}", got.holds, want.holds));
+    }
+    // Account identifiers and generations only (`LiveState::found`).
+    if want.found != got.found {
+        out.push(format!("found {:?}, expected {:?}", got.found, want.found));
     }
     out.truncate(10);
     out.join("; ")

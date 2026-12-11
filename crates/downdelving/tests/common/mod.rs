@@ -6,7 +6,7 @@
 
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, symlink};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
@@ -14,6 +14,8 @@ use std::sync::mpsc::{Receiver, channel};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use downdelving_store::ledger::{self, Record};
+use downdelving_store::passes::pass_hash;
 use serde_json::{Value, json};
 
 pub const TIMEOUT: Duration = Duration::from_secs(15);
@@ -52,8 +54,14 @@ pub struct Scratch {
 
 impl Scratch {
     pub fn new(tag: &str) -> Scratch {
+        Scratch::new_in(&std::env::temp_dir(), tag)
+    }
+
+    /// [`Scratch::new`], under `base` rather than the temporary directory
+    /// (a LazyFS mount, for the use log's crash test).
+    pub fn new_in(base: &Path, tag: &str) -> Scratch {
         // Short, because a Unix socket's path is limited to about 100 bytes.
-        let root = std::env::temp_dir().join(format!("dd-{tag}-{}", std::process::id()));
+        let root = base.join(format!("dd-{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixture/world");
         copy_tree(&fixture, &root.join("world"));
@@ -150,6 +158,12 @@ impl Server {
     /// Spawns `serve`, with `--config <config>` if given, without waiting
     /// for it.
     pub fn spawn_with(s: &Scratch, config: Option<&Path>) -> Child {
+        Server::spawn_args(s, config, &[])
+    }
+
+    /// Spawns `serve`, with `--config <config>` if given and `extra`
+    /// arguments after it, without waiting for it.
+    pub fn spawn_args(s: &Scratch, config: Option<&Path>, extra: &[&str]) -> Child {
         let log = fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -164,6 +178,7 @@ impl Server {
         if let Some(config) = config {
             cmd.arg("--config").arg(config);
         }
+        cmd.args(extra);
         cmd.stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(log)
@@ -227,13 +242,33 @@ pub struct Client {
 
 impl Client {
     pub fn start(s: &Scratch) -> Client {
-        let mut child = Command::new(bin())
-            .arg("connect")
+        let mut cmd = Command::new(bin());
+        cmd.arg("connect").arg("--data").arg(s.data());
+        Client::spawn(cmd.stderr(Stdio::inherit()))
+    }
+
+    /// `connect --pass-file <pass_file>`, to the MCP front door (RFD 0012
+    /// W5), its standard error written to `stderr`.
+    pub fn start_front(s: &Scratch, pass_file: &Path, stderr: &Path) -> Client {
+        Client::start_front_at(&s.data(), pass_file, stderr)
+    }
+
+    /// [`Client::start_front`], for the data directory `data`.
+    pub fn start_front_at(data: &Path, pass_file: &Path, stderr: &Path) -> Client {
+        let log = fs::File::create(stderr).unwrap();
+        let mut cmd = Command::new(bin());
+        cmd.arg("connect")
             .arg("--data")
-            .arg(s.data())
+            .arg(data)
+            .arg("--pass-file")
+            .arg(pass_file);
+        Client::spawn(cmd.stderr(log))
+    }
+
+    fn spawn(cmd: &mut Command) -> Client {
+        let mut child = cmd
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
             .spawn()
             .unwrap();
         let stdin = child.stdin.take().unwrap();
@@ -332,23 +367,51 @@ impl Drop for Client {
     }
 }
 
-/// A fresh directory on a device other than the scratch directory's, or
-/// `None`. The ledger's second copy must be on a different device from the
-/// data directory (RFD 0006 P32), so tests that open the ledger need one:
-/// `$DD_TEST_SECOND_DEVICE` if set, else `/dev/shm`, a tmpfs on Linux, so
-/// on CI. Where there is none (macOS, by default) such tests are skipped.
+/// A fresh directory on a device other than the scratch directory's, for
+/// the ledger's second copy (RFD 0006 P32): `$DD_TEST_SECOND_DEVICE` if set,
+/// else `/dev/shm`, a tmpfs on Linux. Where there is none (macOS, by
+/// default) it says the test is skipped and gives `None`; in CI (`$CI` set,
+/// as GitHub's runners set it) it panics instead, so that a skipped test is
+/// never taken for a passing one.
 pub fn second_device(tag: &str) -> Option<Second> {
-    let base = std::env::var_os("DD_TEST_SECOND_DEVICE")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/dev/shm"));
-    let here = fs::metadata(std::env::temp_dir()).ok()?.dev();
-    if fs::metadata(&base).ok()?.dev() == here {
-        return None;
+    second_device_with(tag, |key| std::env::var_os(key))
+}
+
+/// [`second_device`], reading the environment through `env`, so that a
+/// test can give it `CI` without setting the process's environment. The
+/// one other place a test may say it skipped for want of a second device
+/// is `src/test_support.rs`, its unit tests' twin (a test there holds
+/// that).
+pub fn second_device_with(
+    tag: &str,
+    env: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> Option<Second> {
+    let found = || -> Option<PathBuf> {
+        let base = env("DD_TEST_SECOND_DEVICE")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/dev/shm"));
+        let here = fs::metadata(std::env::temp_dir()).ok()?.dev();
+        if fs::metadata(&base).ok()?.dev() == here {
+            return None;
+        }
+        let dir = base.join(format!("dd-second-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).ok()?;
+        Some(dir)
+    };
+    match found() {
+        Some(dir) => Some(Second(dir)),
+        None => {
+            assert!(
+                env("CI").is_none(),
+                "no directory on a second device in CI; this test must run there"
+            );
+            eprintln!(
+                "skipped: no directory on a second device (set DD_TEST_SECOND_DEVICE, or run on Linux with /dev/shm)"
+            );
+            None
+        }
     }
-    let dir = base.join(format!("dd-second-{tag}-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).ok()?;
-    Some(Second(dir))
 }
 
 /// A directory on a second device, removed on drop.
@@ -360,19 +423,112 @@ impl Drop for Second {
     }
 }
 
-/// Returns a [`Second`] from the enclosing test, or prints that the test was
-/// skipped and returns from it.
+/// The commit an allowlist snapshot names in tests.
+pub const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
+
+/// Writes an allowlist snapshot listing `did`, fetched at `fetched`, in the
+/// form `crate::allowlist` defines, as the step 4 script will.
+pub fn snapshot(s: &Scratch, name: &str, did: &str, fetched: u64) {
+    snapshot_of(s, name, &[did], fetched);
+}
+
+/// [`snapshot`], listing every DID in `dids`.
+pub fn snapshot_of(s: &Scratch, name: &str, dids: &[&str], fetched: u64) {
+    let dir = s.data().join("allowlist");
+    let snap = dir.join(name);
+    fs::create_dir_all(&snap).unwrap();
+    let list: String = dids
+        .iter()
+        .map(|did| {
+            format!(
+                "[[entry]]\ndid = \"{did}\"\nquote = \"This is my DID.\"\nwhere = \"owner record\"\nwhen = 2026-12-07\n"
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let terms = "The terms, version 1.\n";
+    let mut manifest = format!("format = 1\ncommit = \"{COMMIT}\"\nfetched = {fetched}\n");
+    for (file, text) in [("allowlist.toml", list.as_str()), ("terms-1.md", terms)] {
+        fs::write(snap.join(file), text).unwrap();
+        manifest.push_str(&format!(
+            "\n[[file]]\nname = \"{file}\"\ncommit = \"{COMMIT}\"\nsha256 = \"{}\"\n",
+            pass_hash(text)
+        ));
+    }
+    fs::write(snap.join("snapshot.toml"), manifest).unwrap();
+    let link = dir.join(".next");
+    let _ = fs::remove_file(&link);
+    symlink(name, &link).unwrap();
+    fs::rename(&link, dir.join("current")).unwrap();
+}
+
+/// Returns a [`Second`] from the enclosing test, or returns from it, as
+/// [`second_device`] says (it panics in CI instead).
 #[macro_export]
 macro_rules! second_device_or_skip {
     ($tag:expr) => {
         match common::second_device($tag) {
             Some(d) => d,
-            None => {
-                eprintln!(
-                    "skipped: no directory on a second device (set DD_TEST_SECOND_DEVICE, or run on Linux with /dev/shm)"
-                );
-                return;
-            }
+            None => return,
         }
     };
+}
+
+/// The served world's pass file's name in the data directory (RFD 0022 S6;
+/// `crate::project_passes`).
+pub const PROJECT_PASSES: &str = "project-passes.toml";
+
+/// Writes `<data>/project-passes.toml`, mode 0600, declaring each
+/// `(label, pass, not_after)` by the pass's hash only, made now by this
+/// test's clock, as the reviewed script writes it (RFD 0022 S6). The pass
+/// itself stays with the caller.
+pub fn declare_passes(data: &Path, passes: &[(&str, &str, u64)]) {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    declare_passes_issued(data, now, passes);
+}
+
+/// As [`declare_passes`], each pass made at `issued`, the time the server
+/// holds its `not_after` to.
+pub fn declare_passes_issued(data: &Path, issued: u64, passes: &[(&str, &str, u64)]) {
+    let text: String = passes
+        .iter()
+        .map(|(label, pass, not_after)| {
+            format!(
+                "[[pass]]\nlabel = \"{label}\"\nhash = \"{}\"\nissued = {issued}\nnot_after = {not_after}\n",
+                pass_hash(pass)
+            )
+        })
+        .collect();
+    let path = data.join(PROJECT_PASSES);
+    let _ = fs::remove_file(&path);
+    fs::write(&path, text).unwrap();
+    fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+}
+
+/// The data directory's ledger copy's records, in order, read without
+/// opening or locking it.
+pub fn ledger_records(data: &Path) -> Vec<Record> {
+    ledger::check_unopened(&data.join("ledger"))
+        .unwrap()
+        .entries
+        .into_iter()
+        .flat_map(|e| e.records)
+        .collect()
+}
+
+/// The identifier of the project account labelled `label` in the data
+/// directory's ledger.
+pub fn project_account(data: &Path, label: &str) -> String {
+    ledger_records(data)
+        .into_iter()
+        .find_map(|r| match r {
+            Record::Account {
+                account, label: l, ..
+            } if l == label => Some(account),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("no project account {label}"))
 }

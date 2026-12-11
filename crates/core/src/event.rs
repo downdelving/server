@@ -276,8 +276,10 @@ fn words(text: &str) -> Vec<String> {
 
 /// Removes every control character and bidirectional control, and makes
 /// every line break `\n`, which the renderer reads as the start of a line
-/// and never sends as it came (W13).
-fn strip(text: &str) -> String {
+/// and never sends as it came (W13). MCP's `structuredContent` gives each
+/// part's text so stripped, so its fields carry nothing the rendered text
+/// does not say (W15).
+pub fn strip(text: &str) -> String {
     text.chars()
         .filter_map(|c| {
             if is_line_break(c) {

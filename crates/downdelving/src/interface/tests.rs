@@ -8,6 +8,7 @@
 
 use super::*;
 use crate::allowlist::tests::{COMMIT, DID, OTHER, good};
+use crate::test_support::second_device;
 use downdelving_store::ledger::LedgerError;
 use downdelving_store::passes::{Lookup, Refusal, pass_hash};
 use std::fs;
@@ -555,23 +556,6 @@ fn the_row_names_the_four_operations() {
 
 // --- The shared pass table --------------------------------------------------
 
-/// A directory on a device other than the temporary directory's, as
-/// `tests/interface.rs` finds one: `$DD_TEST_SECOND_DEVICE`, else
-/// `/dev/shm`; or `None` where there is none (macOS, by default).
-fn second_device(tag: &str) -> Option<Data> {
-    let base = std::env::var_os("DD_TEST_SECOND_DEVICE")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/dev/shm"));
-    let here = fs::metadata(std::env::temp_dir()).ok()?.dev();
-    if fs::metadata(&base).ok()?.dev() == here {
-        return None;
-    }
-    let dir = base.join(format!("dd-iface-second-{tag}-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).ok()?;
-    Some(Data(dir))
-}
-
 /// Every call through one holder of a shared registry reaches the registry
 /// the other holders hold: there is one table, not a copy each.
 #[test]
@@ -622,15 +606,23 @@ fn a_poisoned_table_refuses() {
 #[test]
 fn a_revocation_through_the_interface_is_seen_by_a_second_holder() {
     let d = data("shared-real");
+    // In CI a missing second device fails the test (`second_device`).
     let Some(second) = second_device("shared-real") else {
-        eprintln!(
-            "skipped: no directory on a second device (set DD_TEST_SECOND_DEVICE, or run on Linux with /dev/shm)"
-        );
         return;
     };
     let opened =
         downdelving_store::ledger::open(&d.0.join("ledger"), &second.0.join("ledger")).unwrap();
-    let table = share(Enrolment::start(opened.ledger, &opened.entries).unwrap());
+    let table = share(
+        Enrolment::start(
+            opened.ledger,
+            &opened.entries,
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs(),
+        )
+        .unwrap(),
+    );
     let door = table.clone();
     let mut h = Handler::new(table, &d.0, "1");
 
@@ -660,6 +652,14 @@ fn a_revocation_through_the_interface_is_seen_by_a_second_holder() {
     );
     assert!(matches!(held.lookup_hash(&hash(1), NOW), Lookup::Live(_)));
     drop(held);
+    // The front door reads the same table through its own lookup (RFD 0012
+    // W7 step 2): revoked, and live, as the interface left them.
+    use crate::front::Passes;
+    assert_eq!(door.live(&hash(0), NOW), Err("revoked"));
+    assert_eq!(
+        door.live(&hash(1), NOW).map(|p| p.account),
+        Ok(account.clone())
+    );
 
     // The other way: the second holder revokes, the interface lists none.
     door.lock().unwrap().revoke_pass(NOW, &hash(1)).unwrap();

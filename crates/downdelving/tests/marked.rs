@@ -1,21 +1,20 @@
 //! A scratch test instance's data, which RFD 0023 marks (U2), is never
-//! served by a build without RFD 0023's code: such a build is `main`'s
-//! today. These tests pin that through the real binary, and add no
-//! behaviour: they hold the Kind paragraph's claim for `main`'s builds, that
-//! "no build serves a project pass unless started with `--test-instance` on
-//! a ledger born marked".
+//! served by plain `serve` (J1). On `main` these tests pin that a build
+//! without RFD 0023's code refuses it as data it does not know. On this
+//! branch, which knows RFD 0023's kinds, the same cases are refused by name:
+//! plain `serve` finds the mark and says the data directory is a scratch
+//! test instance's.
 //!
 //! Two marks are pinned:
 //!
-//! - *The ledger's.* A marked ledger's first record is of kind `genesis`,
-//!   which this server does not know, so `serve` with `[ledger]` finds the
-//!   ledger not whole and stays shut (A6), changing neither copy. Plain
-//!   `serve`, with no `[ledger]`, does not open the ledger, but it checks a
-//!   data directory's `ledger` all the same, changing nothing, and stays
-//!   shut on a marked one (J1), or on any it cannot read with certainty.
-//! - *The store's.* A marked instance's store has a schema version newer
-//!   than this server knows, so `serve` stays shut even with no `[ledger]`,
-//!   changing nothing in the store.
+//! - *The ledger's.* A marked ledger's first record is of kind `genesis`.
+//!   `serve` with `[ledger]`, and plain `serve` with none, which checks a
+//!   data directory's `ledger` all the same, both stay shut on it, changing
+//!   neither copy, whole or ending in a torn genesis line.
+//! - *The store's.* On `main` a marked instance's store has a schema
+//!   version newer than that build knows, so it stays shut even with no
+//!   `[ledger]`, changing nothing in the store. The same holds here for a
+//!   store newer than this branch knows.
 //!
 //! The values here (instance and account ids) are made up, and no DID
 //! appears.
@@ -32,13 +31,18 @@ use std::path::Path;
 use common::{Scratch, Server, wait_exit};
 use downdelving_store::passes::pass_hash;
 
-/// The genesis record a scratch test instance's ledger would begin with (RFD
-/// 0023 U2), in the wire form planned for it. The instance id is made up.
+/// The genesis record a scratch test instance's ledger begins with (RFD 0023
+/// U2), in its wire form. The instance id is made up.
 const GENESIS_RECORD: &str = r#"{"kind":"genesis","instance":"inst-abcdefghijklmnopqrstuvwxyz234567","test_instance":"project-sessions"}"#;
 
-/// A project account's creation record (RFD 0023 U1), in the form planned
-/// for it. The account id is made up.
-const ACCOUNT_RECORD: &str = r#"{"kind":"account","account":"acct-abcdefghijklmnopqrstuvwxyz234567","anchor":"local","for":"project-sessions","terms":"1"}"#;
+/// Two project accounts' creation records (RFD 0023 U1), in their wire
+/// form, with the label of the controller's ruling 3. The account ids are
+/// made up.
+const ACCOUNT_RECORD: &str = r#"{"kind":"account","account":"acct-abcdefghijklmnopqrstuvwxyz234567","label":"a","anchor":"local","for":"project-sessions","terms":"1"}"#;
+const ACCOUNT_RECORD_B: &str = r#"{"kind":"account","account":"acct-bbcdefghijklmnopqrstuvwxyz234567","label":"b","anchor":"local","for":"project-sessions","terms":"1"}"#;
+
+/// What plain `serve`'s refusal of a test instance's data says.
+const MARKED: &str = "plain `serve` never serves a test instance";
 
 /// A ledger whose entries hold `entries`, each the records' JSON as
 /// written, chained as `downdelving_store::ledger::checksum` chains them
@@ -60,10 +64,12 @@ fn chained(entries: &[&str]) -> String {
     text
 }
 
-/// A marked ledger: the genesis record, then two project accounts, so that
-/// the only thing this server finds wrong with it is the kind.
+/// A marked ledger: the genesis record, then two project accounts, whole.
 fn marked_ledger() -> String {
-    chained(&[GENESIS_RECORD, &[ACCOUNT_RECORD, ACCOUNT_RECORD].join(",")])
+    chained(&[
+        GENESIS_RECORD,
+        &[ACCOUNT_RECORD, ACCOUNT_RECORD_B].join(","),
+    ])
 }
 
 /// A marked ledger as a crash during its first write can leave it, or a
@@ -104,13 +110,7 @@ fn stays_shut(s: &Scratch, config: Option<&Path>, why: &str) -> String {
 #[test]
 fn a_marked_ledger_keeps_serve_shut() {
     let second = second_device_or_skip!("marked");
-    for (text, why) in [
-        (
-            marked_ledger(),
-            "line 1 is not a ledger entry this server knows",
-        ),
-        (marked_ledger_unended(), "does not know"),
-    ] {
+    for text in [marked_ledger(), marked_ledger_unended()] {
         let s = Scratch::new("marked-ledger");
         let copies = [s.data().join("ledger"), second.0.join("ledger")];
         for copy in &copies {
@@ -123,7 +123,7 @@ fn a_marked_ledger_keeps_serve_shut() {
         )
         .unwrap();
 
-        let log = stays_shut(&s, Some(&config), why);
+        let log = stays_shut(&s, Some(&config), MARKED);
         assert!(log.contains("stays shut"), "{log}");
         for value in ["inst-", "acct-", "project-sessions"] {
             assert!(!log.contains(value), "{log}");
@@ -175,7 +175,7 @@ fn a_marked_ledger_keeps_plain_serve_shut_without_the_ledger_configured() {
     // RFD 0023's check, `main` served it.
     let s = Scratch::new("marked-plain");
     fs::write(s.data().join("ledger"), marked_ledger()).unwrap();
-    let log = stays_shut(&s, None, "line 1 is not a ledger entry this server knows");
+    let log = stays_shut(&s, None, MARKED);
     assert!(log.contains("stays shut"), "{log}");
     for value in ["inst-", "acct-", "project-sessions"] {
         assert!(!log.contains(value), "{log}");
@@ -192,7 +192,10 @@ fn a_marked_ledger_keeps_plain_serve_shut_without_the_ledger_configured() {
 fn a_marked_ledger_with_no_final_newline_keeps_plain_serve_shut() {
     let s = Scratch::new("marked-unended");
     fs::write(s.data().join("ledger"), marked_ledger_unended()).unwrap();
-    stays_shut(&s, None, "torn line");
+    let log = stays_shut(&s, None, MARKED);
+    for value in ["inst-", "acct-", "project-sessions"] {
+        assert!(!log.contains(value), "{log}");
+    }
     assert_eq!(
         fs::read_to_string(s.data().join("ledger")).unwrap(),
         marked_ledger_unended()
@@ -201,21 +204,71 @@ fn a_marked_ledger_with_no_final_newline_keeps_plain_serve_shut() {
 }
 
 #[test]
-fn plain_serve_still_starts_beside_an_empty_or_ordinary_ledger() {
-    // The check refuses only what it cannot show is a ledger this server
-    // knows. An empty ledger, and a whole one of known kinds, such as a
-    // deployment that dropped `[ledger]` leaves, start as before and are
-    // left unchanged. (No ledger at all is the other tests' case.) The
-    // ordinary entry is an acceptance by a made-up account: no DID.
+fn plain_serve_with_no_ledger_configured_stays_shut_beside_an_empty_or_ordinary_ledger() {
+    // The check refuses by name only what it cannot show is a ledger this
+    // server knows, or a marked one. An empty ledger, and a whole one of
+    // known kinds, such as a deployment that dropped `[ledger]` leaves, are
+    // not refused as unreadable; but a start that opens no ledger beside
+    // one could not revoke the project passes RFD 0025 K7 revokes at every
+    // start with its setting off, so it stays shut too, naming the off
+    // switch that works, and leaves the ledger unchanged (the S7.3
+    // rulings; server issue #76, B1). (No ledger at all is the other
+    // tests' case.) The ordinary entry is an acceptance by a made-up
+    // account: no DID.
     let ordinary = chained(&[
         r#"{"kind":"acceptance","account":"acct-abcdefghijklmnopqrstuvwxyz234567","terms":"1"}"#,
     ]);
     for text in [String::new(), ordinary] {
         let s = Scratch::new("marked-ordinary");
         fs::write(s.data().join("ledger"), &text).unwrap();
-        let mut server = Server::start(&s);
-        server.signal("TERM");
-        assert!(server.wait_exit());
+        let log = stays_shut(&s, None, "keep `[ledger]`");
+        assert!(!log.contains("cannot be checked"), "{log}");
         assert_eq!(fs::read_to_string(s.data().join("ledger")).unwrap(), text);
     }
+}
+
+#[test]
+fn a_torn_genesis_in_the_data_directory_s_copy_alone_is_not_called_the_only_line() {
+    // Server issue #84 W2: the data directory's copy holds only a torn
+    // genesis line, and the second copy holds whole entries. No crash
+    // leaves this, as the data directory's copy is written first. Plain
+    // `serve` refuses it before looking at the second copy, and its
+    // refusal no longer calls the torn line the ledger's only one, which
+    // the second copy belies; nor does it say only to cut the torn line,
+    // which would leave an empty copy beside entries (RFD 0006 A6). It is
+    // told apart from the torn-first-line refusal by its own words (#82
+    // M-d).
+    let second = second_device_or_skip!("torn-own-copy");
+    let s = Scratch::new("torn-own-copy");
+    let copies = [s.data().join("ledger"), second.0.join("ledger")];
+    let torn = &marked_ledger_unended()[..60];
+    let production = chained(&[
+        ACCOUNT_RECORD,
+        ACCOUNT_RECORD_B,
+        ACCOUNT_RECORD,
+        ACCOUNT_RECORD_B,
+    ]);
+    fs::write(&copies[0], torn).unwrap();
+    fs::write(&copies[1], &production).unwrap();
+    let config = s.root.join("config.toml");
+    fs::write(
+        &config,
+        format!("[ledger]\nsecond = \"{}\"\n", copies[1].display()),
+    )
+    .unwrap();
+    let log = stays_shut(&s, Some(&config), MARKED);
+    assert!(
+        log.contains("the data directory's ledger copy holds only a torn line"),
+        "{log}"
+    );
+    assert!(
+        log.contains("If the second copy holds whole entries, no crash leaves this"),
+        "{log}"
+    );
+    assert!(!log.contains("only line"), "{log}");
+    for value in ["inst-", "acct-", "project-sessions"] {
+        assert!(!log.contains(value), "{log}");
+    }
+    assert_eq!(fs::read_to_string(&copies[0]).unwrap(), torn);
+    assert_eq!(fs::read_to_string(&copies[1]).unwrap(), production);
 }

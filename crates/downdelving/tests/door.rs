@@ -89,7 +89,7 @@ fn socket_modes_and_use_log() {
     assert_eq!(mode & 0o777, 0o600);
 }
 
-/// The JSON Schema the server gives an argument of each format-1 type
+/// The JSON Schema the server gives an argument of each milestone-door type
 /// (`mcp::ArgType`), restated here so the test does not read it from the
 /// code it checks.
 fn schema_of(ty: &str) -> serde_json::Value {
@@ -111,9 +111,20 @@ fn doors_prints_what_the_door_serves() {
     assert!(out.status.success());
     let text = String::from_utf8(out.stdout).unwrap();
     let printed: toml::Table = text.parse().unwrap();
-    assert_eq!(printed["format"].as_integer(), Some(1), "{text}");
+    assert_eq!(printed["format"].as_integer(), Some(2), "{text}");
     let doors = printed["door"].as_array().unwrap();
-    assert_eq!(doors.len(), 1, "{text}");
+    // The milestone's door, and the MCP front door (RFD 0012 W5), whose
+    // tools are `core`'s table's (W15), compared with what it serves in
+    // `front::tests`.
+    let ids: Vec<&str> = doors.iter().map(|d| d["id"].as_str().unwrap()).collect();
+    assert_eq!(ids, ["milestone-socket-door", "mcp-front-door"], "{text}");
+    let front: Vec<&str> = doors[1]["tool"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(front, ["attach", "detach", "go", "look", "wait"], "{text}");
     let door = doors[0].as_table().unwrap();
     assert_eq!(door["id"].as_str(), Some("milestone-socket-door"));
     assert_eq!(door["transport"].as_str(), Some("unix-socket"));
