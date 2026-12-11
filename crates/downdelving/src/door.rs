@@ -90,15 +90,22 @@ pub fn bind_interface(data: &Path, iface: &Interface) -> Result<UnixListener, St
 
 /// Binds the socket at `path` so that it is never there with a mode wider
 /// than `socket_mode` (#87). `bind(2)` makes the socket with the process's
-/// umask, and the process's umask cannot be narrowed around one call while
-/// other threads may be creating files. So the socket is bound under a
+/// umask; the umask is process-wide, cannot be narrowed around one call
+/// while other threads may create files, and is reachable only through
+/// `unsafe` FFI, which the workspace forbids. So the socket is bound under a
 /// working name in the same directory (mode `directory_mode`, owned by this
-/// user, and the store's lock keeps a second server out of the data
-/// directory), given its mode there, and only then hard-linked to `path`;
-/// the working name is removed. `link(2)` fails if `path` exists, as
-/// `bind(2)` does, so nothing that binding refused is accepted. The working
-/// name is no longer than the socket's own, so no path that fits the
-/// socket-address limit is refused for its sake.
+/// user; the store's lock keeps a second server out of the data directory),
+/// given its mode there, and only then renamed to `path`.
+///
+/// Rename, not `link(2)`: a Unix socket is reached through the inode its
+/// path names, and a FUSE file system served by libfuse's high-level API
+/// (LazyFS, under the `crash` check) gives a second name its own inode, so
+/// a linked name reaches no listener; a rename keeps the inode on native
+/// file systems and on FUSE alike. `rename(2)` would replace a file at
+/// `path`, which `bind(2)` refuses, so `path` is checked to be empty above
+/// and again just before the rename; between the two only this user could
+/// put anything there. The working name is no longer than the socket's own,
+/// so no path that fits the socket-address limit is refused for its sake.
 fn bind_socket(
     data: &Path,
     socket_dir: &str,
@@ -150,24 +157,23 @@ fn bind_socket(
         .map_err(|e| format!("cannot bind {}: {e}", working.display()))?;
     let published = fs::set_permissions(&working, fs::Permissions::from_mode(socket_mode))
         .map_err(|e| format!("cannot set the mode of {}: {e}", working.display()))
-        .and_then(|()| {
-            fs::hard_link(&working, path)
-                .map_err(|e| format!("cannot bind {}: {e}", path.display()))
+        .and_then(|()| match fs::symlink_metadata(path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => fs::rename(&working, path)
+                .map_err(|e| format!("cannot bind {}: {e}", path.display())),
+            Ok(_) => Err(format!(
+                "{} appeared while its socket was bound; not replacing it",
+                path.display()
+            )),
+            Err(e) => Err(format!("cannot inspect {}: {e}", path.display())),
         });
-    let removed =
-        fs::remove_file(&working).map_err(|e| format!("cannot remove {}: {e}", working.display()));
-    match (published, removed) {
-        (Ok(()), Ok(())) => Ok(listener),
-        (Err(e), _) => Err(e),
-        (Ok(()), Err(e)) => {
-            let _ = fs::remove_file(path);
-            Err(e)
-        }
+    if published.is_err() {
+        let _ = fs::remove_file(&working);
     }
+    published.map(|()| listener)
 }
 
-/// The working name `path`'s socket is bound under before it is linked to
-/// `path`: the socket's name with its first character replaced by a `.`, in
+/// The working name `path`'s socket is bound under before it is renamed
+/// to `path`: the socket's name with its first character replaced by a `.`, in
 /// the same directory, so it is exactly as long as `path`.
 fn working_path(path: &Path) -> Result<PathBuf, String> {
     let name = path
