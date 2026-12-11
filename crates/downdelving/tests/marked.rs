@@ -226,3 +226,49 @@ fn plain_serve_with_no_ledger_configured_stays_shut_beside_an_empty_or_ordinary_
         assert_eq!(fs::read_to_string(s.data().join("ledger")).unwrap(), text);
     }
 }
+
+#[test]
+fn a_torn_genesis_in_the_data_directory_s_copy_alone_is_not_called_the_only_line() {
+    // Server issue #84 W2: the data directory's copy holds only a torn
+    // genesis line, and the second copy holds whole entries. No crash
+    // leaves this, as the data directory's copy is written first. Plain
+    // `serve` refuses it before looking at the second copy, and its
+    // refusal no longer calls the torn line the ledger's only one, which
+    // the second copy belies; nor does it say only to cut the torn line,
+    // which would leave an empty copy beside entries (RFD 0006 A6). It is
+    // told apart from the torn-first-line refusal by its own words (#82
+    // M-d).
+    let second = second_device_or_skip!("torn-own-copy");
+    let s = Scratch::new("torn-own-copy");
+    let copies = [s.data().join("ledger"), second.0.join("ledger")];
+    let torn = &marked_ledger_unended()[..60];
+    let production = chained(&[
+        ACCOUNT_RECORD,
+        ACCOUNT_RECORD_B,
+        ACCOUNT_RECORD,
+        ACCOUNT_RECORD_B,
+    ]);
+    fs::write(&copies[0], torn).unwrap();
+    fs::write(&copies[1], &production).unwrap();
+    let config = s.root.join("config.toml");
+    fs::write(
+        &config,
+        format!("[ledger]\nsecond = \"{}\"\n", copies[1].display()),
+    )
+    .unwrap();
+    let log = stays_shut(&s, Some(&config), MARKED);
+    assert!(
+        log.contains("the data directory's ledger copy holds only a torn line"),
+        "{log}"
+    );
+    assert!(
+        log.contains("If the second copy holds whole entries, no crash leaves this"),
+        "{log}"
+    );
+    assert!(!log.contains("only line"), "{log}");
+    for value in ["inst-", "acct-", "project-sessions"] {
+        assert!(!log.contains(value), "{log}");
+    }
+    assert_eq!(fs::read_to_string(&copies[0]).unwrap(), torn);
+    assert_eq!(fs::read_to_string(&copies[1]).unwrap(), production);
+}

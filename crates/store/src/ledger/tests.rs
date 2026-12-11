@@ -1179,7 +1179,7 @@ fn a_torn_line_showing_a_kind_this_server_does_not_know_is_not_cut() {
         let err = d
             .open()
             .err()
-            .unwrap_or_else(|| panic!("must not cut {tail}"));
+            .unwrap_or_else(|| panic!("must not cut {tail:?}"));
         assert!(err.0.contains("is not cut"), "{tail}: {err}");
         assert_eq!(fs::read(d.primary()).unwrap(), bytes, "{tail}");
         assert_eq!(fs::read(d.second()).unwrap(), whole, "{tail}");
@@ -1307,6 +1307,164 @@ fn an_ordinary_entry_0_torn_right_after_a_kind_key_is_not_cut() {
             drop(opened);
             assert_eq!(fs::read(d.primary()).unwrap(), b"", "cut at {cut}");
         }
+    }
+}
+
+#[test]
+fn a_forged_kind_key_is_refused_in_entry_0_and_after_it() {
+    // Server issues #82 M-a and #84 W1: a `"kind"` key with whitespace
+    // before or after its colon, or spelled with an escape, is in no form
+    // this server writes, whole or torn, so a torn line showing one is not
+    // cut: whatever kind it names, known or not, `genesis` or not, and
+    // whether the line would be entry 0 or come after a whole entry.
+    let keys = [
+        r#""kind"	:"#,          // a tab before the colon
+        r#""kind" :"#,          // a space before the colon
+        r#""kind": "#,          // a space after it
+        r#""kind"	 	:"#,        // several
+        r#""\u006bind":"#,      // an escaped key
+        r#""\u006Bind":"#,      // with an uppercase hex digit
+        r#""k\u0069n\u0064":"#, // escapes in the middle
+        r#""\u006bind" :"#,     // both
+        r#""kind\q":"#,         // an escape JSON does not allow
+    ];
+    let values = [
+        "",
+        r#"""#,
+        r#""g"#,
+        r#""genesis""#,
+        r#""binding""#,
+        r#""bind"#,
+        r#""zzz-new""#,
+        r#""zzz"#,
+    ];
+    let d = dir("forged-kind");
+    written(&d, 1);
+    let whole = fs::read(d.primary()).unwrap();
+    let mut forged = Vec::new();
+    for key in keys {
+        for value in values {
+            forged.push(format!("{key}{value}"));
+        }
+        // The key alone, with nothing after it, where the line may be torn
+        // before its colon.
+        forged.push(key.trim_end_matches([':', ' ', '\t']).to_string());
+    }
+    // The plain key alone is no forgery and passes; drop it.
+    forged.retain(|f| f != r#""kind""#);
+    for form in &forged {
+        for (prefix, entry_0) in [
+            (r#"{"seq":0,"time":1,"records":[{"#, true),
+            (r#"{"seq":1,"time":2,"records":[{"#, false),
+            // After a whole kind in the same entry, where an empty kind is
+            // no mark (I2), a forged key is still refused.
+            (
+                r#"{"seq":0,"time":1,"records":[{"kind":"binding","account":"a"},{"#,
+                true,
+            ),
+        ] {
+            let tail = format!("{prefix}{form}");
+            let mut bytes = if entry_0 { Vec::new() } else { whole.clone() };
+            bytes.extend_from_slice(tail.as_bytes());
+            let other = if entry_0 { Vec::new() } else { whole.clone() };
+            fs::write(d.primary(), &bytes).unwrap();
+            fs::write(d.second(), &other).unwrap();
+            let err = d
+                .open()
+                .err()
+                .unwrap_or_else(|| panic!("must not cut {tail:?}"));
+            assert!(err.0.contains("is not cut"), "{tail}: {err}");
+            assert!(err.0.contains("stays shut"), "{tail}: {err}");
+            assert_eq!(fs::read(d.primary()).unwrap(), bytes, "{tail}");
+            assert_eq!(fs::read(d.second()).unwrap(), other, "{tail}");
+            // In entry 0 the look that changes nothing never shows it as a
+            // mark: it is refused as a forged form, not as a torn genesis.
+            if entry_0 {
+                let err = look_copies(&d.primary(), &d.second())
+                    .err()
+                    .unwrap_or_else(|| panic!("look must refuse {tail}"));
+                assert!(err.0.contains("not in the form"), "{tail}: {err}");
+            }
+        }
+    }
+    // The same forms in the second copy, after a whole entry, are refused
+    // too.
+    let tail = format!(r#"{{"seq":1,"time":2,"records":[{{{}"#, r#""kind" :"pass""#);
+    let mut bytes = whole.clone();
+    bytes.extend_from_slice(tail.as_bytes());
+    fs::write(d.primary(), &whole).unwrap();
+    fs::write(d.second(), &bytes).unwrap();
+    let err = d.open().err().expect("a forged key in the second copy");
+    assert!(err.0.contains("the second copy"), "{err}");
+    assert!(err.0.contains("not in the form"), "{err}");
+}
+
+#[test]
+fn a_kind_value_or_a_kind_in_a_string_still_passes() {
+    // What W1's refusal must not reach (the review of #80, I1): `"kind"` as
+    // a value, followed by `,`, `}` or `]`, whitespace before it included,
+    // and `kind` inside a string, escaped quotes and all. The plain key
+    // torn before or right after its colon shows nothing yet, and passes.
+    let d = dir("kind-value");
+    let first = written(&d, 1).remove(0);
+    let whole = fs::read(d.primary()).unwrap();
+    for tail in [
+        r#"{"seq":1,"time":2,"records":[{"kind":"account","label":"kind","#,
+        r#"{"seq":1,"time":2,"records":[{"kind":"account","label":"kind"}"#,
+        r#"{"seq":1,"time":2,"records":[{"kind":"account","label":"kind" ,"#,
+        r#"{"seq":1,"time":2,"records":[{"kind":"account","label":"kind"]"#,
+        r#"{"seq":1,"time":2,"records":[{"kind":"account","label":"\u006bind","#,
+        r#"{"seq":1,"time":2,"records":[{"kind":"account","label":"a\"kind\" :\"zzz\"","#,
+        r#"{"seq":1,"time":2,"records":[{"kind":"account","label":"kind"#,
+        r#"{"seq":1,"time":2,"records":[{"kind":"account","label":"kind""#,
+        r#"{"seq":1,"time":2,"records":[{"kind""#,
+        r#"{"seq":1,"time":2,"records":[{"kind":"#,
+    ] {
+        let mut bytes = whole.clone();
+        bytes.extend_from_slice(tail.as_bytes());
+        fs::write(d.primary(), &bytes).unwrap();
+        fs::write(d.second(), &whole).unwrap();
+        let opened = d.open().unwrap_or_else(|e| panic!("{tail}: {e}"));
+        assert_eq!(opened.entries, vec![first.clone()], "{tail}");
+        drop(opened);
+        assert_eq!(fs::read(d.primary()).unwrap(), whole, "{tail}");
+    }
+}
+
+#[test]
+fn an_entry_with_escaped_labels_torn_at_any_byte_is_cut() {
+    // The liveness half of W1: this server's writer escapes `"`, `\` and
+    // control characters in a value, and nothing in a key, and puts no
+    // whitespace outside a string. A label that makes it write each of
+    // those escapes, `kind` spelled among them, is cut wherever its entry
+    // is torn, as any line a crash leaves is.
+    let d = dir("escaped-labels");
+    let first = written(&d, 1).remove(0);
+    let whole = fs::read(d.primary()).unwrap();
+    for label in [
+        "kind\"",
+        "\"kind\"",
+        "\"kind\":\"zzz\"",
+        "k\\ind",
+        "kind\u{1}\t\n",
+        "\\\"kind\\\" :",
+        "kínd ",
+    ] {
+        let records = vec![Record::Account {
+            account: ACCOUNT.into(),
+            label: label.into(),
+            anchor: ANCHOR_LOCAL.into(),
+            for_: FOR_PROJECT_SESSIONS.into(),
+            terms: "1".into(),
+        }];
+        let ordinary = line(&Entry {
+            seq: 1,
+            time: 2,
+            sum: checksum(&first.sum, 1, 2, &records),
+            records,
+        });
+        assert!(!ordinary.contains(' ') || label.contains(' '), "{ordinary}");
+        every_cut_is_cut(&d, &first, &whole, &ordinary);
     }
 }
 
