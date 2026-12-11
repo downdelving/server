@@ -881,17 +881,26 @@ const GENESIS_PAST_ENTRY_0: &str =
 
 /// Checks a torn last line, which [`open`] would cut, for every record kind
 /// it shows, without parsing it (it is torn). It walks the line keeping
-/// track of JSON strings, so that only a `"kind"` that starts outside a
-/// string and is followed by `:` is taken as a record's kind; a string
-/// `"kind"` elsewhere, such as an account labelled `kind`, is a value and
-/// passes (the review of #80, I1). Every such key must be followed, as this
-/// module writes it, by `:"`, a value of lowercase letters and hyphens, and
-/// a closing quote, and the value must be a kind this server knows other
-/// than `genesis`; where the line ends part way, what is there must be the
-/// start of that form and of such a kind. Anything else, an escape or a
-/// space included, is refused: the line may hold a kind this server does
-/// not know, or a test instance's mark. A line torn before its first
-/// record's kind shows none and passes, as there is nothing to see.
+/// track of JSON strings, so that only a string that starts outside a
+/// string is looked at; a `"kind"` inside one, such as `\"kind\"` in a
+/// label, is no key and passes. A string `"kind"` outside a string that is
+/// followed by `,`, `}` or `]` is a value, such as an account labelled
+/// `kind`, and passes too (the review of #80, I1). Every other `"kind"` is
+/// taken for a key: one followed by `:`, or by the end of the line. It
+/// must be, as this module writes it, exactly `"kind"`, followed at once by
+/// `:"`, a value of lowercase letters and hyphens, and a closing quote, and
+/// the value must be a kind this server knows other than `genesis`; where
+/// the line ends part way, what is there must be the start of that form and
+/// of such a kind. Anything else is refused: the line may hold a kind this
+/// server does not know, or a test instance's mark. That includes a key
+/// spelled with an escape, such as `"\u006bind"`, and whitespace between
+/// `"kind"` and its `:` or after the `:` (server issues #82 M-a and #84 W1).
+/// The server's own writer, `serde_json`'s compact form of [`Entry`], puts
+/// no whitespace outside strings and escapes only `"`, `\` and control
+/// characters, none of which is in `kind`, so no line it writes, whole or
+/// torn, shows either: refusing them never keeps the server shut after a
+/// real crash. A line torn before its first record's kind, or inside a
+/// string, shows nothing more and passes, as there is nothing to see.
 ///
 /// `first` says the line would be entry 0, with no whole entry before it.
 /// Only there may it be a mark ([`TORN_GENESIS`]), and a mark stands alone
@@ -911,7 +920,6 @@ fn torn_kinds_known(tail: &[u8], first: bool) -> Result<(), String> {
         }
     };
     const FORM: &str = "holds a record kind not in the form this server writes";
-    const KEY: &[u8] = b"\"kind\"";
     // Whether a whole kind has been seen earlier in the line.
     let mut seen = false;
     let mut at = 0;
@@ -920,53 +928,9 @@ fn torn_kinds_known(tail: &[u8], first: bool) -> Result<(), String> {
             at += 1;
             continue;
         }
-        // A string starts here, outside any other.
+        // A string starts here, outside any other: find its closing quote,
+        // past escapes. A line torn inside it ends here.
         let after = &tail[at + 1..];
-        if tail[at..].starts_with(KEY) && tail.get(at + KEY.len()).is_none_or(|&b| b == b':') {
-            // A key `"kind"`, or the line ends right after `"kind"`.
-            let rest = &tail[at + KEY.len()..];
-            if rest.len() < 2 {
-                if !b":\"".starts_with(rest) {
-                    return Err(FORM.into());
-                }
-                return Ok(());
-            }
-            if &rest[..2] != b":\"" {
-                return Err(FORM.into());
-            }
-            let value = &rest[2..];
-            let end = value
-                .iter()
-                .position(|&b| !(b.is_ascii_lowercase() || b == b'-'));
-            match end {
-                Some(n) if value[n] == b'"' => {
-                    if &value[..n] == GENESIS_KIND.as_bytes() {
-                        return Err(genesis().into());
-                    }
-                    if !KNOWN_KINDS.iter().any(|k| k.as_bytes() == &value[..n]) {
-                        return Err("holds a record kind this server does not know".into());
-                    }
-                    seen = true;
-                    at += KEY.len() + 2 + n + 1;
-                }
-                Some(_) => return Err(FORM.into()),
-                None => {
-                    let may_be_mark = first && !seen;
-                    if GENESIS_KIND.as_bytes().starts_with(value)
-                        && (may_be_mark || !value.is_empty())
-                    {
-                        return Err(genesis().into());
-                    }
-                    if !KNOWN_KINDS.iter().any(|k| k.as_bytes().starts_with(value)) {
-                        return Err("holds a record kind this server does not know".into());
-                    }
-                    return Ok(());
-                }
-            }
-            continue;
-        }
-        // Any other string: skip to its closing quote, past escapes. A line
-        // torn inside it ends here.
         let mut i = 0;
         let mut escaped = false;
         let close = loop {
@@ -979,12 +943,113 @@ fn torn_kinds_known(tail: &[u8], first: bool) -> Result<(), String> {
             }
             i += 1;
         };
-        match close {
-            Some(i) => at += 1 + i + 1,
-            None => return Ok(()),
+        let Some(close) = close else {
+            return Ok(());
+        };
+        let content = &after[..close];
+        let next = at + 1 + close + 1;
+        if !spells_kind(content) {
+            at = next;
+            continue;
+        }
+        // `"kind"`, however spelled. What follows, past any whitespace,
+        // says whether it is a key: a `:`, or the end of the line, which
+        // may be torn before one.
+        let rest = &tail[next..];
+        let space = rest
+            .iter()
+            .take_while(|&&b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+            .count();
+        if rest.get(space).is_some_and(|&b| b != b':') {
+            // A value, such as an account labelled `kind` (I1).
+            at = next;
+            continue;
+        }
+        if content != b"kind" || space > 0 {
+            return Err(FORM.into());
+        }
+        if rest.len() < 2 {
+            // `"kind"` or `"kind":`, then the end of the line.
+            return Ok(());
+        }
+        if &rest[..2] != b":\"" {
+            return Err(FORM.into());
+        }
+        let value = &rest[2..];
+        let end = value
+            .iter()
+            .position(|&b| !(b.is_ascii_lowercase() || b == b'-'));
+        match end {
+            Some(n) if value[n] == b'"' => {
+                if &value[..n] == GENESIS_KIND.as_bytes() {
+                    return Err(genesis().into());
+                }
+                if !KNOWN_KINDS.iter().any(|k| k.as_bytes() == &value[..n]) {
+                    return Err("holds a record kind this server does not know".into());
+                }
+                seen = true;
+                at = next + 2 + n + 1;
+            }
+            Some(_) => return Err(FORM.into()),
+            None => {
+                let may_be_mark = first && !seen;
+                if GENESIS_KIND.as_bytes().starts_with(value) && (may_be_mark || !value.is_empty())
+                {
+                    return Err(genesis().into());
+                }
+                if !KNOWN_KINDS.iter().any(|k| k.as_bytes().starts_with(value)) {
+                    return Err("holds a record kind this server does not know".into());
+                }
+                return Ok(());
+            }
         }
     }
     Ok(())
+}
+
+/// Whether a JSON string's raw `content`, between its quotes, spells
+/// `kind`: as is, or with escapes (`\u006bind`, say). An escape that is
+/// not one JSON allows is taken to spell it, so that a line no JSON reader
+/// would take is refused where it stands as a key, not cut ([`torn_kinds_known`]).
+fn spells_kind(content: &[u8]) -> bool {
+    if !content.contains(&b'\\') {
+        return content == b"kind";
+    }
+    let mut decoded = Vec::new();
+    let mut i = 0;
+    while i < content.len() {
+        if content[i] != b'\\' {
+            decoded.push(content[i]);
+            i += 1;
+            continue;
+        }
+        match content.get(i + 1) {
+            Some(b'u') => {
+                let code = content
+                    .get(i + 2..i + 6)
+                    .and_then(|h| std::str::from_utf8(h).ok())
+                    .filter(|h| h.bytes().all(|b| b.is_ascii_hexdigit()))
+                    .and_then(|h| u32::from_str_radix(h, 16).ok());
+                let Some(code) = code else {
+                    return true;
+                };
+                // Only ASCII can spell `kind`; anything else stands in as
+                // a byte that is no letter of it.
+                decoded.push(u8::try_from(code).ok().filter(u8::is_ascii).unwrap_or(0));
+                i += 6;
+            }
+            Some(&c) if b"\"\\/bfnrt".contains(&c) => {
+                decoded.push(if c == b'/' || c == b'"' || c == b'\\' {
+                    c
+                } else {
+                    0
+                });
+                i += 2;
+            }
+            _ => return true,
+        }
+    }
+    decoded == b"kind"
 }
 
 /// [`look`], with or without the device check: it looks and decides,

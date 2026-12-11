@@ -121,6 +121,17 @@ pub const MARKED_PLAIN: &str = "the data directory is a scratch test instance's 
 /// test instance's (the review of #80). Names no instance or account.
 pub const TORN_FIRST_PLAIN: &str = "the ledger's only line is torn where a scratch test instance's mark would stand (RFD 0023 J1): either a test instance's first start or an ordinary first entry stopped while it was being written, and it was never answered. As plain `serve` never serves a test instance, it will not cut a line that may be one's mark. If this data directory is a served world's, cut the torn line from both ledger copies by hand and start again; if it was made by `--test-instance`, delete it and its second copy, and start again. The server stays shut";
 
+/// Why plain `serve` refuses a data directory whose own ledger copy holds
+/// only a torn line where a scratch test instance's mark would stand (RFD
+/// 0023 J1), found before the second copy is looked at. That copy may be
+/// empty, torn the same way, or hold whole entries, so this does not call
+/// the line the ledger's only one (server issue #84 W2): with whole entries
+/// in the second copy no crash leaves this, as the data directory's copy is
+/// written first, and cutting the torn line would leave an empty copy
+/// beside them, which a start refuses too (RFD 0006 A6). Names no instance
+/// or account.
+pub const TORN_OWN_COPY_PLAIN: &str = "the data directory's ledger copy holds only a torn line, where a scratch test instance's mark would stand (RFD 0023 J1). As plain `serve` never serves a test instance, it will not cut a line that may be one's mark. If the second copy is empty or holds only that torn line, a test instance's first start or an ordinary first entry stopped while it was being written, and it was never answered: if this data directory is a served world's, cut the torn line from both ledger copies by hand and start again; if it was made by `--test-instance`, delete it and its second copy, and start again. If the second copy holds whole entries, no crash leaves this, as the data directory's copy is written first: check that `--data` and `ledger.second` name the copies of one ledger. The server stays shut";
+
 /// Plain `serve`'s refusal of a ledger [`ledger::Look`] shows marked:
 /// [`TORN_FIRST_PLAIN`] where only a torn line shows the mark, else
 /// [`MARKED_PLAIN`].
@@ -251,7 +262,7 @@ fn decide_plain(data: &Path, config: &Config, now: u64) -> Result<Start, String>
             // directory, so the look below cannot get that far.
             match ledger::first_entry(&primary) {
                 Ok(FirstEntry::Genesis(_)) => return Err(MARKED_PLAIN.into()),
-                Ok(FirstEntry::TornGenesis) => return Err(TORN_FIRST_PLAIN.into()),
+                Ok(FirstEntry::TornGenesis) => return Err(TORN_OWN_COPY_PLAIN.into()),
                 _ => {}
             }
             let looked = ledger::look(&primary, second).map_err(|e| {
