@@ -57,10 +57,10 @@ pub fn socket_path(data: &Path) -> PathBuf {
 /// socket left by a server that was killed, and binds the socket with its
 /// modes. This is the only place the server binds a listener.
 ///
-/// The directory is made (or reset to) mode 0700 before the socket is bound,
-/// so the moment between binding and setting the socket's own mode is covered
-/// by the directory. Setting a directory's mode fails unless this user owns
-/// it, which also refuses a directory planted by someone else.
+/// The directory is made (or reset to) mode 0700 before the socket is bound.
+/// Setting a directory's mode fails unless this user owns it, which also
+/// refuses a directory planted by someone else. The socket never exists at
+/// its path with a mode wider than its own (#87): see [`bind_socket`].
 pub fn bind(data: &Path, door: &Door) -> Result<UnixListener, String> {
     match door.transport {
         Transport::UnixSocket => {}
@@ -88,6 +88,24 @@ pub fn bind_interface(data: &Path, iface: &Interface) -> Result<UnixListener, St
     )
 }
 
+/// Binds the socket at `path` so that it is never there with a mode wider
+/// than `socket_mode` (#87). `bind(2)` makes the socket with the process's
+/// umask; the umask is process-wide, cannot be narrowed around one call
+/// while other threads may create files, and is reachable only through
+/// `unsafe` FFI, which the workspace forbids. So the socket is bound under a
+/// working name in the same directory (mode `directory_mode`, owned by this
+/// user; the store's lock keeps a second server out of the data directory),
+/// given its mode there, and only then renamed to `path`.
+///
+/// Rename, not `link(2)`: a Unix socket is reached through the inode its
+/// path names, and a FUSE file system served by libfuse's high-level API
+/// (LazyFS, under the `crash` check) gives a second name its own inode, so
+/// a linked name reaches no listener; a rename keeps the inode on native
+/// file systems and on FUSE alike. `rename(2)` would replace a file at
+/// `path`, which `bind(2)` refuses, so `path` is checked to be empty above
+/// and again just before the rename; between the two only this user could
+/// put anything there. The working name is no longer than the socket's own,
+/// so no path that fits the socket-address limit is refused for its sake.
 fn bind_socket(
     data: &Path,
     socket_dir: &str,
@@ -109,6 +127,9 @@ fn bind_socket(
     }
     fs::set_permissions(&dir, fs::Permissions::from_mode(directory_mode))
         .map_err(|e| format!("cannot set the mode of {}: {e}", dir.display()))?;
+
+    let working = working_path(path)?;
+    clear_working(&working)?;
 
     match fs::symlink_metadata(path) {
         Ok(meta) if meta.file_type().is_socket() => {
@@ -132,11 +153,50 @@ fn bind_socket(
         Err(e) => return Err(format!("cannot inspect {}: {e}", path.display())),
     }
 
-    let listener =
-        UnixListener::bind(path).map_err(|e| format!("cannot bind {}: {e}", path.display()))?;
-    fs::set_permissions(path, fs::Permissions::from_mode(socket_mode))
-        .map_err(|e| format!("cannot set the mode of {}: {e}", path.display()))?;
-    Ok(listener)
+    let listener = UnixListener::bind(&working)
+        .map_err(|e| format!("cannot bind {}: {e}", working.display()))?;
+    let published = fs::set_permissions(&working, fs::Permissions::from_mode(socket_mode))
+        .map_err(|e| format!("cannot set the mode of {}: {e}", working.display()))
+        .and_then(|()| match fs::symlink_metadata(path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => fs::rename(&working, path)
+                .map_err(|e| format!("cannot bind {}: {e}", path.display())),
+            Ok(_) => Err(format!(
+                "{} appeared while its socket was bound; not replacing it",
+                path.display()
+            )),
+            Err(e) => Err(format!("cannot inspect {}: {e}", path.display())),
+        });
+    if published.is_err() {
+        let _ = fs::remove_file(&working);
+    }
+    published.map(|()| listener)
+}
+
+/// The working name `path`'s socket is bound under before it is renamed
+/// to `path`: the socket's name with its first character replaced by a `.`, in
+/// the same directory, so it is exactly as long as `path`.
+fn working_path(path: &Path) -> Result<PathBuf, String> {
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| n.len() > 1 && !n.starts_with('.') && n.is_char_boundary(1))
+        .ok_or_else(|| format!("{} has no name a socket can be bound under", path.display()))?;
+    Ok(path.with_file_name(format!(".{}", &name[1..])))
+}
+
+/// Removes a socket left at the working name by a server killed while
+/// binding. Anything else there is refused, as at the socket's own path.
+fn clear_working(working: &Path) -> Result<(), String> {
+    match fs::symlink_metadata(working) {
+        Ok(meta) if meta.file_type().is_socket() => fs::remove_file(working)
+            .map_err(|e| format!("cannot remove stale socket {}: {e}", working.display())),
+        Ok(_) => Err(format!(
+            "{} exists and is not a socket; not removing it",
+            working.display()
+        )),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("cannot inspect {}: {e}", working.display())),
+    }
 }
 
 /// How long a refused connection is given to send the request it is told
@@ -1055,5 +1115,41 @@ pub(crate) mod tests {
         assert_eq!(f.records[3]["after_torn_line"], true);
         assert_eq!(f.torn.len(), 1, "{:?}", f.torn);
         assert_eq!(f.place, "areas/test/places/second");
+    }
+
+    /// #87: the socket appears at its path already with its mode, the
+    /// working name is gone, a stale working socket is cleared, and a path
+    /// that is taken is still refused.
+    #[tokio::test]
+    async fn bound_socket_never_wider_than_its_mode() {
+        let dir = scratch("bindmode");
+        let path = D.socket_path(&dir);
+        let working = working_path(&path).unwrap();
+        assert_eq!(working.as_os_str().len(), path.as_os_str().len());
+
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        drop(std::os::unix::net::UnixListener::bind(&working).unwrap());
+        let listener = bind(&dir, &D).unwrap();
+        let meta = fs::symlink_metadata(&path).unwrap();
+        assert!(meta.file_type().is_socket());
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        assert!(fs::symlink_metadata(&working).is_err());
+        UnixStream::connect(&path).await.unwrap();
+
+        // Live: refused, and the live socket is left alone.
+        assert!(bind(&dir, &D).unwrap_err().contains("already listening"));
+        assert!(fs::symlink_metadata(&path).is_ok());
+        drop(listener);
+        fs::remove_file(&path).unwrap();
+
+        // Not a socket, at either name: refused, not removed.
+        fs::write(&working, "x").unwrap();
+        assert!(bind(&dir, &D).unwrap_err().contains("is not a socket"));
+        assert!(fs::symlink_metadata(&path).is_err());
+        fs::remove_file(&working).unwrap();
+        fs::write(&path, "x").unwrap();
+        assert!(bind(&dir, &D).unwrap_err().contains("is not a socket"));
+        assert!(fs::symlink_metadata(&working).is_err());
+        fs::remove_dir_all(&dir).unwrap();
     }
 }
