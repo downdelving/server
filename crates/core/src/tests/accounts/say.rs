@@ -315,3 +315,95 @@ async fn say_is_refused_where_the_policy_does_not_list_it() {
         text(&a)
     );
 }
+
+/// SP1 (review M1): a session displaced by a takeover is no longer
+/// attached, so it hears nothing said afterwards; the session that took
+/// the character over hears it.
+#[tokio::test]
+async fn a_session_displaced_by_a_takeover_hears_nothing() {
+    let store = SharedStore::default();
+    let (w, _t, _ticks) = begin_with(pool5(), &store, limits(), policy());
+    let speaker = opened(&w, "acct-a").await;
+    let displaced = opened(&w, "acct-b").await;
+    let taker = opened(&w, "acct-b").await;
+    assert_eq!(ask(&w, speaker, attach(WREN)).await.status, Status::Done);
+    assert_eq!(ask(&w, displaced, attach(ROOK)).await.status, Status::Done);
+    assert_eq!(ask(&w, taker, attach(ROOK)).await.status, Status::Done);
+    let told = drain(&w, displaced).await;
+    assert!(render(&told).contains("taken over"), "{}", render(&told));
+    drain(&w, taker).await;
+
+    let said = ask(&w, speaker, say(SENTINEL)).await;
+    assert_eq!(said.status, Status::Done, "{}", text(&said));
+    let heard = drain(&w, taker).await;
+    let heard = speech(&heard);
+    assert_eq!(heard.len(), 1);
+    assert_speech(heard[0], "Wren", SENTINEL);
+    let after = drain(&w, displaced).await;
+    assert!(speech(&after).is_empty(), "{}", render(&after));
+}
+
+/// S4, F5 (review M2): refused `say`s, whether refused for their text or
+/// past the limit, do not count toward the 10 in any minute.
+#[tokio::test]
+async fn refused_says_do_not_count_toward_the_limit() {
+    let store = SharedStore::default();
+    let (w, _t, ticks) = begin_with(pool5(), &store, limits(), policy());
+    let speaker = opened(&w, "acct-a").await;
+    assert_eq!(ask(&w, speaker, attach(WREN)).await.status, Status::Done);
+    // Refused for S2 first: none of them counts.
+    for _ in 0..5 {
+        assert_eq!(ask(&w, speaker, say("")).await.status, Status::Refused);
+    }
+    for n in 1..=10 {
+        ticks.advance(Duration::from_secs(1));
+        let a = ask(&w, speaker, say(&format!("line {n}"))).await;
+        assert_eq!(a.status, Status::Done, "{n}: {}", text(&a));
+    }
+    // Past the limit, at the tenth's tick: refused, and not counted.
+    for _ in 0..5 {
+        let a = ask(&w, speaker, say("more")).await;
+        assert_eq!(a.status, Status::Refused);
+        assert_eq!(a.events[0].parts[0].text, SAID_TOO_MUCH);
+    }
+    // A minute after the first: one place is free. Had the five refusals
+    // counted, this would be refused too.
+    ticks.advance(Duration::from_secs(51));
+    let a = ask(&w, speaker, say("one more")).await;
+    assert_eq!(a.status, Status::Done, "{}", text(&a));
+    assert_eq!(
+        ask(&w, speaker, say("too soon")).await.status,
+        Status::Refused
+    );
+}
+
+/// S4, F5 (review M2): a `say` refused past the limit renews nothing, so
+/// the lease runs out from the last request carried out.
+#[tokio::test]
+async fn a_say_refused_past_the_limit_renews_nothing() {
+    let store = SharedStore::default();
+    let limits = Limits {
+        lease: Duration::from_secs(15),
+        ..limits()
+    };
+    let (w, _t, ticks) = begin_with(pool5(), &store, limits, policy());
+    let speaker = opened(&w, "acct-a").await;
+    assert_eq!(ask(&w, speaker, attach(WREN)).await.status, Status::Done);
+    for n in 1..=10 {
+        ticks.advance(Duration::from_secs(1));
+        assert_eq!(
+            ask(&w, speaker, say(&format!("line {n}"))).await.status,
+            Status::Done
+        );
+    }
+    // The lease, renewed by the tenth at t=10, runs to t=25. A refusal at
+    // t=24 must not move it.
+    ticks.advance(Duration::from_secs(14));
+    let a = ask(&w, speaker, say("more")).await;
+    assert_eq!(a.status, Status::Refused);
+    assert_eq!(a.events.last().unwrap().parts[0].text, SAID_TOO_MUCH);
+    ticks.advance(Duration::from_secs(2));
+    let back = ask(&w, speaker, Request::Look).await;
+    assert_eq!(back.status, Status::Refused);
+    assert!(text(&back).contains("lease had lapsed"), "{}", text(&back));
+}
