@@ -1311,7 +1311,7 @@ mod tests {
         assert_eq!(
             policy,
             Policy::parse(
-                "commands play look go attach detach wait\n\
+                "commands play look go attach detach say wait\n\
                  base play character own\n\
                  base play character free\n"
             )

@@ -150,15 +150,7 @@ fn fixture_with(
             description: "Someone else.".to_string(),
         },
     );
-    // The reviewed fixture's lines, with `say` listed (RFD 0027): the
-    // fixture itself is the scratch profile's policy, which is his.
-    let fixture = fs::read_to_string(root.join("../core/tests/fixture/policy")).unwrap();
-    let with_say = fixture.replace(
-        "commands play look go attach detach wait",
-        "commands play look go attach detach say wait",
-    );
-    assert_ne!(fixture, with_say);
-    let policy = Policy::parse(&with_say).unwrap();
+    let policy = Policy::load(&root.join("../core/tests/fixture/policy")).unwrap();
     let store = SqliteStore::open(&dir.join("live.sqlite")).unwrap();
     let (world, _thread, _) =
         downdelving_core::start_with_policy(w, Box::new(store), Some(policy)).unwrap();

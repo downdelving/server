@@ -1,9 +1,5 @@
 //! `say`: speech heard in the speaker's place only (RFD 0027 SP1 to SP3, S2
 //! to S4; S7.1's tests). Every test runs on manual ticks.
-//!
-//! The reviewed fixture policy lists no `say` (it is the same as the
-//! scratch-instance profile's, `deploy/scratch-agent.policy`, which is his
-//! to change), so these tests run under [`SAY_POLICY`], which lists it.
 
 use super::*;
 use crate::event::{Event, Voice};
@@ -296,11 +292,19 @@ async fn the_loop_holds_say_to_s2_too() {
 }
 
 /// The policy lists `say` like any other command: a policy that does not
-/// list it refuses it (0009 Y2), as the reviewed fixture's does today.
+/// list it refuses it (0009 Y2).
 #[tokio::test]
 async fn say_is_refused_where_the_policy_does_not_list_it() {
     let store = SharedStore::default();
-    let (w, _t, _ticks) = begin(pool5(), &store, limits());
+    let without = "commands play look go attach detach wait\n\
+                   base play character own\n\
+                   base play character free\n";
+    let (w, _t, _ticks) = begin_with(
+        pool5(),
+        &store,
+        limits(),
+        Some(Policy::parse(without).unwrap()),
+    );
     let speaker = opened(&w, "acct-a").await;
     assert_eq!(ask(&w, speaker, attach(WREN)).await.status, Status::Done);
     let a = ask(&w, speaker, say("hello")).await;
