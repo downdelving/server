@@ -429,7 +429,7 @@ fn a_scratch_instance_through_the_front_door_with_two_project_accounts() {
             .iter()
             .map(|t| t["name"].as_str().unwrap())
             .collect();
-        assert_eq!(names, ["look", "go", "attach", "detach", "wait"]);
+        assert_eq!(names, ["look", "go", "attach", "detach", "say", "wait"]);
         let (told, outcome) = play(c, "wait", json!({"timeout": 0}));
         assert_eq!(outcome, "done");
         assert!(told.contains("This session is unattached"), "{told}");

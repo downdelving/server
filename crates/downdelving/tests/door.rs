@@ -124,7 +124,24 @@ fn doors_prints_what_the_door_serves() {
         .iter()
         .map(|t| t["name"].as_str().unwrap())
         .collect();
-    assert_eq!(front, ["attach", "detach", "go", "look", "wait"], "{text}");
+    assert_eq!(
+        front,
+        ["attach", "detach", "go", "look", "say", "wait"],
+        "{text}"
+    );
+    // RFD 0027 S1, S7.1: `say`'s one argument, `text`, required, is printed
+    // as the registry's type `text`.
+    let say = doors[1]["tool"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"].as_str() == Some("say"))
+        .unwrap();
+    let args = say["arguments"].as_array().unwrap();
+    assert_eq!(args.len(), 1, "{text}");
+    assert_eq!(args[0]["name"].as_str(), Some("text"), "{text}");
+    assert_eq!(args[0]["type"].as_str(), Some("text"), "{text}");
+    assert!(args[0].get("required").is_none(), "{text}");
     let door = doors[0].as_table().unwrap();
     assert_eq!(door["id"].as_str(), Some("milestone-socket-door"));
     assert_eq!(door["transport"].as_str(), Some("unix-socket"));

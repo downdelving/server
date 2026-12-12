@@ -64,7 +64,7 @@ use downdelving_store::passes::pass_hash;
 const FAKE_DID: &str = "did:plc:abcdefghijklmnopqrstuvwx";
 
 /// The play lines of the base set, as the scratch profile's policy states.
-const POLICY: &str = "commands play look go attach detach wait
+const POLICY: &str = "commands play look go attach detach say wait
 base play character own
 base play character free
 ";

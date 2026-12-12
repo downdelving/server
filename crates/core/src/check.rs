@@ -150,7 +150,10 @@ mod tests {
                 .collect()
         };
         assert_eq!(permitted(State::Unattached), ["attach", "detach"]);
-        assert_eq!(permitted(State::Attached), ["look", "go", "detach", "wait"]);
+        assert_eq!(
+            permitted(State::Attached),
+            ["look", "go", "detach", "say", "wait"]
+        );
     }
 
     /// W10: `quit`, and `wait` while unattached, pass no test and no check,

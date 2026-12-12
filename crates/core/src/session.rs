@@ -103,7 +103,7 @@ use std::time::Duration;
 use downdelving_store::Hold;
 
 use crate::check::{self, State, Verdict, Why};
-use crate::event::{Event, Kind, Voice};
+use crate::event::{Event, Kind, Name, Part, Voice};
 use crate::policy::Condition;
 use crate::queue::{self, BATCH, Queue};
 use crate::table::{self, Act, Row, Tag};
@@ -129,6 +129,18 @@ pub const CAPACITY: usize = 64;
 /// taken". A pilot's account's own cap comes with pilots.
 pub const PER_ACCOUNT: usize = 4;
 
+/// How many `say`s one account may make in any [`SAY_WINDOW`] (RFD 0027 S4,
+/// O1 unanswered: 10), on top of a door's limits on requests (W22).
+pub const SAY_PER_MINUTE: usize = 10;
+
+/// The window [`SAY_PER_MINUTE`] is counted over: any minute, on the
+/// monotonic clock, as the lease is.
+pub const SAY_WINDOW: Duration = Duration::from_secs(60);
+
+/// What a `say` past [`SAY_PER_MINUTE`] is told (S4; F5: nothing is said).
+pub const SAID_TOO_MUCH: &str = "This account may say at most 10 things in any minute, \
+     and nothing was said. Say it again in a moment.";
+
 /// The limits a world loop runs with: the constants above, and shorter ones
 /// in tests.
 #[derive(Debug, Clone, Copy)]
@@ -137,6 +149,8 @@ pub(crate) struct Limits {
     pub hold: u64,
     pub capacity: usize,
     pub per_account: usize,
+    /// `say`s per account in any [`SAY_WINDOW`] (RFD 0027 S4).
+    pub say_per_minute: usize,
 }
 
 impl Default for Limits {
@@ -146,6 +160,7 @@ impl Default for Limits {
             hold: HOLD,
             capacity: CAPACITY,
             per_account: PER_ACCOUNT,
+            say_per_minute: SAY_PER_MINUTE,
         }
     }
 }
@@ -163,6 +178,12 @@ pub enum Request {
         character: Option<String>,
     },
     Detach,
+    /// Say `text` aloud (RFD 0027 S1 to S4): text as [`table::SAY_TEXT`]
+    /// folds it, which a door has already held to S2. The loop keeps it only
+    /// in the events it queues (SP2).
+    Say {
+        text: String,
+    },
     /// Take up to 20 queued events without sleeping (W16), after one
     /// renewal of the lease. `timeout` is the wait's, in whole seconds, held
     /// to the table's limits; only [`WorldHandle::wait`](crate::WorldHandle::wait)
@@ -180,6 +201,7 @@ impl Request {
             Request::Go { .. } => "go",
             Request::Attach { .. } => "attach",
             Request::Detach => "detach",
+            Request::Say { .. } => "say",
             Request::Wait { .. } => "wait",
         };
         table::find(name).expect("every request is a row of the table")
@@ -748,6 +770,22 @@ impl WorldLoop {
             );
             return Ok(self.answer(session, Status::Refused, vec![line]));
         }
+        // Text outside S2 is malformed, and refused before anything (RFD
+        // 0027 S2; W12), saying what may be sent (W14) and repeating none
+        // of it. A door has refused it already; this holds every door to
+        // it alike (F1).
+        if let Request::Say { text } = &request
+            && table::SAY_TEXT.text(text).as_deref() != Some(text.as_str())
+        {
+            let line = refusal(
+                Tag::In,
+                &format!(
+                    "The text of say must be {}. Nothing was said.",
+                    table::SAY_TEXT.requirement()
+                ),
+            );
+            return Ok(self.answer(session, Status::Refused, vec![line]));
+        }
         // The hold of the character it plays has ended unseen (D19): the
         // session is attached in name only. Settle and tell it now, before
         // the tag test reads a state it is not in (see the module's doc).
@@ -793,12 +831,21 @@ impl WorldLoop {
                 return self.come_back(session, character);
             }
         }
+        // RFD 0027 S4: past the account's limit, refused, and nothing is
+        // said or renewed (F5).
+        if matches!(request, Request::Say { .. }) && !self.may_say(&account) {
+            let line = refusal(Tag::In, SAID_TOO_MUCH);
+            return Ok(self.answer(session, Status::Refused, vec![line]));
+        }
         self.renew(session);
         match (request, attached) {
             (Request::Look, Some(character)) => self.look_as(session, &character),
             (Request::Go { exit }, Some(character)) => self.go_as(session, &character, &exit),
             (Request::Attach { character }, None) => self.attach(session, character.as_deref()),
             (Request::Detach, _) => self.detach(session),
+            (Request::Say { text }, Some(character)) => {
+                self.say_as(session, &account, &character, text)
+            }
             (Request::Wait { .. }, _) => Ok(self.take(session)),
             // The tag test has refused every other pairing (W17).
             (request, _) => Err(Failure(format!(
@@ -1025,6 +1072,65 @@ impl WorldLoop {
             self.place_event(&character),
         ];
         Ok(self.answer(session, Status::Refused, events))
+    }
+
+    /// Whether `account` may say one more thing now (RFD 0027 S4): fewer
+    /// than its limit heard in the last [`SAY_WINDOW`]. Ticks older than
+    /// that are forgotten.
+    fn may_say(&mut self, account: &str) -> bool {
+        let now = self.clock.tick();
+        let most = self.limits.say_per_minute;
+        let Some(ticks) = self.said.get_mut(account) else {
+            return most > 0;
+        };
+        while ticks
+            .front()
+            .is_some_and(|&t| now.saturating_sub(t) >= SAY_WINDOW)
+        {
+            ticks.pop_front();
+        }
+        if ticks.is_empty() {
+            self.said.remove(account);
+            return most > 0;
+        }
+        ticks.len() < most
+    }
+
+    /// `say`'s built-in part (RFD 0027 S3): the lapses of those present are
+    /// committed first, so a character whose lease has run out hears
+    /// nothing; then the world's time, as `look` commits it, and nothing of
+    /// the text (SP2). Once that is committed, one `speech` event, in the
+    /// character voice under the name the server takes from the session's
+    /// attachment (SP3), the text a quoted part, is queued in the `place`
+    /// scope for every other session present (SP1), and is the speaker's
+    /// own result. If the commit fails, nothing is said and nothing counts
+    /// toward S4.
+    fn say_as(
+        &mut self,
+        session: SessionId,
+        account: &str,
+        character: &str,
+        text: String,
+    ) -> Result<Answer, Failure> {
+        let here = self.place_of(character);
+        self.settle(Scope::Places(vec![here.clone()]))?;
+        self.commit(Vec::new())?;
+        let now = self.clock.tick();
+        self.said
+            .entry(account.to_string())
+            .or_default()
+            .push_back(now);
+        let name = Name::new(&self.name_of(character))
+            .or_else(|| Name::new(character))
+            .expect("an identifier is never blank");
+        let speech = Event {
+            kind: Kind::Speech,
+            tag: Tag::In,
+            voice: Voice::Character { name },
+            parts: vec![Part { text, quoted: true }],
+        };
+        self.tell_place(&here, character, &speech);
+        Ok(self.answer(session, Status::Done, vec![speech]))
     }
 
     fn look_as(&mut self, session: SessionId, character: &str) -> Result<Answer, Failure> {

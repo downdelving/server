@@ -336,14 +336,17 @@ mod tests {
                 },
             ]
         );
-        // Every command of the table is listed, under its row's act.
+        // Every command of the table is listed, under its row's act, but
+        // `say` (RFD 0027): the fixture is the scratch-instance profile's
+        // policy, `deploy/scratch-agent.policy`, which is his to review
+        // (CODEOWNERS), and lists it only once he has changed both.
         for row in TABLE {
-            assert_eq!(
-                p.act_of(row.name),
-                row.command(true).map(|(_, act)| act),
-                "{}",
-                row.name
-            );
+            let listed = if row.name == "say" {
+                None
+            } else {
+                row.command(true).map(|(_, act)| act)
+            };
+            assert_eq!(p.act_of(row.name), listed, "{}", row.name);
         }
     }
 
