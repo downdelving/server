@@ -524,6 +524,7 @@ fn start_with(
         next_session: 1,
         limits,
         policy,
+        said: BTreeMap::new(),
     };
     let (mut changes, mut notes) = reconcile(&wl.world, &wl.live);
     let (held, held_notes) = session::reconcile_held(&wl.world, &wl.live.positions, &wl.live.holds);
@@ -605,6 +606,9 @@ struct WorldLoop {
     /// The policy the check applies (RFD 0009 Y1, Y2), read at start; `None`
     /// allows nothing.
     policy: Option<Policy>,
+    /// For each account, the ticks of its `say`s heard in the last minute,
+    /// oldest first (RFD 0027 S4). Times only: never the text (SP2).
+    said: BTreeMap<String, std::collections::VecDeque<Duration>>,
 }
 
 impl WorldLoop {

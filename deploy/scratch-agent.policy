@@ -13,7 +13,7 @@
 # The commands under each act (Y1, Y2): every command of the front door's
 # table, under the act RFD 0012 W11 lists it under. `quit`, and `wait`
 # while unattached, are not commands (W10) and pass no check.
-commands play look go attach detach wait
+commands play look go attach detach say wait
 
 # The base set (RFD 0009 Y4): its two lines for `play`.
 base play character own

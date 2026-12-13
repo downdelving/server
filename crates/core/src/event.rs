@@ -150,6 +150,10 @@ pub enum Kind {
     Failure,
     /// A line of the server's own: W7's at opening, W17's state.
     Notice,
+    /// What a character said, through `say` (RFD 0027 S3; W13): in the
+    /// `character` voice, after the name the server set, the words a
+    /// `quoted` part.
+    Speech,
 }
 
 impl Kind {
@@ -163,6 +167,7 @@ impl Kind {
             Kind::Refusal => "refusal",
             Kind::Failure => "failure",
             Kind::Notice => "notice",
+            Kind::Speech => "speech",
         }
     }
 }

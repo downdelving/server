@@ -657,7 +657,9 @@ async fn an_opening_is_told_its_terms_its_state_and_the_commands() {
         "{shown}"
     );
     assert!(
-        shown.ends_with("server out: The commands are look, go, attach, detach, wait and quit.\n"),
+        shown.ends_with(
+            "server out: The commands are look, go, attach, detach, say, wait and quit.\n"
+        ),
         "{shown}"
     );
     // Told once.
@@ -786,4 +788,5 @@ async fn a_found_pass_is_told_at_the_accounts_next_opening() {
 }
 
 mod check;
+mod say;
 mod wait;

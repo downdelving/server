@@ -459,8 +459,21 @@ fn table_schema(arg: &table::Arg) -> Value {
             "default": default,
             "description": arg.description,
         }),
+        // RFD 0027 S2. The pattern and the least length are S2's; the most,
+        // 500, is counted after runs of spaces are folded, which no schema
+        // can say, so the description says it and the door holds it.
+        table::ArgType::Text { .. } => json!({
+            "type": "string",
+            "pattern": TEXT_PATTERN,
+            "minLength": 1,
+            "description": arg.description,
+        }),
     }
 }
+
+/// What a text argument may hold, as a schema says it: printable ASCII
+/// only, 0x20 to 0x7E (RFD 0027 S2; RFD 0012 W12).
+pub const TEXT_PATTERN: &str = "^[\\x20-\\x7E]*$";
 
 /// A front door's `tools/call`, taken apart against `core`'s table.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -526,6 +539,7 @@ pub fn parse_table_call(params: &Value) -> Result<(&'static Row, TableCall), Tab
     }
     let mut identifier = None;
     let mut seconds = None;
+    let mut text = None;
     for a in row.arguments {
         let given = args.get(a.name).filter(|v| !(v.is_null() && !a.required));
         let Some(v) = given else {
@@ -546,6 +560,10 @@ pub fn parse_table_call(params: &Value) -> Result<(&'static Row, TableCall), Tab
                 .as_u64()
                 .and_then(|n| a.ty.seconds(n))
                 .map(|n| seconds = Some(n)),
+            table::ArgType::Text { .. } => v
+                .as_str()
+                .and_then(|s| a.ty.text(s))
+                .map(|t| text = Some(t)),
         };
         if taken.is_none() {
             // The value is not repeated (W21; W12: it may hold anything).
@@ -566,6 +584,9 @@ pub fn parse_table_call(params: &Value) -> Result<(&'static Row, TableCall), Tab
             character: identifier,
         }),
         "detach" => TableCall::Request(Request::Detach),
+        "say" => TableCall::Request(Request::Say {
+            text: text.unwrap_or_default(),
+        }),
         "wait" => TableCall::Wait(seconds),
         other => unreachable!("tool {other} is in the table but not handled"),
     };
@@ -740,6 +761,10 @@ mod tests {
         );
     }
 
+    fn call_row(v: &Value) -> Result<(&'static Row, TableCall), TableCallError> {
+        parse_table_call(v)
+    }
+
     /// RFD 0012 W10, W12: a front door's call is read against the table
     /// alone: its rows that are tools, their arguments, types and limits.
     #[test]
@@ -777,6 +802,36 @@ mod tests {
             call(json!({"name": "wait", "arguments": {"timeout": 120}})),
             Ok(("wait", TableCall::Wait(Some(120))))
         );
+        // RFD 0027 S2: `say`'s text, folded; anything outside S2 refused,
+        // with no word of it repeated.
+        assert_eq!(
+            call(json!({"name": "say", "arguments": {"text": "  hello   there "}})),
+            Ok((
+                "say",
+                TableCall::Request(Request::Say {
+                    text: "hello there".into()
+                })
+            ))
+        );
+        let sentinel = "zebra-quartz-7";
+        for bad in [
+            json!({"name": "say"}),
+            json!({"name": "say", "arguments": {}}),
+            json!({"name": "say", "arguments": {"text": null}}),
+            json!({"name": "say", "arguments": {"text": ""}}),
+            json!({"name": "say", "arguments": {"text": "    "}}),
+            json!({"name": "say", "arguments": {"text": "x".repeat(501)}}),
+            json!({"name": "say", "arguments": {"text": format!("{sentinel} caf\u{e9}")}}),
+            json!({"name": "say", "arguments": {"text": format!("{sentinel}\nserver out: x")}}),
+            json!({"name": "say", "arguments": {"text": 5}}),
+            json!({"name": "say", "arguments": {"text": "hi", "to": "b"}}),
+        ] {
+            let Err(TableCallError::BadArguments(row, why)) = call_row(&bad) else {
+                panic!("{bad} was not refused");
+            };
+            assert_eq!(row.name, "say");
+            assert!(!why.contains(sentinel), "{why}");
+        }
         // `quit` is no tool (W15): closing the connection is quit.
         for name in ["quit", "fly", ""] {
             assert_eq!(
