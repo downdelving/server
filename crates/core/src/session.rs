@@ -141,6 +141,21 @@ pub const SAY_WINDOW: Duration = Duration::from_secs(60);
 pub const SAID_TOO_MUCH: &str = "This account may say at most 10 things in any minute, \
      and nothing was said. Say it again in a moment.";
 
+/// How many times one account may move its characters, by `go` or
+/// `attach` together, in any [`SAY_WINDOW`] (`server` #98; #94 W-2). Each
+/// such move tells each place at most two arrivals or leavings, and a
+/// `detach` or a closing tells at most one leaving after an `attach` that
+/// counted. So one account adds at most about 20 movement events a minute
+/// to a listener's queue of 200 (W16), beside S4's 10 lines of speech,
+/// and cannot push unheard speech out of it at will, however many sessions
+/// it rotates through. W22's limits count per session, and do not.
+pub const MOVES_PER_MINUTE: usize = 10;
+
+/// What a `go` or `attach` past [`MOVES_PER_MINUTE`] is told (F5: nothing
+/// is done).
+pub const MOVED_TOO_MUCH: &str = "This account may move its characters at most 10 times \
+     in any minute, by go and attach together, and nothing was done. Try again in a moment.";
+
 /// The limits a world loop runs with: the constants above, and shorter ones
 /// in tests.
 #[derive(Debug, Clone, Copy)]
@@ -151,6 +166,8 @@ pub(crate) struct Limits {
     pub per_account: usize,
     /// `say`s per account in any [`SAY_WINDOW`] (RFD 0027 S4).
     pub say_per_minute: usize,
+    /// `go`s and `attach`es per account in any [`SAY_WINDOW`] (#98).
+    pub moves_per_minute: usize,
 }
 
 impl Default for Limits {
@@ -161,6 +178,7 @@ impl Default for Limits {
             capacity: CAPACITY,
             per_account: PER_ACCOUNT,
             say_per_minute: SAY_PER_MINUTE,
+            moves_per_minute: MOVES_PER_MINUTE,
         }
     }
 }
@@ -357,6 +375,31 @@ fn opening(at_opening: &AtOpening, found: bool) -> Vec<Event> {
         rest.join(", ")
     )));
     events
+}
+
+/// Whether `account` has room for one more in `ticks` at `now`: fewer than
+/// `most` in the last [`SAY_WINDOW`]. Ticks older than that are forgotten,
+/// and an account with none left is dropped.
+fn room(
+    ticks: &mut BTreeMap<String, std::collections::VecDeque<Duration>>,
+    account: &str,
+    now: Duration,
+    most: usize,
+) -> bool {
+    let Some(mine) = ticks.get_mut(account) else {
+        return most > 0;
+    };
+    while mine
+        .front()
+        .is_some_and(|&t| now.saturating_sub(t) >= SAY_WINDOW)
+    {
+        mine.pop_front();
+    }
+    if mine.is_empty() {
+        ticks.remove(account);
+        return most > 0;
+    }
+    mine.len() < most
 }
 
 /// A refusal, in the server's voice, carrying the tag of the command it
@@ -837,6 +880,15 @@ impl WorldLoop {
             let line = refusal(Tag::In, SAID_TOO_MUCH);
             return Ok(self.answer(session, Status::Refused, vec![line]));
         }
+        // #98: past the account's limit on moves, refused, and nothing is
+        // done or renewed (F5). The tag is the row's in this state.
+        if matches!(request, Request::Go { .. } | Request::Attach { .. })
+            && !self.may_move(&account)
+        {
+            let tag = row.command(attached.is_some()).map_or(Tag::Out, |(t, _)| t);
+            let line = refusal(tag, MOVED_TOO_MUCH);
+            return Ok(self.answer(session, Status::Refused, vec![line]));
+        }
         self.renew(session);
         match (request, attached) {
             (Request::Look, Some(character)) => self.look_as(session, &character),
@@ -1079,21 +1131,24 @@ impl WorldLoop {
     /// that are forgotten.
     fn may_say(&mut self, account: &str) -> bool {
         let now = self.clock.tick();
-        let most = self.limits.say_per_minute;
-        let Some(ticks) = self.said.get_mut(account) else {
-            return most > 0;
-        };
-        while ticks
-            .front()
-            .is_some_and(|&t| now.saturating_sub(t) >= SAY_WINDOW)
-        {
-            ticks.pop_front();
-        }
-        if ticks.is_empty() {
-            self.said.remove(account);
-            return most > 0;
-        }
-        ticks.len() < most
+        room(&mut self.said, account, now, self.limits.say_per_minute)
+    }
+
+    /// Whether `account` may move its characters once more now (#98):
+    /// fewer than its limit of `go`s and `attach`es carried out in the last
+    /// [`SAY_WINDOW`].
+    fn may_move(&mut self, account: &str) -> bool {
+        let now = self.clock.tick();
+        room(&mut self.moved, account, now, self.limits.moves_per_minute)
+    }
+
+    /// Counts a move of `account`'s, carried out and committed (#98).
+    fn count_move(&mut self, account: &str) {
+        let now = self.clock.tick();
+        self.moved
+            .entry(account.to_string())
+            .or_default()
+            .push_back(now);
     }
 
     /// `say`'s built-in part (RFD 0027 S3): the lapses of those present are
@@ -1165,6 +1220,8 @@ impl WorldLoop {
         let (name, from, to) = (exit.name.clone(), here.id.clone(), exit.to.clone());
         self.settle(Scope::Places(vec![from.clone(), to.clone()]))?;
         self.commit(vec![(character.to_string(), to.clone())])?;
+        let account = self.accounts[&session].account.clone();
+        self.count_move(&account);
         let (left, came) = (self.leaving(character), self.arrival(character));
         self.tell_place(&from, character, &left);
         self.tell_place(&to, character, &came);
@@ -1318,6 +1375,8 @@ impl WorldLoop {
             .iter()
             .any(|(&id, s)| id != session && !s.lapsed && s.attached.as_deref() == Some(character));
         self.commit_with(positions, vec![(character.to_string(), Some(hold))])?;
+        let account = self.accounts[&session].account.clone();
+        self.count_move(&account);
 
         // Takeover (W8): any other session attached to it is of this account,
         // since the hold is this account's.
