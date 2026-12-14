@@ -73,6 +73,13 @@
 //! named in no later event, so its hold's end, which moves it to a start
 //! place, tells nobody.
 //!
+//! *Who is listed* (W9: "An away character is not listed by `look`"). The
+//! place a session is shown, by `look` and wherever a command shows where
+//! its character now is, ends with one line naming the other characters
+//! present there, by name, and none if nobody is. Present is what decides
+//! who is told an arrival: attached to a session that has not lapsed and
+//! whose lease has not run out. The milestone's `look` lists nobody.
+//!
 //! *Opening* (W7 step 4; plan conflict 7). A session opens unattached, and
 //! what it is told as it opens is queued for it, in the server's voice, so
 //! it comes with its first request, a `wait` of 0 included: first that its
@@ -691,13 +698,44 @@ impl WorldLoop {
             .map_or_else(|| character.to_string(), |c| c.name.clone())
     }
 
+    /// What `character` is shown of its place, by `look` and wherever a
+    /// command shows where it now is: the place as the milestone's `look`
+    /// renders it, then one line naming the other characters present there,
+    /// if any (W9: "An away character is not listed by `look`"). Present is
+    /// what [`tell_place`](Self::tell_place) reads: attached to a session
+    /// that has not lapsed and whose lease has not run out. Every caller
+    /// settles the place first, so a lapse is committed, and its leaving
+    /// shown, before the character is left out here.
     fn place_event(&self, character: &str) -> Event {
-        Event::new(
-            Kind::Place,
-            Tag::In,
-            Voice::World,
-            crate::render(&self.world, self.here(character)),
-        )
+        let mut text = crate::render(&self.world, self.here(character));
+        let others = self.present(character);
+        if !others.is_empty() {
+            text.push_str(&format!("\n\nAlso here: {}.", others.join(", ")));
+        }
+        Event::new(Kind::Place, Tag::In, Voice::World, text)
+    }
+
+    /// The names of the characters present in `character`'s place, but it,
+    /// in one order whatever the order of sessions: by name, then by
+    /// identifier. The milestone's sessions are not counted: they hold no
+    /// lease, and are not served in a run that serves a front door.
+    fn present(&self, character: &str) -> Vec<String> {
+        let Some(place) = self.live.positions.get(character) else {
+            return Vec::new();
+        };
+        let tick = self.clock.tick();
+        let lease = self.limits.lease;
+        let mut others: Vec<(String, &str)> = self
+            .accounts
+            .values()
+            .filter(|s| !s.lapsed && tick < s.renewed.saturating_add(lease))
+            .filter_map(|s| s.attached.as_deref())
+            .filter(|&c| c != character && self.live.positions.get(c) == Some(place))
+            .map(|c| (self.name_of(c), c))
+            .collect();
+        others.sort_unstable();
+        others.dedup();
+        others.into_iter().map(|(name, _)| name).collect()
     }
 
     /// The line those present see when `character` arrives (W9, W16).
