@@ -148,20 +148,23 @@ pub const SAY_WINDOW: Duration = Duration::from_secs(60);
 pub const SAID_TOO_MUCH: &str = "This account may say at most 10 things in any minute, \
      and nothing was said. Say it again in a moment.";
 
-/// How many times one account may move its characters, by `go` or
-/// `attach` together, in any [`SAY_WINDOW`] (`server` #98; #94 W-2). Each
-/// such move tells each place at most two arrivals or leavings, and a
-/// `detach` or a closing tells at most one leaving after an `attach` that
-/// counted. So one account adds at most about 20 movement events a minute
-/// to a listener's queue of 200 (W16), beside S4's 10 lines of speech,
-/// and cannot push unheard speech out of it at will, however many sessions
-/// it rotates through. W22's limits count per session, and do not.
-pub const MOVES_PER_MINUTE: usize = 10;
+/// How many times one account may move its characters in any
+/// [`SAY_WINDOW`] (`server` #98; #94 W-2): each `go`, and each `attach`
+/// that brings a character into a place, counted together. A takeover of
+/// one's own character present (W8) tells nobody anything, so it is never
+/// counted or refused; nor are `detach` and closing a session. A `go`
+/// reaches a listener in one place at most once (a leaving or an arrival),
+/// and a `detach` or a closing once, only after an `attach` that counted.
+/// So one account adds at most about 40 movement events a minute to a
+/// listener's queue of 200 (W16), beside S4's 10 lines of speech, and
+/// cannot push unheard speech out of it at will, however many sessions it
+/// rotates through. W22's limits count per session, and do not.
+pub const MOVES_PER_MINUTE: usize = 20;
 
 /// What a `go` or `attach` past [`MOVES_PER_MINUTE`] is told (F5: nothing
-/// is done).
-pub const MOVED_TOO_MUCH: &str = "This account may move its characters at most 10 times \
-     in any minute, by go and attach together, and nothing was done. Try again in a moment.";
+/// is done). A refused `attach` goes on to name what may be attached (W8).
+pub const MOVED_TOO_MUCH: &str = "This account may move its characters at most 20 times \
+     in any minute, and nothing was done. Try again in a moment.";
 
 /// The limits a world loop runs with: the constants above, and shorter ones
 /// in tests.
@@ -918,13 +921,12 @@ impl WorldLoop {
             let line = refusal(Tag::In, SAID_TOO_MUCH);
             return Ok(self.answer(session, Status::Refused, vec![line]));
         }
-        // #98: past the account's limit on moves, refused, and nothing is
-        // done or renewed (F5). The tag is the row's in this state.
-        if matches!(request, Request::Go { .. } | Request::Attach { .. })
-            && !self.may_move(&account)
-        {
-            let tag = row.command(attached.is_some()).map_or(Tag::Out, |(t, _)| t);
-            let line = refusal(tag, MOVED_TOO_MUCH);
+        // #98: a `go` past the account's limit on moves is refused, and
+        // nothing is done or renewed (F5). `attach` is limited in its own
+        // part, which alone knows whether it is a takeover, and names what
+        // may be attached, as every refused `attach` does (W8).
+        if matches!(request, Request::Go { .. }) && !self.may_move(&account) {
+            let line = refusal(Tag::In, MOVED_TOO_MUCH);
             return Ok(self.answer(session, Status::Refused, vec![line]));
         }
         self.renew(session);
@@ -1173,8 +1175,8 @@ impl WorldLoop {
     }
 
     /// Whether `account` may move its characters once more now (#98):
-    /// fewer than its limit of `go`s and `attach`es carried out in the last
-    /// [`SAY_WINDOW`].
+    /// fewer than its limit of moves ([`MOVES_PER_MINUTE`]) carried out in
+    /// the last [`SAY_WINDOW`].
     fn may_move(&mut self, account: &str) -> bool {
         let now = self.clock.tick();
         room(&mut self.moved, account, now, self.limits.moves_per_minute)
@@ -1412,9 +1414,18 @@ impl WorldLoop {
             .accounts
             .iter()
             .any(|(&id, s)| id != session && !s.lapsed && s.attached.as_deref() == Some(character));
+        // #98: an attach that brings the character into a place is a move;
+        // past the account's limit it is refused, naming what may be
+        // attached (W8), and nothing is done. A takeover is not a move.
+        let mover = self.accounts[&session].account.clone();
+        if !takeover && !self.may_move(&mover) {
+            let line = refusal(Tag::Out, MOVED_TOO_MUCH);
+            return Ok(self.refuse_attach(session, line));
+        }
         self.commit_with(positions, vec![(character.to_string(), Some(hold))])?;
-        let account = self.accounts[&session].account.clone();
-        self.count_move(&account);
+        if !takeover {
+            self.count_move(&mover);
+        }
 
         // Takeover (W8): any other session attached to it is of this account,
         // since the hold is this account's.

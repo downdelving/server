@@ -466,22 +466,22 @@ fn notices(events: &[Event]) -> Vec<&Event> {
     events.iter().filter(|e| e.kind == Kind::Notice).collect()
 }
 
-/// `server` #98, the #94 W-2 scenario ([`churn`]). Past 10 moves in the
-/// minute, `go` and `attach` are refused, and nothing is done. The
+/// `server` #98, the #94 W-2 scenario ([`churn`]). Past 20 moves in the
+/// minute, `go` is refused, and nothing is done; the takeovers, which are
+/// not moves, are not. The
 /// listener's queue keeps all 10 lines, in order, and drops nothing. The
 /// control, with no limit on moves, shows the same churn pushing every one
 /// of them out, as #94 found.
 #[tokio::test]
 async fn moves_cannot_push_unheard_speech_out_of_a_queue() {
-    assert_eq!(MOVES_PER_MINUTE, 10);
+    assert_eq!(MOVES_PER_MINUTE, 20);
     let expected: Vec<String> = (0..10).map(|n| format!("unheard {n}")).collect();
 
     let (heard, done, limited) = churn(limits()).await;
     assert_eq!(done, MOVES_PER_MINUTE - 1, "the first attach counted too");
-    // The first session's other gos were refused by the limit. The other
-    // sessions' takeovers were refused by it too, so their gos were refused
-    // as unattached. Only the first 9 moved anything.
-    assert_eq!(limited, 54 - done);
+    // Every other go was refused by the limit, the other sessions' after
+    // their takeovers, which were not: none was refused as unattached.
+    assert_eq!(limited, 214 - done);
     assert!(
         notices(&heard).is_empty(),
         "nothing was dropped: {}",
@@ -492,10 +492,9 @@ async fn moves_cannot_push_unheard_speech_out_of_a_queue() {
         .map(|e| e.parts[0].text.clone())
         .collect();
     assert_eq!(lines, expected);
-    // One arrival, the speech, and no more than two movement lines for
-    // each move.
+    // One arrival, the speech, and one leaving or arrival for each go.
     assert!(
-        heard.len() <= 1 + 10 + 2 * (MOVES_PER_MINUTE - 1),
+        heard.len() <= 1 + 10 + (MOVES_PER_MINUTE - 1),
         "{}",
         render(&heard)
     );
@@ -511,21 +510,20 @@ async fn moves_cannot_push_unheard_speech_out_of_a_queue() {
     assert!(speech(&heard).is_empty(), "{}", render(&heard));
 }
 
-/// #98: the limit on moves is per account, across its sessions and over
-/// `go` and `attach` together; a move past it is refused with the row's
-/// tag, does nothing and renews nothing (F5); refused moves do not count;
-/// another account is not held back; and a minute after the first, a
-/// move may be made again.
+/// #98: the limit on moves is per account and across its sessions. A `go`
+/// past it is refused in character and moves nothing; refused moves do not
+/// count; a takeover of one's own character is never refused or counted,
+/// nor is `detach`; an `attach` that would bring the character back is
+/// refused out of character and still names what may be attached (W8);
+/// another account is not held back; and a minute after the first move,
+/// one more may be made.
 #[tokio::test]
-async fn an_account_may_move_ten_times_a_minute() {
+async fn an_account_may_move_twenty_times_a_minute() {
     let store = SharedStore::default();
-    let limits = Limits {
-        lease: Duration::from_secs(30),
-        ..limits()
-    };
-    let (w, _t, ticks) = begin_with(pool5(), &store, limits, policy());
+    let (w, _t, ticks) = begin_with(pool5(), &store, limits(), policy());
     let a = opened(&w, "acct-a").await;
     let other = opened(&w, "acct-b").await;
+    // The first move, at 0.
     assert_eq!(ask(&w, a, attach(WREN)).await.status, Status::Done);
     assert_eq!(ask(&w, other, attach(ROOK)).await.status, Status::Done);
     // A go to no exit is refused by the world, and does not count.
@@ -537,7 +535,7 @@ async fn an_account_may_move_ten_times_a_minute() {
         let exit = if n % 2 == 1 { "east" } else { "west" };
         assert_eq!(ask(&w, a, go(exit)).await.status, Status::Done, "{n}");
     }
-    // Ten done at t=9. The next go is refused, in character, and moves
+    // Twenty done by t=19. The next go is refused, in character, and moves
     // nothing.
     let at = store.state.lock().unwrap().positions[WREN].clone();
     let past = ask(&w, a, go("west")).await;
@@ -547,27 +545,41 @@ async fn an_account_may_move_ten_times_a_minute() {
     assert_eq!(line.tag, Tag::In);
     assert_eq!(line.parts[0].text, MOVED_TOO_MUCH);
     assert_eq!(store.state.lock().unwrap().positions[WREN], at);
-    // Another session of the account may not take it over: attach is out
-    // of character, and refused so.
+    // Another account is not held back.
+    assert_eq!(ask(&w, other, go("east")).await.status, Status::Done);
+    // Another session of the account may take its character over: a
+    // takeover is not a move. Its go is limited all the same.
     let second = opened(&w, "acct-a").await;
+    assert_eq!(ask(&w, second, attach(WREN)).await.status, Status::Done);
+    let past = ask(&w, second, go("west")).await;
+    assert_eq!(past.events.last().unwrap().parts[0].text, MOVED_TOO_MUCH);
+    // Detach is never refused; attaching again would bring Wren back, a
+    // move, and is refused out of character, naming what may be attached.
+    assert_eq!(ask(&w, second, Request::Detach).await.status, Status::Done);
     let past = ask(&w, second, attach(WREN)).await;
     assert_eq!(past.status, Status::Refused);
     let line = past.events.last().unwrap();
+    assert_eq!(line.kind, Kind::Refusal);
     assert_eq!(line.tag, Tag::Out);
     assert_eq!(line.parts[0].text, MOVED_TOO_MUCH);
-    // Another account is not held back.
-    assert_eq!(ask(&w, other, go("east")).await.status, Status::Done);
-    // Nothing refused renewed the lease: renewed by the last go at t=9, it
-    // runs to 39. Refusals at t=38 leave it there.
-    ticks.advance(Duration::from_secs(29));
-    assert_eq!(ask(&w, a, go("west")).await.status, Status::Refused);
-    ticks.advance(Duration::from_secs(2));
-    let back = ask(&w, a, Request::Look).await;
-    assert!(text(&back).contains("lease had lapsed"), "{}", text(&back));
-    // A minute after the attach at 0, one move is free again (the lapse's
-    // return is not a move); then the window is full again.
-    ticks.advance(Duration::from_secs(20));
+    assert!(
+        line.parts
+            .iter()
+            .any(|p| p.quoted && p.text == format!("{WREN} (Wren)")),
+        "{}",
+        text(&past)
+    );
+    assert!(
+        text(&past).contains("Give attach with one of these"),
+        "{}",
+        text(&past)
+    );
+    assert!(hold(&store, WREN).unwrap().away_since.is_some());
+    // A minute after the attach at 0, one move is free again; then the
+    // window is full again.
+    ticks.advance(Duration::from_secs(41));
     assert_eq!(ask(&w, second, attach(WREN)).await.status, Status::Done);
     let full = ask(&w, second, go("west")).await;
     assert_eq!(full.status, Status::Refused, "{}", text(&full));
+    assert_eq!(full.events.last().unwrap().parts[0].text, MOVED_TOO_MUCH);
 }

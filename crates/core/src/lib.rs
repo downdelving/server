@@ -610,8 +610,9 @@ struct WorldLoop {
     /// For each account, the ticks of its `say`s heard in the last minute,
     /// oldest first (RFD 0027 S4). Times only: never the text (SP2).
     said: BTreeMap<String, std::collections::VecDeque<Duration>>,
-    /// When each account's characters were last moved by `go` or `attach`,
-    /// in the last [`session::SAY_WINDOW`] (`server` #98), oldest first.
+    /// When each account's characters were last moved, by `go` or by an
+    /// `attach` that was not a takeover, in the last
+    /// [`session::SAY_WINDOW`] (`server` #98), oldest first.
     moved: BTreeMap<String, std::collections::VecDeque<Duration>>,
 }
 
