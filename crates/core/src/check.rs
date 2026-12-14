@@ -8,6 +8,12 @@
 //! those are is the table's ([`Row::command`]), so the exception is written
 //! once and cannot grow unseen (0009 Y17).
 //!
+//! *RFD 0032 O-a.* Under W17's strict default an attached session may give
+//! no out-of-character command but `detach`, so `chat` is refused it for its
+//! state. Under O-a's opt-in, which only his answer turns on
+//! (`crate::session::CHAT_WHILE_PLAYING`), an attached session may give
+//! `chat` too, and nothing else changes.
+//!
 //! The check fails closed (Y17, item 4): with no policy it can read, it
 //! allows nothing; a command the policy does not list under its act is
 //! refused; and so is one no line allows.
@@ -17,6 +23,10 @@ use crate::table::{Act, Row, Tag};
 
 /// The one out-of-character command an attached session may give (W17).
 const DETACH: &str = "detach";
+
+/// The out-of-character command an attached session may also give under
+/// RFD 0032 O-a's opt-in, and only then.
+const CHAT: &str = "chat";
 
 /// A session's state, which decides the commands it may give (W17). There is
 /// no workshop yet (0007 D1), so a session is in one of two.
@@ -39,12 +49,31 @@ impl State {
 }
 
 /// W17's test: whether a session in `state` may give `row`, a command under
-/// `tag`.
+/// `tag`, under W17's strict default (RFD 0032 O-a).
 pub fn tag_permits(state: State, tag: Tag, row: &Row) -> bool {
+    tag_permits_with(state, tag, row, false)
+}
+
+/// [`tag_permits`], with RFD 0032 O-a's opt-in on or off: on, an attached
+/// session may give `chat` as well as `detach`.
+pub fn tag_permits_with(state: State, tag: Tag, row: &Row, chat_while_playing: bool) -> bool {
     match (state, tag) {
         (State::Unattached, Tag::Out) | (State::Attached, Tag::In) => true,
         (State::Unattached, Tag::In) => false,
-        (State::Attached, Tag::Out) => row.name == DETACH,
+        (State::Attached, Tag::Out) => {
+            row.name == DETACH || (chat_while_playing && row.name == CHAT)
+        }
+    }
+}
+
+/// The kind of target an act is done to (0009 Y4): a character for `play`,
+/// the account itself for `talk` (RFD 0032), and Y4's own for the others.
+fn target_of(act: Act) -> Target {
+    match act {
+        Act::Play => Target::Character,
+        Act::Release => Target::PersonalCharacter,
+        Act::Keep => Target::Draft,
+        Act::Talk => Target::Account,
     }
 }
 
@@ -82,9 +111,9 @@ fn set_aside(_account: &str, _line: &Line) -> bool {
     false
 }
 
-/// Whether `policy` allows `account` to do `act` on a character, given which
-/// conditions `holds` for the character in view (Y2). With no policy,
-/// nothing is allowed.
+/// Whether `policy` allows `account` to do `act` on its kind of target (a
+/// character, or for `talk` the account itself), given which conditions
+/// `holds` for what is in view (Y2). With no policy, nothing is allowed.
 pub(crate) fn allowed(
     policy: Option<&Policy>,
     account: &str,
@@ -92,15 +121,15 @@ pub(crate) fn allowed(
     holds: impl Fn(Condition) -> bool,
 ) -> bool {
     policy.is_some_and(|p| {
-        p.allows(act, Target::Character, |line| {
+        p.allows(act, target_of(act), |line| {
             holds(line.condition) && !set_aside(account, line)
         })
     })
 }
 
-/// W10's first two steps for `row`, given by `account`'s session in `state`:
-/// the tag test, then the check. `holds` says which conditions hold for what
-/// the command acts on.
+/// W10's first two steps for `row`, given by `account`'s session in `state`,
+/// under W17's strict default: [`verdict_with`] with O-a's opt-in off.
+#[cfg(test)]
 pub(crate) fn verdict(
     row: &Row,
     state: State,
@@ -108,10 +137,25 @@ pub(crate) fn verdict(
     account: &str,
     holds: impl Fn(Condition) -> bool,
 ) -> Verdict {
+    verdict_with(row, state, false, policy, account, holds)
+}
+
+/// W10's first two steps for `row`, given by `account`'s session in `state`:
+/// the tag test, with RFD 0032 O-a's opt-in on or off
+/// ([`tag_permits_with`]), then the check. `holds` says which conditions
+/// hold for what the command acts on.
+pub(crate) fn verdict_with(
+    row: &Row,
+    state: State,
+    chat_while_playing: bool,
+    policy: Option<&Policy>,
+    account: &str,
+    holds: impl Fn(Condition) -> bool,
+) -> Verdict {
     let Some((tag, act)) = row.command(state == State::Attached) else {
         return Verdict::NotACommand;
     };
-    if !tag_permits(state, tag, row) {
+    if !tag_permits_with(state, tag, row, chat_while_playing) {
         return Verdict::WrongState(tag);
     }
     let Some(p) = policy else {
@@ -135,6 +179,11 @@ mod tests {
         Policy::parse(include_str!("../tests/fixture/policy")).unwrap()
     }
 
+    /// The fixture with RFD 0032's `chat` and `base talk account own`.
+    fn talk_fixture() -> Policy {
+        Policy::parse(include_str!("../tests/fixture/policy-talk")).unwrap()
+    }
+
     /// W17: unattached, out-of-character commands only; attached,
     /// in-character commands and `detach`.
     #[test]
@@ -149,10 +198,74 @@ mod tests {
                 .map(|r| r.name)
                 .collect()
         };
-        assert_eq!(permitted(State::Unattached), ["attach", "detach"]);
+        assert_eq!(permitted(State::Unattached), ["attach", "detach", "chat"]);
         assert_eq!(
             permitted(State::Attached),
             ["look", "go", "detach", "say", "wait"]
+        );
+        // RFD 0032 O-a: opt-in lets an attached session give `chat` too, and
+        // nothing else; an unattached one is as before.
+        let opt_in = |state: State| -> Vec<&str> {
+            TABLE
+                .iter()
+                .filter(|r| {
+                    r.command(state == State::Attached)
+                        .is_some_and(|(tag, _)| tag_permits_with(state, tag, r, true))
+                })
+                .map(|r| r.name)
+                .collect()
+        };
+        assert_eq!(opt_in(State::Unattached), ["attach", "detach", "chat"]);
+        assert_eq!(
+            opt_in(State::Attached),
+            ["look", "go", "detach", "say", "chat", "wait"]
+        );
+    }
+
+    /// RFD 0032 CH1: `chat` is checked under `talk`, on the account itself,
+    /// by `base talk account own`; a policy without it, or
+    /// that does not list `chat`, refuses it. Strict refuses it to an
+    /// attached session for its state, before any check.
+    #[test]
+    fn chat_is_checked_under_talk_on_the_account() {
+        let chat = find("chat").unwrap();
+        let p = talk_fixture();
+        let own = |c: Condition| c == Condition::Own;
+        assert_eq!(
+            verdict(chat, State::Unattached, Some(&p), "a", own),
+            Verdict::Allowed
+        );
+        assert_eq!(
+            verdict(chat, State::Unattached, Some(&p), "a", |_| false),
+            Verdict::Refused(Tag::Out, Act::Talk, Why::NoLine)
+        );
+        assert_eq!(
+            verdict(chat, State::Attached, Some(&p), "a", own),
+            Verdict::WrongState(Tag::Out)
+        );
+        assert_eq!(
+            verdict_with(chat, State::Attached, true, Some(&p), "a", own),
+            Verdict::Allowed
+        );
+        let without = Policy::parse(
+            "commands play look go attach detach say wait\ncommands talk chat\n\
+             base play character own\nbase play character free\n",
+        )
+        .unwrap();
+        assert_eq!(
+            verdict(chat, State::Unattached, Some(&without), "a", own),
+            Verdict::Refused(Tag::Out, Act::Talk, Why::NoLine)
+        );
+        let unlisted =
+            Policy::parse("commands play look go attach detach say wait\nbase talk account own\n")
+                .unwrap();
+        assert_eq!(
+            verdict(chat, State::Unattached, Some(&unlisted), "a", own),
+            Verdict::Refused(Tag::Out, Act::Talk, Why::NotListed)
+        );
+        assert_eq!(
+            verdict(chat, State::Unattached, None, "a", own),
+            Verdict::Refused(Tag::Out, Act::Talk, Why::NoPolicy)
         );
     }
 

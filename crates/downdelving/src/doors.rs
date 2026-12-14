@@ -315,12 +315,16 @@ fn registry_type(ty: downdelving_core::table::ArgType) -> &'static str {
         // Z4's `text`, `say`'s (RFD 0027 S1): the registry's entry carries
         // its justification; the build prints the type alone.
         ArgType::Text { .. } => "text",
+        // Z4's `one-of`, `chat`'s `channel` (RFD 0032 CH1), printed with
+        // its values ([`table_tools`]).
+        ArgType::OneOf { .. } => "one-of",
     }
 }
 
 /// The tools of `core`'s table, sorted by name, as `[[door.tool]]` tables:
-/// each argument with its type's name ([`registry_type`]), and
-/// `required = false` for one that is not (RFD 0022 S2).
+/// each argument with its type's name ([`registry_type`]), a one-of's
+/// `values`, sorted, and `required = false` for one that is not (RFD 0022
+/// S2).
 fn table_tools(out: &mut String) {
     let mut rows: Vec<_> = downdelving_core::table::TABLE
         .iter()
@@ -330,8 +334,16 @@ fn table_tools(out: &mut String) {
     for row in rows {
         let arguments = row.arguments.iter().map(|a| {
             let optional = if a.required { "" } else { ", required = false" };
+            let values = match a.ty {
+                downdelving_core::table::ArgType::OneOf { values } => {
+                    let mut values: Vec<&str> = values.to_vec();
+                    values.sort_unstable();
+                    format!(", values = {}", list(values.into_iter().map(quote)))
+                }
+                _ => String::new(),
+            };
             format!(
-                "{{ name = {}, type = {}{optional} }}",
+                "{{ name = {}, type = {}{values}{optional} }}",
                 quote(a.name),
                 quote(registry_type(a.ty))
             )
@@ -491,6 +503,10 @@ name = "attach"
 arguments = [{ name = "character", type = "identifier", required = false }]
 
 [[door.tool]]
+name = "chat"
+arguments = [{ name = "channel", type = "one-of", values = ["newbie", "ooc", "outside"] }, { name = "text", type = "text" }]
+
+[[door.tool]]
 name = "detach"
 arguments = []
 
@@ -543,5 +559,20 @@ setting = "[porter] interface = true, in the configuration read at start"
         assert!(printed.find(say).unwrap() > front);
         use downdelving_core::table::SAY_TEXT;
         assert_eq!(registry_type(SAY_TEXT), "text");
+    }
+
+    /// RFD 0032 CH1, CH6: `doors` prints `chat`'s `channel` as `one-of`,
+    /// with CH1's three values, and its `text` as `text`, both required, on
+    /// the front door alone.
+    #[test]
+    fn chat_prints_its_channel_as_one_of_and_its_text_as_text() {
+        let printed = table();
+        let chat = "[[door.tool]]\nname = \"chat\"\narguments = [{ name = \"channel\", type = \"one-of\", values = [\"newbie\", \"ooc\", \"outside\"] }, { name = \"text\", type = \"text\" }]\n";
+        assert_eq!(printed.matches(chat).count(), 1, "{printed}");
+        let front = printed.find("id = \"mcp-front-door\"").unwrap();
+        assert!(printed.find(chat).unwrap() > front);
+        use downdelving_core::table::{CHANNEL, CHAT_TEXT};
+        assert_eq!(registry_type(CHANNEL), "one-of");
+        assert_eq!(registry_type(CHAT_TEXT), "text");
     }
 }

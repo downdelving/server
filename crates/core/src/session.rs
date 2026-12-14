@@ -94,6 +94,20 @@
 //! a pending administrative release (RFD 0008 I22) and a suspension (RFD
 //! 0009 Y14), join here with their records, which do not exist yet.
 //!
+//! *Channels* (RFD 0032 CH1 to CH4). `chat` speaks on one of the table's
+//! channels, under the account's label, which the door read from the
+//! configuration and gave at opening ([`AtOpening::label`]); an account with
+//! none is refused. Its line is heard at once by every other open session
+//! whose lease has not run out and that is attached to no character, on any
+//! door, and is the speaker's own result; nothing is kept or replayed. Under
+//! W17's strict default (O-a), an attached session can neither speak nor
+//! hear. Under O-a's opt-in ([`CHAT_WHILE_PLAYING`]), an attached session
+//! may `chat`, and its own `chat` on a channel is its asking to hear that
+//! channel: it hears it, and no other, until it detaches, is taken over, its
+//! lease lapses or it is otherwise unattached. Attaching again starts with no
+//! channel heard. A channel line is queued by [`queue::Scope::Channel`], and
+//! dropped first (CH3). At most [`CHAT_PER_MINUTE`] per account (CH4).
+//!
 //! *Not here yet.* Zones (P33's return point) come with the code that makes
 //! them. The milestone's sessions have
 //! no queue, and its played character's moves are told to nobody: the two
@@ -144,6 +158,30 @@ pub const SAY_PER_MINUTE: usize = 10;
 /// monotonic clock, as the lease is.
 pub const SAY_WINDOW: Duration = Duration::from_secs(60);
 
+/// How many `chat`s one account may make in any [`SAY_WINDOW`], across its
+/// sessions (RFD 0032 CH4, O-b unanswered: 5), beside S4's `say`s and #98's
+/// moves. Counted in memory only, as S4's count is, so a restart resets it.
+pub const CHAT_PER_MINUTE: usize = 5;
+
+/// What a `chat` past [`CHAT_PER_MINUTE`] is told (CH4; F5: nothing is
+/// said).
+pub const CHATTED_TOO_MUCH: &str = "This account may chat at most 5 times in any minute, \
+     and nothing was said. Chat again in a moment.";
+
+/// What a `chat` of an account with no label is told (RFD 0032 CH1: "An
+/// account with no label is refused until a later RFD gives it a name").
+pub const NO_LABEL: &str = "This account has no name to chat under, so it may not chat, \
+     and nothing was said. Its other commands are as before.";
+
+/// RFD 0032 O-a: whether a session playing a character may also `chat`, and
+/// hear the channels it has spoken on (opt-in), or neither (strict). W17
+/// says that unanswered, strict stands, so this is `false`. His answer of
+/// "opt-in" is carried out by one `server` pull request that quotes his
+/// word and sets this to `true`; nothing else changes. Tests turn it on
+/// through [`Limits::chat_while_playing`] alone, which no configuration
+/// reaches.
+pub const CHAT_WHILE_PLAYING: bool = false;
+
 /// What a `say` past [`SAY_PER_MINUTE`] is told (S4; F5: nothing is said).
 pub const SAID_TOO_MUCH: &str = "This account may say at most 10 things in any minute, \
      and nothing was said. Say it again in a moment.";
@@ -178,6 +216,10 @@ pub(crate) struct Limits {
     pub say_per_minute: usize,
     /// `go`s and `attach`es per account in any [`SAY_WINDOW`] (#98).
     pub moves_per_minute: usize,
+    /// `chat`s per account in any [`SAY_WINDOW`] (RFD 0032 CH4).
+    pub chat_per_minute: usize,
+    /// RFD 0032 O-a's opt-in: [`CHAT_WHILE_PLAYING`], or on in a test.
+    pub chat_while_playing: bool,
 }
 
 impl Default for Limits {
@@ -189,6 +231,8 @@ impl Default for Limits {
             per_account: PER_ACCOUNT,
             say_per_minute: SAY_PER_MINUTE,
             moves_per_minute: MOVES_PER_MINUTE,
+            chat_per_minute: CHAT_PER_MINUTE,
+            chat_while_playing: CHAT_WHILE_PLAYING,
         }
     }
 }
@@ -212,6 +256,14 @@ pub enum Request {
     Say {
         text: String,
     },
+    /// Speak `text` on `channel` (RFD 0032 CH1 to CH4): the channel one of
+    /// [`table::CHANNELS`], the text as [`table::CHAT_TEXT`] folds it, both
+    /// of which a door has already held to the table. The loop keeps the
+    /// text only in the events it queues (W18).
+    Chat {
+        channel: String,
+        text: String,
+    },
     /// Take up to 20 queued events without sleeping (W16), after one
     /// renewal of the lease. `timeout` is the wait's, in whole seconds, held
     /// to the table's limits; only [`WorldHandle::wait`](crate::WorldHandle::wait)
@@ -230,6 +282,7 @@ impl Request {
             Request::Attach { .. } => "attach",
             Request::Detach => "detach",
             Request::Say { .. } => "say",
+            Request::Chat { .. } => "chat",
             Request::Wait { .. } => "wait",
         };
         table::find(name).expect("every request is a row of the table")
@@ -244,6 +297,9 @@ enum Subject {
     /// The check then asks only whether some line allows the act; the
     /// built-in part lists, or refuses, from there.
     Any,
+    /// The account itself: `chat`'s target (RFD 0032; 0009 Y4 as CH1
+    /// replaces it), which is always its own.
+    Account,
 }
 
 /// Whether a request was carried out (W15's `outcome`, but for `failed`,
@@ -270,6 +326,10 @@ pub struct AtOpening {
     /// The terms version the proving pass carries, and the version in
     /// force (RFD 0008 I9, I10; RFD 0019 M13), if the door read both.
     pub terms: Option<Terms>,
+    /// The account's label as the server's configuration declares it (RFD
+    /// 0025 Z17: `a`, `b`), the name `chat` speaks under (RFD 0032 CH1).
+    /// `None` for an account with none, which `chat` refuses.
+    pub label: Option<String>,
 }
 
 /// A pass's terms version against the version in force (RFD 0008 I10).
@@ -321,6 +381,14 @@ pub(crate) struct AccountSession {
     /// The found-pass notice queued at its opening, until a loan that
     /// carried it is acknowledged (see the module's documentation).
     found: Option<FoundShown>,
+    /// The name `chat` speaks under (RFD 0032 CH1), from the label the door
+    /// gave at opening, if it had one.
+    label: Option<Name>,
+    /// The channels it has asked to hear while attached, by its own `chat`
+    /// on each, under O-a's opt-in (RFD 0032 CH1). Empty whenever it is
+    /// unattached or lapsed: emptied as it detaches, is taken over, lapses
+    /// or is otherwise unattached, so attaching again starts with none.
+    channels: BTreeSet<&'static str>,
 }
 
 /// A found-pass notice queued for a session: the generation it showed
@@ -459,6 +527,8 @@ impl WorldLoop {
             lapsed: false,
             queue,
             found,
+            label: at_opening.label.as_deref().and_then(Name::new),
+            channels: BTreeSet::new(),
         };
         self.accounts.insert(id, session);
         Opening::Opened(id)
@@ -672,6 +742,7 @@ impl WorldLoop {
         for id in lapsed {
             if let Some(s) = self.accounts.get_mut(&id) {
                 s.lapsed = true;
+                s.channels.clear();
             }
         }
         for (character, place) in &left {
@@ -686,6 +757,7 @@ impl WorldLoop {
                 if s.attached.as_ref() == Some(character) {
                     s.attached = None;
                     s.lapsed = false;
+                    s.channels.clear();
                     s.queue.push(
                         queue::Scope::Session,
                         notice("This account's hold on").quoted(&name).text(
@@ -870,6 +942,24 @@ impl WorldLoop {
             );
             return Ok(self.answer(session, Status::Refused, vec![line]));
         }
+        // RFD 0032 CH1, CH2: a channel not of the table, or text outside
+        // S2, is malformed, and refused the same way, before anything.
+        if let Request::Chat { channel, text } = &request {
+            let why = if table::CHANNEL.one_of(channel).is_none() {
+                Some(("channel", table::CHANNEL.requirement()))
+            } else if table::CHAT_TEXT.text(text).as_deref() != Some(text.as_str()) {
+                Some(("text", table::CHAT_TEXT.requirement()))
+            } else {
+                None
+            };
+            if let Some((what, requirement)) = why {
+                let line = refusal(
+                    Tag::Out,
+                    &format!("The {what} of chat must be {requirement}. Nothing was said."),
+                );
+                return Ok(self.answer(session, Status::Refused, vec![line]));
+            }
+        }
         // The hold of the character it plays has ended unseen (D19): the
         // session is attached in name only. Settle and tell it now, before
         // the tag test reads a state it is not in (see the module's doc).
@@ -889,14 +979,20 @@ impl WorldLoop {
             None => State::Unattached,
         };
         let subject = match (&request, &attached) {
+            (Request::Chat { .. }, _) => Subject::Account,
             (Request::Attach { character: Some(c) }, _) => Subject::Character(c.trim().to_string()),
             (Request::Attach { character: None }, _) | (_, None) => Subject::Any,
             (_, Some(c)) => Subject::Character(c.clone()),
         };
         let row = request.row();
-        let verdict = check::verdict(row, state, self.policy.as_ref(), &account, |c| {
-            self.condition_holds(&account, &subject, c)
-        });
+        let verdict = check::verdict_with(
+            row,
+            state,
+            self.limits.chat_while_playing,
+            self.policy.as_ref(),
+            &account,
+            |c| self.condition_holds(&account, &subject, c),
+        );
         match verdict {
             Verdict::NotACommand | Verdict::Allowed => {}
             Verdict::WrongState(tag) => {
@@ -929,6 +1025,22 @@ impl WorldLoop {
             let line = refusal(Tag::In, MOVED_TOO_MUCH);
             return Ok(self.answer(session, Status::Refused, vec![line]));
         }
+        // RFD 0032 CH1: an account with no label has no name to speak
+        // under; CH4: past the account's limit. Either way refused, and
+        // nothing is said or renewed (F5).
+        if let Request::Chat { .. } = request {
+            let refused = if self.accounts[&session].label.is_none() {
+                Some(NO_LABEL)
+            } else if !self.may_chat(&account) {
+                Some(CHATTED_TOO_MUCH)
+            } else {
+                None
+            };
+            if let Some(why) = refused {
+                let line = refusal(Tag::Out, why);
+                return Ok(self.answer(session, Status::Refused, vec![line]));
+            }
+        }
         self.renew(session);
         match (request, attached) {
             (Request::Look, Some(character)) => self.look_as(session, &character),
@@ -938,6 +1050,7 @@ impl WorldLoop {
             (Request::Say { text }, Some(character)) => {
                 self.say_as(session, &account, &character, text)
             }
+            (Request::Chat { channel, text }, _) => self.chat(session, &account, &channel, text),
             (Request::Wait { .. }, _) => Ok(self.take(session)),
             // The tag test has refused every other pairing (W17).
             (request, _) => Err(Failure(format!(
@@ -1022,6 +1135,10 @@ impl WorldLoop {
     fn condition_holds(&self, account: &str, subject: &Subject, condition: Condition) -> bool {
         match (subject, condition) {
             (Subject::Any, _) => true,
+            // The account itself is its own (Y1: "The target is the account
+            // itself"), and never a pooled character.
+            (Subject::Account, Condition::Own) => true,
+            (Subject::Account, Condition::Free) => false,
             // No character is bound to an account until bindings come on
             // merge (0007 D18), so every character reads as pooled and none
             // is the account's own.
@@ -1226,6 +1343,85 @@ impl WorldLoop {
         };
         self.tell_place(&here, character, &speech);
         Ok(self.answer(session, Status::Done, vec![speech]))
+    }
+
+    /// Whether `account` may chat once more now (RFD 0032 CH4): fewer than
+    /// its limit ([`CHAT_PER_MINUTE`]) carried out in the last
+    /// [`SAY_WINDOW`], across its sessions.
+    fn may_chat(&mut self, account: &str) -> bool {
+        let now = self.clock.tick();
+        room(&mut self.chatted, account, now, self.limits.chat_per_minute)
+    }
+
+    /// `chat`'s built-in part (RFD 0032 CH1, CH3): the world's time is
+    /// committed, as `say` commits it, and nothing of the text (W18). Once
+    /// that is committed, the line counts toward CH4, and one `chat` event,
+    /// out of character in the account voice under the label the door gave
+    /// at opening and the channel, the text a quoted part, is queued by the
+    /// `channel` scope for every other session that hears `channel`
+    /// ([`hears`](Self::hears)), and is the speaker's own result. Under
+    /// O-a's opt-in an attached speaker then hears `channel` until it is
+    /// unattached. If the commit fails, nothing is said and nothing counts.
+    fn chat(
+        &mut self,
+        session: SessionId,
+        account: &str,
+        channel: &str,
+        text: String,
+    ) -> Result<Answer, Failure> {
+        let channel = table::CHANNEL
+            .one_of(channel)
+            .ok_or_else(|| Failure("a channel reached chat unchecked".to_string()))?;
+        let name = self.accounts[&session]
+            .label
+            .clone()
+            .ok_or_else(|| Failure("chat reached its built-in part with no label".to_string()))?;
+        self.commit(Vec::new())?;
+        let now = self.clock.tick();
+        self.chatted
+            .entry(account.to_string())
+            .or_default()
+            .push_back(now);
+        let line = Event {
+            kind: Kind::Chat,
+            tag: Tag::Out,
+            voice: Voice::Account { name, channel },
+            parts: vec![Part { text, quoted: true }],
+        };
+        let lease = self.limits.lease;
+        let opt_in = self.limits.chat_while_playing;
+        for (&id, s) in self.accounts.iter_mut() {
+            if id != session && Self::hears(s, channel, now, lease, opt_in) {
+                s.queue.push(queue::Scope::Channel, line.clone());
+            }
+        }
+        if let Some(s) = self.accounts.get_mut(&session)
+            && s.attached.is_some()
+            && opt_in
+        {
+            s.channels.insert(channel);
+        }
+        Ok(self.answer(session, Status::Done, vec![line]))
+    }
+
+    /// Whether `s` hears a line on `channel` now (RFD 0032 CH3): it is open
+    /// and its lease has not run out nor lapsed, and it is attached to no
+    /// character; or, under O-a's opt-in only, it is attached and has asked
+    /// to hear `channel` by speaking on it since it attached.
+    fn hears(
+        s: &AccountSession,
+        channel: &str,
+        now: Duration,
+        lease: Duration,
+        opt_in: bool,
+    ) -> bool {
+        if s.lapsed || now >= s.renewed.saturating_add(lease) {
+            return false;
+        }
+        match s.attached {
+            None => true,
+            Some(_) => opt_in && s.channels.contains(channel),
+        }
     }
 
     fn look_as(&mut self, session: SessionId, character: &str) -> Result<Answer, Failure> {
@@ -1434,6 +1630,7 @@ impl WorldLoop {
             if id != session && s.attached.as_deref() == Some(character) {
                 s.attached = None;
                 s.lapsed = false;
+                s.channels.clear();
                 s.queue.push(
                     queue::Scope::Session,
                     notice("Another session of this account has taken over")
@@ -1445,6 +1642,7 @@ impl WorldLoop {
         if let Some(s) = self.accounts.get_mut(&session) {
             s.attached = Some(character.to_string());
             s.lapsed = false;
+            s.channels.clear();
         }
         // A character taken over while present was never away, so nobody
         // sees it arrive.
@@ -1483,6 +1681,7 @@ impl WorldLoop {
         self.commit_with(Vec::new(), vec![(character.clone(), Some(hold))])?;
         if let Some(s) = self.accounts.get_mut(&session) {
             s.attached = None;
+            s.channels.clear();
         }
         self.tell_leaving(&character);
         let line = notice("This session is no longer attached to")
@@ -1539,6 +1738,7 @@ impl WorldLoop {
                 .text("This session is not attached. Give attach to play a character.");
             s.attached = None;
             s.lapsed = false;
+            s.channels.clear();
             s.queue.push(queue::Scope::Session, line);
         }
     }

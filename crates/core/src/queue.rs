@@ -9,10 +9,15 @@
 //! session's own commands are answered directly and never queued: "a refusal
 //! is an event to its sender alone" (W13).
 //!
-//! *How deep.* [`DEPTH`] events. Past that the oldest events of its place
-//! are dropped first, those addressed to it last, and one `server` event says
-//! how many (W16). That event is not kept in the queue: it is made when the
-//! queue is next taken, and comes first.
+//! *How deep.* [`DEPTH`] events. Past that the oldest channel lines are
+//! dropped first (RFD 0032 CH3, W16 as it replaces it), then the oldest
+//! events of its place, those addressed to it last, and one `server` event
+//! says how many (W16). That event is not kept in the queue: it is made when
+//! the queue is next taken, and comes first.
+//!
+//! *Channel lines* (RFD 0032 CH3; W16 as it replaces it): "nearby" also
+//! covers each channel the session hears. They come by a scope of their own,
+//! [`Scope::Channel`], so that chat can push out only chat.
 //!
 //! *Numbering.* "Events are numbered within the session only" (W16). Each
 //! queue is the session's own, its order is the order the loop committed in,
@@ -61,8 +66,10 @@ pub(crate) enum Scope {
     /// 0006's `self`. Dropped last.
     Session,
     /// What anyone present in its character's place would perceive: an
-    /// arrival or a leaving. Dropped first.
+    /// arrival or a leaving. Dropped after channel lines.
     Place,
+    /// A line on a channel the session hears (RFD 0032 CH3). Dropped first.
+    Channel,
 }
 
 #[derive(Debug)]
@@ -75,16 +82,18 @@ struct Queued {
 /// say which went (W16).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct Dropped {
+    channel: u64,
     place: u64,
     session: u64,
 }
 
 impl Dropped {
     fn any(self) -> bool {
-        self.place + self.session > 0
+        self.channel + self.place + self.session > 0
     }
 
     fn add(&mut self, other: Dropped) {
+        self.channel += other.channel;
         self.place += other.place;
         self.session += other.session;
     }
@@ -118,21 +127,28 @@ impl Queue {
         }
     }
 
-    /// Queues `event`, dropping the oldest event of the place if the queue is
-    /// full, or else the oldest addressed to the session, and wakes a wait.
+    /// Queues `event`, dropping the oldest channel line if the queue is full,
+    /// or else the oldest event of the place, or else the oldest addressed to
+    /// the session, and wakes a wait.
     pub(crate) fn push(&mut self, scope: Scope, event: Event) {
         self.events.push_back(Queued { scope, event });
         self.overflow();
         self.waker.notify_one();
     }
 
-    /// Drops the oldest event of the place, or else the oldest addressed to
-    /// the session, until the queue holds no more than [`DEPTH`].
+    /// Drops the oldest channel line, or else the oldest event of the place,
+    /// or else the oldest addressed to the session, until the queue holds no
+    /// more than [`DEPTH`] (RFD 0032 CH3).
     fn overflow(&mut self) {
         while self.events.len() > DEPTH {
-            let oldest = self.events.iter().position(|q| q.scope == Scope::Place);
+            let oldest = self
+                .events
+                .iter()
+                .position(|q| q.scope == Scope::Channel)
+                .or_else(|| self.events.iter().position(|q| q.scope == Scope::Place));
             let gone = self.events.remove(oldest.unwrap_or(0));
             match gone.map(|q| q.scope) {
+                Some(Scope::Channel) => self.dropped.channel += 1,
                 Some(Scope::Place) => self.dropped.place += 1,
                 Some(Scope::Session) => self.dropped.session += 1,
                 None => {}
@@ -205,22 +221,34 @@ impl Queue {
 }
 
 /// The one `server` event that says how many events were dropped (W16),
-/// and which: the oldest of the place go first, those addressed to the
-/// session only when none of the place is queued.
+/// and which: channel lines go first (RFD 0032 CH3), then the oldest of the
+/// place, those addressed to the session only when neither is queued.
 fn dropped(count: Dropped) -> Event {
-    let total = count.place + count.session;
+    let total = count.channel + count.place + count.session;
     let (n, were) = if total == 1 {
         ("1 event".to_string(), "was")
     } else {
         (format!("{total} events"), "were")
     };
-    let which = match (count.place > 0, count.session > 0) {
-        (true, false) => "the oldest from its character's place went first",
-        (false, _) => {
+    let which = match (count.channel > 0, count.place > 0, count.session > 0) {
+        (false, true, false) => "the oldest from its character's place went first",
+        (false, false, _) => {
             "with nothing from its character's place queued, the oldest addressed to it went"
         }
-        (true, true) => {
+        (false, true, true) => {
             "the oldest from its character's place went first, then the oldest addressed to it"
+        }
+        (true, false, false) => "the oldest channel lines went first",
+        (true, true, false) => {
+            "the oldest channel lines went first, then the oldest from its character's place"
+        }
+        (true, false, true) => {
+            "the oldest channel lines went first, then, with nothing from its character's \
+             place queued, the oldest addressed to it"
+        }
+        (true, true, true) => {
+            "the oldest channel lines went first, then the oldest from its character's place, \
+             then the oldest addressed to it"
         }
     };
     Event::new(
@@ -242,6 +270,10 @@ mod tests {
 
     fn own(n: usize) -> Event {
         Event::new(Kind::Notice, Tag::Out, Voice::Server, format!("s{n}"))
+    }
+
+    fn line(n: usize) -> Event {
+        Event::new(Kind::Chat, Tag::Out, Voice::Server, format!("c{n}"))
     }
 
     fn texts(events: &[Event]) -> Vec<String> {
@@ -340,6 +372,77 @@ mod tests {
              its character's place went first, then the oldest addressed to it."
         );
         assert_eq!(texts(&q.take(1)), ["s1"]);
+    }
+
+    /// RFD 0032 CH3, CH6: past 200, channel lines are dropped first, oldest
+    /// first; then the place's; then those addressed to the session; and
+    /// one `server` event says how many, and which went.
+    #[test]
+    fn overflow_drops_channel_lines_first_then_the_place_then_the_session() {
+        let notice = |q: &mut Queue| texts(&q.take(1)).remove(0);
+        // Channel lines alone go, oldest first, while any is queued: chat
+        // pushes out only chat.
+        let mut q = Queue::new();
+        q.push(Scope::Session, own(0));
+        q.push(Scope::Place, place(0));
+        q.push(Scope::Channel, line(0));
+        q.push(Scope::Place, place(1));
+        for n in 1..DEPTH {
+            q.push(Scope::Channel, line(n));
+        }
+        // 3 + 199 + 1 = 203 pushed: 3 go, all channel lines.
+        assert_eq!(
+            notice(&mut q),
+            "3 events were not kept: this session's queue holds 200, and the oldest \
+             channel lines went first."
+        );
+        let rest = texts(&q.take(usize::MAX));
+        assert_eq!(rest.len(), DEPTH);
+        assert_eq!(rest[..4], ["s0", "p0", "p1", "c3"]);
+        assert_eq!(rest.last().unwrap(), &format!("c{}", DEPTH - 1));
+
+        // With the channel lines gone, the place's go next, then the
+        // session's: each step in order, and the notice says so.
+        let mut q = Queue::new();
+        q.push(Scope::Channel, line(0));
+        q.push(Scope::Channel, line(1));
+        q.push(Scope::Place, place(0));
+        for n in 0..DEPTH {
+            q.push(Scope::Session, own(n));
+        }
+        // 203 pushed: both channel lines, then the place's one.
+        assert_eq!(
+            notice(&mut q),
+            "3 events were not kept: this session's queue holds 200, and the oldest \
+             channel lines went first, then the oldest from its character's place."
+        );
+        assert_eq!(texts(&q.take(2)), ["s0", "s1"]);
+
+        let mut q = Queue::new();
+        q.push(Scope::Channel, line(0));
+        q.push(Scope::Place, place(0));
+        for n in 0..DEPTH + 1 {
+            q.push(Scope::Session, own(n));
+        }
+        assert_eq!(
+            notice(&mut q),
+            "3 events were not kept: this session's queue holds 200, and the oldest \
+             channel lines went first, then the oldest from its character's place, then the \
+             oldest addressed to it."
+        );
+        assert_eq!(texts(&q.take(1)), ["s1"]);
+
+        let mut q = Queue::new();
+        q.push(Scope::Channel, line(0));
+        for n in 0..DEPTH + 1 {
+            q.push(Scope::Session, own(n));
+        }
+        assert_eq!(
+            notice(&mut q),
+            "2 events were not kept: this session's queue holds 200, and the oldest \
+             channel lines went first, then, with nothing from its character's place queued, \
+             the oldest addressed to it."
+        );
     }
 
     /// Events taken and never acknowledged are put back at the front, notice

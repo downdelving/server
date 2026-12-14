@@ -6,7 +6,11 @@
 //! binary) on the branch that carries the front door (RFD 0012 W1). The one
 //! deployment policy is the scratch-instance profile's,
 //! `deploy/scratch-agent.policy` (RFD 0023 U6, U8); the test fixture,
-//! `tests/fixture/policy`, holds the same 0009 Y4 two `play` lines.
+//! `tests/fixture/policy`, holds the same 0009 Y4 two `play` lines. RFD
+//! 0032's `chat` and its line, `base talk account own`, are in neither
+//! until a deployment pull request of its own adds them (deployment files
+//! are his to review), so a scratch instance refuses `chat` as unlisted
+//! till then; `tests/fixture/policy-talk` is the fixture with them added.
 //!
 //! # The file
 //!
@@ -16,19 +20,22 @@
 //! ```text
 //! # The commands under each act (Y1, Y2): every command, under the act the
 //! # table lists it under (RFD 0012 W10, W11).
-//! commands play look go attach detach wait
+//! commands play look go attach detach say wait
+//! commands talk chat
 //!
 //! # Lines (Y1): who, act, kind of target, condition. The base set (Y4).
 //! base play character own
 //! base play character free
+//! base talk account own
 //! ```
 //!
 //! - `commands <act> <command>...` lists commands under an act. Each command
 //!   is a row of [`crate::table::TABLE`], written as the table writes it, and
 //!   listed once in the whole file, under the act its row gives (Y2: "each
 //!   front-door command is listed under exactly one act"). `quit` is never a
-//!   command (W10) and is not listed. Every row is under `play`, so `release`
-//!   and `keep` have no command to list yet.
+//!   command (W10) and is not listed. Every row is under `play` but `chat`,
+//!   under `talk` (RFD 0032 CH1), so `release` and `keep` have no command to
+//!   list yet.
 //! - `<who> <act> <target> <condition>` is a line. `who` is `base`, the base
 //!   set. The line must be one of Y4's four, as Y4 words them:
 //!
@@ -37,7 +44,11 @@
 //!   base play character free
 //!   base release personal-character own
 //!   base keep draft own
+//!   base talk account own
 //!   ```
+//!
+//!   The last is RFD 0032's (0009 Y4 as CH1 replaces it: act `talk`, target
+//!   the account itself, condition `own`).
 //!
 //! There is no wildcard and no pattern (Y1). Anything else makes the file
 //! malformed, and a malformed or missing policy allows nothing: every command
@@ -78,6 +89,8 @@ pub enum Target {
     PersonalCharacter,
     /// A draft (0007 D2), for `keep` (Y4).
     Draft,
+    /// The account itself, for `talk` (RFD 0032; Y4 as CH1 replaces it).
+    Account,
 }
 
 impl Target {
@@ -86,6 +99,7 @@ impl Target {
             Target::Character => "character",
             Target::PersonalCharacter => "personal-character",
             Target::Draft => "draft",
+            Target::Account => "account",
         }
     }
 
@@ -94,6 +108,7 @@ impl Target {
             "character" => Some(Target::Character),
             "personal-character" => Some(Target::PersonalCharacter),
             "draft" => Some(Target::Draft),
+            "account" => Some(Target::Account),
             _ => None,
         }
     }
@@ -136,8 +151,9 @@ pub struct Line {
 }
 
 /// RFD 0009 Y4's base set, the only lines `base` may hold: a *(gate)*
-/// default, so a line it does not state is refused, never read.
-pub const BASE_SET: [Line; 4] = [
+/// default, so a line it does not state is refused, never read. The fifth
+/// is RFD 0032's, which replaces Y4 by name to add it.
+pub const BASE_SET: [Line; 5] = [
     Line {
         act: Act::Play,
         target: Target::Character,
@@ -156,6 +172,11 @@ pub const BASE_SET: [Line; 4] = [
     Line {
         act: Act::Keep,
         target: Target::Draft,
+        condition: Condition::Own,
+    },
+    Line {
+        act: Act::Talk,
+        target: Target::Account,
         condition: Condition::Own,
     },
 ];
@@ -336,7 +357,31 @@ mod tests {
                 },
             ]
         );
-        // Every command of the table is listed, under its row's act.
+        // Every command of the table is listed, under its row's act, but
+        // RFD 0032's `chat`, which `policy-talk` adds.
+        for row in TABLE.iter().filter(|r| r.name != "chat") {
+            assert_eq!(
+                p.act_of(row.name),
+                row.command(true).map(|(_, act)| act),
+                "{}",
+                row.name
+            );
+        }
+        assert_eq!(p.act_of("chat"), None);
+    }
+
+    /// `policy-talk` is the fixture with RFD 0032's `chat` and `base talk
+    /// account own` added, and every command of the table listed.
+    #[test]
+    fn the_talk_fixture_adds_chat_and_its_line() {
+        let p = Policy::load(&fixture().with_file_name("policy-talk")).unwrap();
+        let mut lines = Policy::load(&fixture()).unwrap().lines().to_vec();
+        lines.push(Line {
+            act: Act::Talk,
+            target: Target::Account,
+            condition: Condition::Own,
+        });
+        assert_eq!(p.lines(), lines);
         for row in TABLE {
             assert_eq!(
                 p.act_of(row.name),
@@ -357,7 +402,8 @@ mod tests {
                     base play character own\n\
                     base play character free\n\
                     base release personal-character own\n\
-                    base keep draft own\n";
+                    base keep draft own\n\
+                    base talk account own\n";
         let p = Policy::parse(text).unwrap();
         assert_eq!(p.lines(), BASE_SET);
         for row in TABLE {
@@ -405,6 +451,11 @@ mod tests {
             ("commands keep", "no command is listed"),
             ("base submit draft own", "not an act"),
             ("base quarantine draft own", "not an act"),
+            ("base talk account free", "not a line of the base set"),
+            ("base talk character own", "not a line of the base set"),
+            ("base play account own", "not a line of the base set"),
+            ("commands play chat", "the table puts it under talk"),
+            ("commands talk say", "the table puts it under play"),
             ("base play character ground", "not a condition"),
             ("base play character *", "not a condition"),
             (
