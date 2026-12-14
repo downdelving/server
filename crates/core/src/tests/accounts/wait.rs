@@ -273,7 +273,12 @@ async fn a_wait_renews_the_lease_once() {
 #[tokio::test]
 async fn overflow_gives_one_count() {
     let store = SharedStore::default();
-    let (w, _t, _ticks) = begin(pool(1), &store, limits());
+    // W16 alone: no limit on moves (#98), so one account can fill it at once.
+    let limits = Limits {
+        moves_per_minute: usize::MAX,
+        ..limits()
+    };
+    let (w, _t, _ticks) = begin(pool(1), &store, limits);
     let a = opened(&w, "acct-a").await;
     let b = opened(&w, "acct-b").await;
     assert_eq!(ask(&w, a, attach(WALKER)).await.status, Status::Done);
