@@ -141,6 +141,21 @@ pub const SAY_WINDOW: Duration = Duration::from_secs(60);
 pub const SAID_TOO_MUCH: &str = "This account may say at most 10 things in any minute, \
      and nothing was said. Say it again in a moment.";
 
+/// How long after the world loop starts no account may `say` (`server`
+/// #97): S4's ticks are held only in memory, so without this a restart
+/// would let an account say 10 just before and 10 more just after. Holding
+/// every `say` for a whole [`SAY_WINDOW`] after the start keeps S4's "any
+/// minute" true across a restart without keeping a new kind of record (RFD
+/// 0028 PL1): any minute that holds a `say` from before the restart ends
+/// before the first one after it is taken. A content swap (W5) does not
+/// restart the loop, so it keeps the ticks and is not held.
+pub const SAY_HOLD_AT_START: Duration = SAY_WINDOW;
+
+/// What a `say` in the [`SAY_HOLD_AT_START`] is told (F5: nothing is said).
+pub const SAY_HELD_AT_START: &str = "The world has just started, and nothing may be said \
+     in its first minute, so that the limit of 10 in any minute holds across a restart. \
+     Nothing was said. Say it again in a moment.";
+
 /// The limits a world loop runs with: the constants above, and shorter ones
 /// in tests.
 #[derive(Debug, Clone, Copy)]
@@ -151,6 +166,8 @@ pub(crate) struct Limits {
     pub per_account: usize,
     /// `say`s per account in any [`SAY_WINDOW`] (RFD 0027 S4).
     pub say_per_minute: usize,
+    /// No `say` for this long after the loop starts ([`SAY_HOLD_AT_START`]).
+    pub say_hold: Duration,
 }
 
 impl Default for Limits {
@@ -161,6 +178,7 @@ impl Default for Limits {
             capacity: CAPACITY,
             per_account: PER_ACCOUNT,
             say_per_minute: SAY_PER_MINUTE,
+            say_hold: SAY_HOLD_AT_START,
         }
     }
 }
@@ -831,10 +849,12 @@ impl WorldLoop {
                 return self.come_back(session, character);
             }
         }
-        // RFD 0027 S4: past the account's limit, refused, and nothing is
-        // said or renewed (F5).
-        if matches!(request, Request::Say { .. }) && !self.may_say(&account) {
-            let line = refusal(Tag::In, SAID_TOO_MUCH);
+        // RFD 0027 S4: in the hold after the start, or past the account's
+        // limit, refused, and nothing is said or renewed (F5).
+        if matches!(request, Request::Say { .. })
+            && let Some(why) = self.may_not_say(&account)
+        {
+            let line = refusal(Tag::In, why);
             return Ok(self.answer(session, Status::Refused, vec![line]));
         }
         self.renew(session);
@@ -1074,14 +1094,19 @@ impl WorldLoop {
         Ok(self.answer(session, Status::Refused, events))
     }
 
-    /// Whether `account` may say one more thing now (RFD 0027 S4): fewer
-    /// than its limit heard in the last [`SAY_WINDOW`]. Ticks older than
-    /// that are forgotten.
-    fn may_say(&mut self, account: &str) -> bool {
+    /// Why `account` may not say one more thing now, if it may not (RFD
+    /// 0027 S4): the loop started less than [`SAY_HOLD_AT_START`] ago
+    /// (`server` #97), or it has said its limit in the last [`SAY_WINDOW`].
+    /// Ticks older than that are forgotten.
+    fn may_not_say(&mut self, account: &str) -> Option<&'static str> {
         let now = self.clock.tick();
+        if now.saturating_sub(self.clock.began()) < self.limits.say_hold {
+            return Some(SAY_HELD_AT_START);
+        }
         let most = self.limits.say_per_minute;
+        let past = |may: bool| (!may).then_some(SAID_TOO_MUCH);
         let Some(ticks) = self.said.get_mut(account) else {
-            return most > 0;
+            return past(most > 0);
         };
         while ticks
             .front()
@@ -1091,9 +1116,9 @@ impl WorldLoop {
         }
         if ticks.is_empty() {
             self.said.remove(account);
-            return most > 0;
+            return past(most > 0);
         }
-        ticks.len() < most
+        past(ticks.len() < most)
     }
 
     /// `say`'s built-in part (RFD 0027 S3): the lapses of those present are

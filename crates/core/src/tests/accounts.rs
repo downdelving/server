@@ -27,8 +27,14 @@ fn pool(scale: u32) -> World {
     w
 }
 
+/// The loop's limits, but with no hold on `say` after the start (`server`
+/// #97), so a test may speak at its first tick. The tests of the hold
+/// itself use [`Limits::default`].
 fn limits() -> Limits {
-    Limits::default()
+    Limits {
+        say_hold: Duration::ZERO,
+        ..Limits::default()
+    }
 }
 
 /// Starts a world loop on `store` whose clock moves only when the test moves

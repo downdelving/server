@@ -497,6 +497,9 @@ fn say_is_heard_by_those_present_and_kept_by_the_server_nowhere() {
     let mut server = start_front(&s, &path);
 
     let mut a = Door::connect(&s);
+    // The loop started before the door listened, so its first minute ends
+    // before this one does (#97).
+    let listening = std::time::Instant::now();
     a.send(&pass(1));
     let mut b = Door::connect(&s);
     b.send(&pass(2));
@@ -514,6 +517,18 @@ fn say_is_heard_by_those_present_and_kept_by_the_server_nowhere() {
         "done"
     );
     b.play(3, "wait", json!({"timeout": 0}));
+
+    // #97: nothing may be said in the first minute after the start.
+    let (held, outcome) = a.play(3, "say", json!({"text": format!("early {SENTINEL}")}));
+    assert_eq!(outcome, "refused", "{held}");
+    assert!(
+        held.contains("server in: The world has just started"),
+        "{held}"
+    );
+    std::thread::sleep(
+        (listening + std::time::Duration::from_secs(60))
+            .saturating_duration_since(std::time::Instant::now()),
+    );
 
     let (said, outcome) = a.play(4, "say", json!({"text": format!("hello {SENTINEL}")}));
     assert_eq!(outcome, "done", "{said}");
@@ -555,7 +570,7 @@ fn say_is_heard_by_those_present_and_kept_by_the_server_nowhere() {
         .iter()
         .map(|r| r["outcome"].as_str().unwrap())
         .collect();
-    assert_eq!(outcomes, ["done", "done", "refused"], "{log}");
+    assert_eq!(outcomes, ["refused", "done", "done", "refused"], "{log}");
     let wide: Vec<u8> = SENTINEL.encode_utf16().flat_map(u16::to_le_bytes).collect();
     let mut files = every_file(&s.data());
     files.extend(every_file(&second.0));

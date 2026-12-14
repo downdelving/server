@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::event::{Event, Voice};
-use crate::session::{SAID_TOO_MUCH, SAY_PER_MINUTE};
+use crate::session::{SAID_TOO_MUCH, SAY_HELD_AT_START, SAY_HOLD_AT_START, SAY_PER_MINUTE};
 use crate::table::Tag;
 
 const ROOK: &str = "characters/rook";
@@ -402,6 +402,111 @@ async fn a_say_refused_past_the_limit_renews_nothing() {
     let a = ask(&w, speaker, say("more")).await;
     assert_eq!(a.status, Status::Refused);
     assert_eq!(a.events.last().unwrap().parts[0].text, SAID_TOO_MUCH);
+    ticks.advance(Duration::from_secs(2));
+    let back = ask(&w, speaker, Request::Look).await;
+    assert_eq!(back.status, Status::Refused);
+    assert!(text(&back).contains("lease had lapsed"), "{}", text(&back));
+}
+
+/// `server` #97 (#94 W-1): S4's count is held only in memory, so a restart
+/// resets it. With the loop's own limits, no `say` is taken in the first
+/// minute after a start: one refused there says why, is heard by nobody,
+/// counts for nothing and renews nothing. A minute on, the account may say
+/// its 10, and no more. So an account that said 10 just before a restart
+/// can say nothing more within any minute that holds any of them.
+#[test]
+fn nothing_may_be_said_in_the_first_minute_after_a_start() {
+    assert_eq!(SAY_HOLD_AT_START, Duration::from_secs(60));
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let store = SharedStore::default();
+    // Before the restart: 10 said in a second, the most in any minute.
+    let (w, thread, ticks) = begin_with(pool5(), &store, limits(), policy());
+    rt.block_on(async {
+        let speaker = opened(&w, "acct-a").await;
+        assert_eq!(ask(&w, speaker, attach(WREN)).await.status, Status::Done);
+        for n in 0..10 {
+            ticks.advance(Duration::from_millis(100));
+            let a = ask(&w, speaker, say(&format!("before {n}"))).await;
+            assert_eq!(a.status, Status::Done, "{n}: {}", text(&a));
+        }
+    });
+    drop(w);
+    thread.join().unwrap();
+
+    // The restart, on the same store, with the loop's own limits.
+    let limits = Limits {
+        lease: Duration::from_secs(70),
+        ..Limits::default()
+    };
+    assert_eq!(limits.say_hold, SAY_HOLD_AT_START);
+    let (w, _t, ticks) = begin_with(pool5(), &store, limits, policy());
+    rt.block_on(async {
+        let speaker = opened(&w, "acct-a").await;
+        let listener = opened(&w, "acct-c").await;
+        assert_eq!(ask(&w, speaker, attach(WREN)).await.status, Status::Done);
+        assert_eq!(ask(&w, listener, attach(LARK)).await.status, Status::Done);
+        drain(&w, listener).await;
+        // Refused at its first tick, and up to the last tick of the minute
+        // (0, 1, 30 and 59.999 seconds).
+        for by in [0, 1_000, 29_000, 29_999] {
+            ticks.advance(Duration::from_millis(by));
+            let a = ask(&w, speaker, say(SENTINEL)).await;
+            assert_eq!(a.status, Status::Refused, "{}", text(&a));
+            let line = a.events.last().unwrap();
+            assert_eq!(line.kind, Kind::Refusal);
+            assert_eq!(line.tag, Tag::In);
+            assert_eq!(line.parts[0].text, SAY_HELD_AT_START);
+            assert!(speech(&a.events).is_empty());
+            assert!(!text(&a).contains(SENTINEL));
+        }
+        // Another account is held alike: the hold is the loop's, not one
+        // account's.
+        let other = ask(&w, listener, say(SENTINEL)).await;
+        assert_eq!(other.status, Status::Refused);
+        assert_eq!(
+            other.events.last().unwrap().parts[0].text,
+            SAY_HELD_AT_START
+        );
+        assert!(speech(&drain(&w, listener).await).is_empty());
+
+        // A minute after the start: 10 may be said, and the 11th is refused
+        // by S4 itself. None of the refusals in the hold counted.
+        ticks.advance(Duration::from_millis(1));
+        for n in 0..10 {
+            let a = ask(&w, speaker, say(&format!("after {n}"))).await;
+            assert_eq!(a.status, Status::Done, "{n}: {}", text(&a));
+        }
+        let past = ask(&w, speaker, say("one more")).await;
+        assert_eq!(past.status, Status::Refused);
+        assert_eq!(past.events.last().unwrap().parts[0].text, SAID_TOO_MUCH);
+        let heard: Vec<String> = speech(&drain(&w, listener).await)
+            .iter()
+            .map(|e| e.parts[0].text.clone())
+            .collect();
+        let expected: Vec<String> = (0..10).map(|n| format!("after {n}")).collect();
+        assert_eq!(heard, expected);
+    });
+}
+
+/// `server` #97: the refusals in the hold renew nothing (F5), so a session
+/// that only tries to `say` through the minute lets its lease run out.
+#[tokio::test]
+async fn a_say_refused_in_the_hold_renews_nothing() {
+    let store = SharedStore::default();
+    let limits = Limits {
+        lease: Duration::from_secs(15),
+        ..Limits::default()
+    };
+    let (w, _t, ticks) = begin_with(pool5(), &store, limits, policy());
+    let speaker = opened(&w, "acct-a").await;
+    assert_eq!(ask(&w, speaker, attach(WREN)).await.status, Status::Done);
+    // The lease, renewed by the attach at 0, runs to 15.
+    ticks.advance(Duration::from_secs(14));
+    let a = ask(&w, speaker, say("too soon")).await;
+    assert_eq!(a.status, Status::Refused);
+    assert_eq!(a.events.last().unwrap().parts[0].text, SAY_HELD_AT_START);
     ticks.advance(Duration::from_secs(2));
     let back = ask(&w, speaker, Request::Look).await;
     assert_eq!(back.status, Status::Refused);

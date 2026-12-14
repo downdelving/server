@@ -430,6 +430,12 @@ impl Clock {
         self.ticks.elapsed()
     }
 
+    /// The tick this clock, and so this run of the loop, began at. A content
+    /// swap adds segments after it, never before.
+    fn began(&self) -> Duration {
+        self.segments[0].since
+    }
+
     fn now(&self) -> u64 {
         self.at(self.tick())
     }
