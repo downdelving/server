@@ -233,7 +233,8 @@
 //! is refused and the connection closed; at most [`PER_SECOND`] requests in
 //! any second and [`PER_MINUTE`] in any minute, each further one refused,
 //! having done nothing. Reaching a limit refuses or delays, and takes
-//! nothing (F5).
+//! nothing (F5). The log keeps a run of refusals by the rate as two lines,
+//! not one a refusal ([`Refusals`]; server #96).
 //!
 //! *Only a connection's first line counts toward the hourly tally.* A
 //! client that presents a stale pass and then, without waiting, sends
@@ -273,7 +274,9 @@
 //! K8.1: "a door's log names its label"); each request's method, if it is
 //! one this door answers, or `unmatched`, and its outcome, and for a
 //! `tools/call` the command's name from the table, or `unmatched`; each
-//! limit reached. Never logged: a pass, or any line read where a pass was
+//! limit reached, but a run of refusals by the request rate as its first
+//! refusal and then one line with the count and the times of the rest
+//! ([`Refusals`]). Never logged: a pass, or any line read where a pass was
 //! asked for; a message W12 refuses, nor that one came; a request's line,
 //! words or arguments; the text of any event; a DID or a handle; an
 //! address (none exists on a Unix socket). A line that cannot be written is said on standard error
@@ -598,6 +601,59 @@ impl Rate {
         }
         self.at.push_back(now);
         true
+    }
+}
+
+/// A session's run of requests refused by its rate (W22), as the log
+/// keeps it (server #96). The first refusal of a run is logged as it
+/// happens, `{"limit":"requests"}`, so the log says at once that the limit
+/// was reached. Those after it, until a request is next admitted, are only
+/// counted here; when the run ends, by an admitted request or by the
+/// session's end, whatever ended it, one more line says how many there were
+/// and when the first and last of them came: `{"limit":"requests",
+/// "repeated":K,"first":..,"last":..}`. So a flood of refusals on one
+/// session writes two lines a run, not one a refusal, and a run ends only
+/// when the rate admits a request, which it does at most [`PER_MINUTE`]
+/// times a minute, each admitted request writing its own line already.
+/// Nothing is refused or admitted differently: this changes the log alone.
+#[derive(Debug, Default)]
+pub struct Refusals {
+    /// Refusals in the run after its first, not yet logged.
+    repeated: u64,
+    /// When the first and last of them came, as the log writes a time.
+    first: Option<String>,
+    last: Option<String>,
+    /// Whether a run is under way: its first refusal is logged.
+    running: bool,
+}
+
+impl Refusals {
+    /// Counts a refusal at `now`. True if it is the first of a run, to be
+    /// logged as it happens; false if only counted.
+    pub fn refused(&mut self, now: SystemTime) -> bool {
+        if !self.running {
+            self.running = true;
+            return true;
+        }
+        let at = utc_timestamp(now);
+        self.first.get_or_insert_with(|| at.clone());
+        self.last = Some(at);
+        self.repeated += 1;
+        false
+    }
+
+    /// Ends the run, if any: the fields of the line that says what was only
+    /// counted, if anything was.
+    pub fn end(&mut self) -> Option<Value> {
+        let run = std::mem::take(self);
+        (run.repeated > 0).then(|| {
+            json!({
+                "limit": "requests",
+                "repeated": run.repeated,
+                "first": run.first,
+                "last": run.last,
+            })
+        })
     }
 }
 
@@ -1235,7 +1291,8 @@ async fn still_live(front: &Front, hash: &str, account: &str) -> bool {
 }
 
 /// Serves an open session's requests, one at a time. Returns why it ended,
-/// for the log.
+/// for the log. A run of refusals by the rate still being counted when it
+/// ends, by any path, is logged here ([`Refusals`]).
 #[allow(clippy::too_many_arguments)]
 async fn serve_session(
     n: u64,
@@ -1246,6 +1303,38 @@ async fn serve_session(
     write: &mut OwnedWriteHalf,
     session: &Session,
     stop: &mut watch::Receiver<bool>,
+) -> &'static str {
+    let mut refusals = Refusals::default();
+    let why = serve_requests(
+        n,
+        front,
+        world,
+        id,
+        reader,
+        write,
+        session,
+        stop,
+        &mut refusals,
+    )
+    .await;
+    if let Some(run) = refusals.end() {
+        front.record(n, "limit", run);
+    }
+    why
+}
+
+/// [`serve_session`]'s loop.
+#[allow(clippy::too_many_arguments)]
+async fn serve_requests(
+    n: u64,
+    front: &Front,
+    world: &WorldHandle,
+    id: SessionId,
+    reader: &mut BufReader<OwnedReadHalf>,
+    write: &mut OwnedWriteHalf,
+    session: &Session,
+    stop: &mut watch::Receiver<bool>,
+    refusals: &mut Refusals,
 ) -> &'static str {
     let account = session.proved.account.as_str();
     let mut rate = Rate::default();
@@ -1338,7 +1427,10 @@ async fn serve_session(
         }
         let reply_id = incoming.reply_id();
         if !rate.admit(Instant::now()) {
-            front.record(n, "limit", json!({ "limit": "requests" }));
+            // One line a run, and one when it ends (server #96).
+            if refusals.refused(SystemTime::now()) {
+                front.record(n, "limit", json!({ "limit": "requests" }));
+            }
             if write
                 .write_all(refusal_line(reply_id, TOO_MANY).as_bytes())
                 .await
@@ -1347,6 +1439,9 @@ async fn serve_session(
                 return "client";
             }
             continue;
+        }
+        if let Some(run) = refusals.end() {
+            front.record(n, "limit", run);
         }
         // RFD 0008 I4: expiry and revocation end sessions.
         if !still_live(front, &session.hash, account).await {

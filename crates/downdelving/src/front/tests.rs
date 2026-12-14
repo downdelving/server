@@ -671,6 +671,106 @@ async fn a_request_past_the_rate_is_refused_and_the_session_goes_on() {
     assert_eq!(c.request(99, "ping", json!({})).await["result"], json!({}));
 }
 
+/// Server #96: a flood of refusals by the rate writes a line a run, not a
+/// line a refusal, and the log still accounts for every refusal: each run's
+/// first as it happens, the rest as one count when the run ends, by an
+/// admitted request or by the session's close.
+#[tokio::test]
+async fn a_flood_of_refusals_by_the_rate_is_logged_as_runs() {
+    const FLOOD: u64 = 1000;
+    let f = fixture("flood", limits());
+    f.passes.set(&pass(1), Ok(ACCOUNT));
+    // `open` sends one ping, admitted.
+    let mut c = f.open(&pass(1)).await;
+    let (mut admitted, mut refused) = (1u64, 0u64);
+    for id in 2..2 + FLOOD {
+        let r = c.request(id, "ping", json!({})).await;
+        if r.get("error").is_some() {
+            assert_eq!(r["error"]["message"], TOO_MANY, "{r}");
+            refused += 1;
+        } else {
+            admitted += 1;
+        }
+    }
+    drop(c);
+    f.logged("closed").await;
+    // At most sixty in the minute are admitted, so nearly all were refused.
+    assert!(admitted <= PER_MINUTE as u64 + 1, "{admitted}");
+    assert!(refused >= FLOOD - PER_MINUTE as u64, "{refused}");
+
+    let limits: Vec<Value> = f
+        .records()
+        .into_iter()
+        .filter(|r| r["event"] == "limit")
+        .collect();
+    // Each run is ended only by an admitted request or the close: at most
+    // two lines a run, whatever the flood's size.
+    assert!(
+        limits.len() as u64 <= 2 * (admitted + 1),
+        "{} limit lines for {admitted} admitted",
+        limits.len()
+    );
+    assert!(limits.len() <= 2 * (PER_MINUTE + 2), "{}", limits.len());
+    // Every refusal is accounted for: a run's first line, or its count.
+    let firsts = limits
+        .iter()
+        .filter(|r| r.get("repeated").is_none())
+        .count() as u64;
+    let counted: u64 = limits.iter().filter_map(|r| r["repeated"].as_u64()).sum();
+    assert!(firsts >= 1);
+    assert_eq!(firsts + counted, refused);
+    // Each line says only the limit, the count and times: no words of any
+    // request.
+    for r in &limits {
+        assert_eq!(r["limit"], "requests", "{r}");
+        let keys: HashSet<&str> = r.as_object().unwrap().keys().map(String::as_str).collect();
+        let allowed: HashSet<&str> = [
+            "at",
+            "time",
+            "event",
+            "door",
+            "connection",
+            "limit",
+            "repeated",
+            "first",
+            "last",
+        ]
+        .into();
+        assert!(keys.is_subset(&allowed), "{r}");
+        if r.get("repeated").is_some() {
+            assert!(r["first"].is_string() && r["last"].is_string(), "{r}");
+        }
+    }
+    // The last run's count comes before the session's close.
+    let log = f.records();
+    let closed = log.iter().position(|r| r["event"] == "closed").unwrap();
+    assert!(
+        log[closed..].iter().all(|r| r["event"] != "limit"),
+        "{log:?}"
+    );
+}
+
+#[test]
+fn a_run_of_refusals_is_one_line_then_one_count() {
+    let mut r = Refusals::default();
+    assert_eq!(r.end(), None, "no run, no line");
+    let t = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    assert!(r.refused(t), "the first of a run is logged");
+    assert_eq!(r.end(), None, "a run of one needs no count");
+    assert!(r.refused(t));
+    for i in 1..=4 {
+        assert!(!r.refused(t + Duration::from_secs(i)), "counted only");
+    }
+    let line = r.end().unwrap();
+    assert_eq!(line["limit"], "requests");
+    assert_eq!(line["repeated"], 4);
+    assert_eq!(line["first"], utc_timestamp(t + Duration::from_secs(1)));
+    assert_eq!(line["last"], utc_timestamp(t + Duration::from_secs(4)));
+    // A new run starts afresh.
+    assert!(r.refused(t));
+    assert_eq!(r.end(), None);
+}
+
 #[tokio::test]
 async fn a_message_past_64_kib_is_refused_and_closes() {
     let f = fixture("big", limits());
