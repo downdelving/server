@@ -1301,7 +1301,8 @@ mod tests {
     }
 
     /// U6: the profile's policy grants the base set's two `play` lines and
-    /// nothing more, the reviewed fixture's content.
+    /// RFD 0032's `talk` line, and nothing more, the reviewed fixture's
+    /// content.
     #[test]
     fn the_profile_s_policy_is_the_base_set_s_play_lines() {
         use downdelving_core::policy::Policy;
@@ -1312,8 +1313,10 @@ mod tests {
             policy,
             Policy::parse(
                 "commands play look go attach detach say wait\n\
+                 commands talk chat\n\
                  base play character own\n\
-                 base play character free\n"
+                 base play character free\n\
+                 base talk account own\n"
             )
             .unwrap()
         );

@@ -179,11 +179,6 @@ mod tests {
         Policy::parse(include_str!("../tests/fixture/policy")).unwrap()
     }
 
-    /// The fixture with RFD 0032's `chat` and `base talk account own`.
-    fn talk_fixture() -> Policy {
-        Policy::parse(include_str!("../tests/fixture/policy-talk")).unwrap()
-    }
-
     /// W17: unattached, out-of-character commands only; attached,
     /// in-character commands and `detach`.
     #[test]
@@ -229,7 +224,7 @@ mod tests {
     #[test]
     fn chat_is_checked_under_talk_on_the_account() {
         let chat = find("chat").unwrap();
-        let p = talk_fixture();
+        let p = fixture();
         let own = |c: Condition| c == Condition::Own;
         assert_eq!(
             verdict(chat, State::Unattached, Some(&p), "a", own),

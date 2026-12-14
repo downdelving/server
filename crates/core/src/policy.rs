@@ -6,11 +6,8 @@
 //! binary) on the branch that carries the front door (RFD 0012 W1). The one
 //! deployment policy is the scratch-instance profile's,
 //! `deploy/scratch-agent.policy` (RFD 0023 U6, U8); the test fixture,
-//! `tests/fixture/policy`, holds the same 0009 Y4 two `play` lines. RFD
-//! 0032's `chat` and its line, `base talk account own`, are in neither
-//! until a deployment pull request of its own adds them (deployment files
-//! are his to review), so a scratch instance refuses `chat` as unlisted
-//! till then; `tests/fixture/policy-talk` is the fixture with them added.
+//! `tests/fixture/policy`, holds the same: 0009 Y4's two `play` lines and
+//! RFD 0032's `talk` line.
 //!
 //! # The file
 //!
@@ -340,7 +337,7 @@ mod tests {
     }
 
     #[test]
-    fn the_fixture_holds_the_base_sets_play_lines() {
+    fn the_fixture_holds_the_base_sets_play_and_talk_lines() {
         let p = Policy::load(&fixture()).unwrap();
         assert_eq!(
             p.lines(),
@@ -355,33 +352,14 @@ mod tests {
                     target: Target::Character,
                     condition: Condition::Free,
                 },
+                Line {
+                    act: Act::Talk,
+                    target: Target::Account,
+                    condition: Condition::Own,
+                },
             ]
         );
-        // Every command of the table is listed, under its row's act, but
-        // RFD 0032's `chat`, which `policy-talk` adds.
-        for row in TABLE.iter().filter(|r| r.name != "chat") {
-            assert_eq!(
-                p.act_of(row.name),
-                row.command(true).map(|(_, act)| act),
-                "{}",
-                row.name
-            );
-        }
-        assert_eq!(p.act_of("chat"), None);
-    }
-
-    /// `policy-talk` is the fixture with RFD 0032's `chat` and `base talk
-    /// account own` added, and every command of the table listed.
-    #[test]
-    fn the_talk_fixture_adds_chat_and_its_line() {
-        let p = Policy::load(&fixture().with_file_name("policy-talk")).unwrap();
-        let mut lines = Policy::load(&fixture()).unwrap().lines().to_vec();
-        lines.push(Line {
-            act: Act::Talk,
-            target: Target::Account,
-            condition: Condition::Own,
-        });
-        assert_eq!(p.lines(), lines);
+        // Every command of the table is listed, under its row's act.
         for row in TABLE {
             assert_eq!(
                 p.act_of(row.name),

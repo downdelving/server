@@ -30,21 +30,6 @@ fn pool4() -> World {
     w
 }
 
-/// The fixture policy with RFD 0032's `chat` and its line added.
-fn talk_policy() -> Option<Policy> {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixture/policy-talk");
-    Some(Policy::load(&path).unwrap())
-}
-
-/// [`begin`], under [`talk_policy`].
-fn start(
-    world: World,
-    store: &SharedStore,
-    limits: Limits,
-) -> (WorldHandle, JoinHandle<()>, Ticks) {
-    begin_with(world, store, limits, talk_policy())
-}
-
 /// Limits with O-a's opt-in on, as only a test may have them.
 fn opt_in() -> Limits {
     Limits {
@@ -141,7 +126,7 @@ async fn a_line_is_heard_by_every_unattached_session_and_no_attached_one() {
         lease: Duration::from_secs(60),
         ..limits()
     };
-    let (w, _t, ticks) = start(pool4(), &store, limits);
+    let (w, _t, ticks) = begin(pool4(), &store, limits);
     // Its lease runs out before the line, and it hears nothing.
     let stale = labelled(&w, "acct-e", "e").await;
     ticks.advance(Duration::from_secs(40));
@@ -198,7 +183,7 @@ async fn a_line_is_heard_by_every_unattached_session_and_no_attached_one() {
 #[tokio::test]
 async fn an_attached_chat_is_refused_naming_its_state_under_strict() {
     let store = SharedStore::default();
-    let (w, _t, _ticks) = start(pool4(), &store, limits());
+    let (w, _t, _ticks) = begin(pool4(), &store, limits());
     let s = labelled(&w, "acct-a", "a").await;
     let listener = labelled(&w, "acct-b", "b").await;
     assert_eq!(ask(&w, s, attach(WREN)).await.status, Status::Done);
@@ -224,7 +209,7 @@ async fn an_attached_chat_is_refused_naming_its_state_under_strict() {
 #[tokio::test]
 async fn an_account_with_no_label_is_refused() {
     let store = SharedStore::default();
-    let (w, _t, _ticks) = start(pool4(), &store, limits());
+    let (w, _t, _ticks) = begin(pool4(), &store, limits());
     let s = opened(&w, "acct-a").await;
     let listener = labelled(&w, "acct-b", "b").await;
     let before = commits(&store);
@@ -255,7 +240,7 @@ async fn an_account_with_no_label_is_refused() {
 #[tokio::test]
 async fn the_loop_holds_chat_to_ch1_and_ch2() {
     let store = SharedStore::default();
-    let (w, _t, _ticks) = start(pool4(), &store, limits());
+    let (w, _t, _ticks) = begin(pool4(), &store, limits());
     let speaker = labelled(&w, "acct-a", "a").await;
     let listener = labelled(&w, "acct-b", "b").await;
     for channel in ["", "OOC", " ooc", "ic", "chat", "newbies", SENTINEL] {
@@ -294,7 +279,7 @@ async fn the_loop_holds_chat_to_ch1_and_ch2() {
         assert_eq!(a.status, Status::Done, "{n}: {}", text(&a));
     }
     // Exactly 500 is taken, on each channel.
-    let (w, _t, _ticks) = start(pool4(), &SharedStore::default(), limits());
+    let (w, _t, _ticks) = begin(pool4(), &SharedStore::default(), limits());
     let speaker = labelled(&w, "acct-a", "a").await;
     for channel in ["ooc", "outside", "newbie"] {
         let a = ask(&w, speaker, chat(channel, &"y".repeat(500))).await;
@@ -310,7 +295,7 @@ async fn the_loop_holds_chat_to_ch1_and_ch2() {
 #[tokio::test]
 async fn an_account_may_chat_five_times_a_minute() {
     let store = SharedStore::default();
-    let (w, _t, ticks) = start(pool4(), &store, limits());
+    let (w, _t, ticks) = begin(pool4(), &store, limits());
     let speaker = labelled(&w, "acct-a", "a").await;
     let second = labelled(&w, "acct-a", "a").await;
     let other = labelled(&w, "acct-b", "b").await;
@@ -360,7 +345,7 @@ async fn an_account_may_chat_five_times_a_minute() {
 #[tokio::test]
 async fn under_opt_in_a_player_hears_only_channels_it_has_spoken_on_until_it_detaches() {
     let store = SharedStore::default();
-    let (w, _t, ticks) = start(pool4(), &store, opt_in());
+    let (w, _t, ticks) = begin(pool4(), &store, opt_in());
     let player = labelled(&w, "acct-a", "a").await;
     let quiet = labelled(&w, "acct-b", "b").await;
     let speaker = labelled(&w, "acct-c", "c").await;
@@ -429,7 +414,7 @@ async fn under_opt_in_a_takeover_or_a_lapse_ends_the_asking() {
         lease: Duration::from_secs(30),
         ..opt_in()
     };
-    let (w, _t, ticks) = start(pool4(), &store, limits);
+    let (w, _t, ticks) = begin(pool4(), &store, limits);
     let first = labelled(&w, "acct-a", "a").await;
     let speaker = labelled(&w, "acct-c", "c").await;
     assert_eq!(ask(&w, first, attach(WREN)).await.status, Status::Done);
@@ -469,7 +454,7 @@ async fn channel_lines_are_dropped_before_the_places_events() {
         moves_per_minute: 1000,
         ..opt_in()
     };
-    let (w, _t, _ticks) = start(pool4(), &store, limits);
+    let (w, _t, _ticks) = begin(pool4(), &store, limits);
     let listener = labelled(&w, "acct-a", "a").await;
     let mover = labelled(&w, "acct-b", "b").await;
     let speaker = labelled(&w, "acct-c", "c").await;
@@ -511,13 +496,17 @@ async fn channel_lines_are_dropped_before_the_places_events() {
     assert_eq!(got[189], "c199");
 }
 
-/// 0009 Y2: a policy that does not list `chat`, as the reviewed fixture and
-/// the deployment policy do not yet, refuses it, naming the act; nothing is
-/// said.
+/// 0009 Y2: a policy that does not list `chat` refuses it, naming the
+/// act; nothing is said.
 #[tokio::test]
 async fn chat_is_refused_where_the_policy_does_not_list_it() {
     let store = SharedStore::default();
-    let (w, _t, _ticks) = begin(pool4(), &store, limits());
+    let without = "commands play look go attach detach say wait\n\
+                   base play character own\n\
+                   base play character free\n\
+                   base talk account own\n";
+    let policy = Some(Policy::parse(without).unwrap());
+    let (w, _t, _ticks) = begin_with(pool4(), &store, limits(), policy);
     let s = labelled(&w, "acct-a", "a").await;
     let listener = labelled(&w, "acct-b", "b").await;
     let a = ask(&w, s, chat("ooc", SENTINEL)).await;

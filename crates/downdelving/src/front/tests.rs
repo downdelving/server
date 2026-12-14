@@ -150,9 +150,7 @@ fn fixture_with(
             description: "Someone else.".to_string(),
         },
     );
-    // The fixture with RFD 0032's `chat` and its line added, so `chat` is
-    // listed and allowed; every other command is as the fixture has it.
-    let policy = Policy::load(&root.join("../core/tests/fixture/policy-talk")).unwrap();
+    let policy = Policy::load(&root.join("../core/tests/fixture/policy")).unwrap();
     let store = SqliteStore::open(&dir.join("live.sqlite")).unwrap();
     let (world, _thread, _) =
         downdelving_core::start_with_policy(w, Box::new(store), Some(policy)).unwrap();
