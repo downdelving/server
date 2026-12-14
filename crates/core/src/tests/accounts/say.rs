@@ -583,3 +583,44 @@ async fn an_account_may_move_twenty_times_a_minute() {
     assert_eq!(full.status, Status::Refused, "{}", text(&full));
     assert_eq!(full.events.last().unwrap().parts[0].text, MOVED_TOO_MUCH);
 }
+
+/// #98: closing a session (`quit`) past the limit on moves still succeeds,
+/// as `detach` does: the character goes away, those present see it leave,
+/// and the account may open a session again. It is neither counted nor
+/// refused.
+#[tokio::test]
+async fn quit_past_the_move_limit_still_closes() {
+    let store = SharedStore::default();
+    let (w, _t, ticks) = begin_with(pool5(), &store, limits(), policy());
+    let listener = opened(&w, "acct-b").await;
+    assert_eq!(ask(&w, listener, attach(LARK)).await.status, Status::Done);
+    let a = opened(&w, "acct-a").await;
+    assert_eq!(ask(&w, a, attach(WREN)).await.status, Status::Done);
+    for n in 1..MOVES_PER_MINUTE {
+        ticks.advance(Duration::from_millis(500));
+        let exit = if n % 2 == 1 { "east" } else { "west" };
+        assert_eq!(ask(&w, a, go(exit)).await.status, Status::Done, "{n}");
+    }
+    // Twenty moves, the last east, and the limit is reached.
+    let past = ask(&w, a, go("west")).await;
+    assert_eq!(past.events.last().unwrap().parts[0].text, MOVED_TOO_MUCH);
+    // Lark (another account) joins Wren there.
+    assert_eq!(ask(&w, listener, go("east")).await.status, Status::Done);
+    drain(&w, listener).await;
+
+    w.close(a).await;
+    // The close is done: Wren is away, and Lark saw it leave.
+    let gone = ask(&w, listener, Request::Wait { timeout: 0 }).await;
+    assert_eq!(
+        render(&gone.events),
+        "world in: Wren is no longer here.\n",
+        "{}",
+        text(&gone)
+    );
+    assert!(hold(&store, WREN).unwrap().away_since.is_some());
+    // The account may open a session again; only bringing Wren back, a
+    // move, waits for the window.
+    let again = opened(&w, "acct-a").await;
+    let past = ask(&w, again, attach(WREN)).await;
+    assert_eq!(past.events.last().unwrap().parts[0].text, MOVED_TOO_MUCH);
+}

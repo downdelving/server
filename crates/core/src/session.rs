@@ -152,13 +152,13 @@ pub const SAID_TOO_MUCH: &str = "This account may say at most 10 things in any m
 /// [`SAY_WINDOW`] (`server` #98; #94 W-2): each `go`, and each `attach`
 /// that brings a character into a place, counted together. A takeover of
 /// one's own character present (W8) tells nobody anything, so it is never
-/// counted or refused; nor are `detach` and closing a session. A `go`
-/// reaches a listener in one place at most once (a leaving or an arrival),
-/// and a `detach` or a closing once, only after an `attach` that counted.
-/// So one account adds at most about 40 movement events a minute to a
-/// listener's queue of 200 (W16), beside S4's 10 lines of speech, and
-/// cannot push unheard speech out of it at will, however many sessions it
-/// rotates through. W22's limits count per session, and do not.
+/// counted or refused; `detach` and closing a session (`quit`) are never
+/// counted or refused either. In any minute one account adds to a
+/// listener's queue at most about 20 moves, about 24 uncounted leavings
+/// and S4's 10 lines: about 54 events. So its queue of 200 (W16) takes at
+/// least about 3.7 minutes to fill (RFD 0031, rfd #99), not at will,
+/// however many sessions the account rotates through. W22's limits count
+/// per session, and do not.
 pub const MOVES_PER_MINUTE: usize = 20;
 
 /// What a `go` or `attach` past [`MOVES_PER_MINUTE`] is told (F5: nothing
