@@ -441,6 +441,59 @@ async fn under_opt_in_a_takeover_or_a_lapse_ends_the_asking() {
     drain(&w, speaker).await;
     ask(&w, speaker, chat("ooc", "after return")).await;
     assert!(heard(&drain(&w, taker).await).is_empty());
+
+    // CH1, "Attaching again starts with no channel heard": the session
+    // that was taken over had asked for `ooc` while attached; it takes the
+    // character back, and hears no channel. (Both the takeover's clearing
+    // and the attach's are pinned: either alone would do.)
+    assert_eq!(ask(&w, first, attach(WREN)).await.status, Status::Done);
+    for s in [first, taker] {
+        drain(&w, s).await;
+    }
+    ask(&w, speaker, chat("ooc", "after retaking")).await;
+    assert!(heard(&drain(&w, first).await).is_empty());
+    // The session it took the character from is unattached, and hears it.
+    assert_eq!(heard(&drain(&w, taker).await), ["after retaking"]);
+}
+
+/// O-a's opt-in, W9: an attached speaker whose lease has run out, its
+/// lapse not yet committed, is not carried out: its `chat` gets W9's
+/// returning answer, nothing is said, heard or counted, and the channel is
+/// not asked for.
+#[tokio::test]
+async fn under_opt_in_a_run_out_speaker_is_answered_as_returning() {
+    let store = SharedStore::default();
+    let limits = Limits {
+        lease: Duration::from_secs(30),
+        ..opt_in()
+    };
+    let (w, _t, ticks) = begin(pool4(), &store, limits);
+    let player = labelled(&w, "acct-a", "a").await;
+    let listener = labelled(&w, "acct-b", "b").await;
+    assert_eq!(ask(&w, player, attach(WREN)).await.status, Status::Done);
+    drain(&w, player).await;
+    ticks.advance(Duration::from_secs(20));
+    drain(&w, listener).await;
+    ticks.advance(Duration::from_secs(20));
+    let a = ask(&w, player, chat("ooc", SENTINEL)).await;
+    assert_eq!(a.status, Status::Refused, "{}", text(&a));
+    assert!(words(&a).contains("lease had lapsed"), "{}", text(&a));
+    assert!(
+        words(&a).contains("Nothing was carried out."),
+        "{}",
+        text(&a)
+    );
+    assert!(lines(&a.events).is_empty());
+    assert!(heard(&drain(&w, listener).await).is_empty());
+    let committed = format!("{:?}", store.log.lock().unwrap());
+    assert!(!committed.contains(SENTINEL), "{committed}");
+    // Back now, it has asked for nothing, and its five are all free.
+    ask(&w, listener, chat("ooc", "unheard by it")).await;
+    assert!(heard(&drain(&w, player).await).is_empty());
+    for n in 0..CHAT_PER_MINUTE {
+        let a = ask(&w, player, chat("newbie", &format!("line {n}"))).await;
+        assert_eq!(a.status, Status::Done, "{n}: {}", text(&a));
+    }
 }
 
 /// CH3, CH6, through the loop: past 200 events, channel lines are dropped

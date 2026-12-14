@@ -251,6 +251,12 @@ fn dropped(count: Dropped) -> Event {
              then the oldest addressed to it"
         }
     };
+    // One channel line is a line, not lines.
+    let which = if count.channel == 1 {
+        which.replacen("channel lines", "channel line", 1)
+    } else {
+        which.to_string()
+    };
     Event::new(
         Kind::Notice,
         Tag::Out,
@@ -427,7 +433,7 @@ mod tests {
         assert_eq!(
             notice(&mut q),
             "3 events were not kept: this session's queue holds 200, and the oldest \
-             channel lines went first, then the oldest from its character's place, then the \
+             channel line went first, then the oldest from its character's place, then the \
              oldest addressed to it."
         );
         assert_eq!(texts(&q.take(1)), ["s1"]);
@@ -440,8 +446,19 @@ mod tests {
         assert_eq!(
             notice(&mut q),
             "2 events were not kept: this session's queue holds 200, and the oldest \
-             channel lines went first, then, with nothing from its character's place queued, \
+             channel line went first, then, with nothing from its character's place queued, \
              the oldest addressed to it."
+        );
+
+        // One channel line alone: a line, and one event.
+        let mut q = Queue::new();
+        for n in 0..DEPTH + 1 {
+            q.push(Scope::Channel, line(n));
+        }
+        assert_eq!(
+            notice(&mut q),
+            "1 event was not kept: this session's queue holds 200, and the oldest channel \
+             line went first."
         );
     }
 
