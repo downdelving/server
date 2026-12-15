@@ -615,13 +615,28 @@ mod tests {
     /// The milestone door's two tools are rows of `core`'s one table (RFD
     /// 0012, W10) as they stand, so tool definitions made from the table
     /// later give them unchanged. The door itself still reads [`TOOLS`].
+    /// Only `look`'s description differs: the table's `look` lists who is
+    /// present (W9; server #95) and says so, the milestone's lists nobody
+    /// and does not (server #101). Each is bound here to what it says.
     #[test]
     fn the_milestone_tools_agree_with_the_table() {
         use downdelving_core::table;
         for tool in TOOLS {
             let row = table::find(tool.name).expect(tool.name);
             assert_eq!(row.name, tool.name);
-            assert_eq!(row.description, tool.description);
+            if tool.name == "look" {
+                assert_eq!(
+                    tool.description,
+                    "Look around: the place you are in, its description, and its exits."
+                );
+                assert_eq!(
+                    row.description,
+                    "Look around: the place you are in, its description, its exits, and who \
+                     else is here."
+                );
+            } else {
+                assert_eq!(row.description, tool.description);
+            }
             assert_eq!(row.arguments.len(), tool.arguments.len(), "{}", tool.name);
             for (arg, theirs) in tool.arguments.iter().zip(row.arguments) {
                 assert_eq!(arg.name, theirs.name);
