@@ -317,7 +317,10 @@ pub const WAIT: ArgType = ArgType::Seconds {
 pub const TABLE: &[Row] = &[
     Row {
         name: "look",
-        description: "Look around: the place you are in, its description, and its exits.",
+        // It lists who is present (RFD 0012 W9: "An away character is not
+        // listed by `look`"; server #95), so it says so, where the
+        // milestone's `look`, which lists nobody, does not (server #101).
+        description: "Look around: the place you are in, its description, its exits, and who else is here.",
         arguments: &[],
         standing: Standing::Command(Tag::In, Act::Play),
     },
