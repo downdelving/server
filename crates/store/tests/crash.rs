@@ -1240,10 +1240,25 @@ fn check_boards(
                 return Err(format!("{account} has two votes on #{post}"));
             }
         }
-        let files = [read_or_empty(&copy)?, read_or_empty(&with(&copy, "-wal"))?];
-        let holds = |bytes: &[u8], needle: &str| {
-            bytes.windows(needle.len()).any(|w| w == needle.as_bytes())
+        // One pass per file gathers every sentinel-shaped run of bytes, so
+        // the check costs the files' length, not that times the withdrawn.
+        let tokens = |bytes: &[u8]| {
+            let mut found = std::collections::HashSet::new();
+            let mut at = 0;
+            while let Some(i) = bytes[at..].windows(3).position(|w| w == b"snt") {
+                let start = at + i;
+                if let Some(t) = bytes.get(start..start + 27) {
+                    found.insert(t.to_vec());
+                }
+                at = start + 1;
+            }
+            found
         };
+        let live = [
+            tokens(&read_or_empty(&copy)?),
+            tokens(&read_or_empty(&with(&copy, "-wal"))?),
+        ];
+        let before = tokens(&log_before);
         let mut withdrawn = 0;
         let mut in_log = false;
         for (n, item) in &b.items {
@@ -1252,12 +1267,12 @@ fn check_boards(
             }
             withdrawn += 1;
             let words = sentinel(model.seed, *n);
-            if files.iter().any(|f| holds(f, &words)) {
+            if live.iter().any(|f| f.contains(words.as_bytes())) {
                 return Err(format!(
                     "#{n} is withdrawn, and its sentinel is in a live file after recovery"
                 ));
             }
-            in_log |= holds(&log_before, &words);
+            in_log |= before.contains(words.as_bytes());
         }
         stats.board_items = stats.board_items.max(b.items.len());
         stats.board_withdrawn = stats.board_withdrawn.max(withdrawn);
