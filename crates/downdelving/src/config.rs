@@ -1318,27 +1318,19 @@ mod tests {
 
     /// U6: the profile's policy grants the base set's two `play` lines and
     /// RFD 0032's `talk` line, and nothing more: the reviewed fixture's
-    /// content but for RFD 0036's six board tools, which the fixture lists
-    /// under `talk` and the deployment file, his, does not yet. Until it
-    /// does, the check refuses them there whatever `[boards]` says.
+    /// content, RFD 0036's six board tools under `talk` with `chat`.
     #[test]
     fn the_profile_s_policy_is_the_base_set_s_play_lines() {
         use downdelving_core::policy::Policy;
         let policy = Policy::load(&deploy().join("scratch-agent.policy")).unwrap();
         let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../core/tests/fixture/policy");
-        let fixture = std::fs::read_to_string(fixture).unwrap().replace(
-            "commands talk chat board read post comment vote withdraw",
-            "commands talk chat",
-        );
+        let fixture = std::fs::read_to_string(fixture).unwrap();
         assert_eq!(policy, Policy::parse(&fixture).unwrap());
-        for tool in ["board", "read", "post", "comment", "vote", "withdraw"] {
-            assert_eq!(policy.act_of(tool), None, "{tool}");
-        }
         assert_eq!(
             policy,
             Policy::parse(
                 "commands play look go attach detach say wait\n\
-                 commands talk chat\n\
+                 commands talk chat board read post comment vote withdraw\n\
                  base play character own\n\
                  base play character free\n\
                  base talk account own\n"

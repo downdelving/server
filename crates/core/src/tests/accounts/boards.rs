@@ -8,9 +8,10 @@ use std::collections::BTreeSet;
 use downdelving_store::boards::Item;
 
 use super::*;
-use crate::boards::{BoardLimits, CLOSED, FULL, ITEMS_MAX, NO_LABEL, NOTICE};
+use crate::boards::{BoardLimits, CLOSED, FULL, ITEMS_MAX, NO_LABEL, NOTICE, NUMBERED};
 use crate::event::{Event, Voice};
 use crate::session::AtOpening;
+use crate::table::ITEM_MAX;
 use crate::table::Tag;
 
 /// A phrase no fixture holds, to look for wherever a refused item's words
@@ -642,6 +643,55 @@ async fn the_cap_refuses_posts_and_comments_until_one_is_withdrawn() {
     let r = past_notice(&w, a, post("ic", "one", "x")).await;
     assert_eq!(words(&r), FULL);
     assert_eq!(items(&full).len(), ITEMS_MAX);
+}
+
+/// No item is numbered past [`ITEM_MAX`], the last number a board tool
+/// can name: with that number used, `post` and `comment` are refused and
+/// nothing is kept, though one below it can still be withdrawn.
+#[tokio::test]
+async fn no_item_is_numbered_past_the_last_a_tool_can_name() {
+    let store = SharedStore::default();
+    {
+        let mut s = store.state.lock().unwrap();
+        for n in [ITEM_MAX - 1, ITEM_MAX] {
+            s.boards.items.insert(
+                n,
+                Item {
+                    board: "ic".into(),
+                    post: None,
+                    title: Some("t".into()),
+                    report: false,
+                    text: "x".into(),
+                    name: "a".into(),
+                    time: 0,
+                    account: "acct-a".into(),
+                    withdrawn: false,
+                },
+            );
+        }
+    }
+    let (w, _t, _ticks) = begin(pool(1), &store, on());
+    let a = labelled(&w, "acct-a", "a").await;
+    let r = past_notice(&w, a, post("ic", "one", SENTINEL)).await;
+    assert_eq!(
+        (r.status, words(&r)),
+        (Status::Refused, NUMBERED.to_string())
+    );
+    let r = ask(&w, a, comment(ITEM_MAX - 1, SENTINEL)).await;
+    assert_eq!(
+        (r.status, words(&r)),
+        (Status::Refused, NUMBERED.to_string())
+    );
+    assert_eq!(items(&store).len(), 2);
+    assert!(!format!("{:?}", items(&store)).contains(SENTINEL));
+    assert_eq!(
+        ask(&w, a, Request::Withdraw { item: ITEM_MAX })
+            .await
+            .status,
+        Status::Done
+    );
+    let r = ask(&w, a, post("ic", "one", "x")).await;
+    assert_eq!(words(&r), NUMBERED);
 }
 
 /// BF5, BD5, BD8: an item is withdrawn by its author's account alone, from

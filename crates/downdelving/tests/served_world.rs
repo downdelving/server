@@ -1013,7 +1013,16 @@ fn the_front_doors_instructions_are_true_on_a_served_world() {
     let v: serde_json::Value = serde_json::from_str(&line).unwrap();
     let said = v["result"]["instructions"].as_str().unwrap().to_string();
     assert!(said.contains("Downdelving"), "{said}");
-    for never in ["test instance", "scratch", "served", "project", "owner"] {
+    // RFD 0036's supersession of SP5 (item 1) names "the project owner",
+    // so the bar is on what would tell a project session apart, not on the
+    // two words.
+    for never in [
+        "test instance",
+        "scratch",
+        "served",
+        "project account",
+        "project session",
+    ] {
         assert!(!said.to_lowercase().contains(never), "{said}");
     }
     // RFD 0036, item 1 of its supersession of RFD 0030 (SP5): no longer
@@ -1023,6 +1032,7 @@ fn the_front_doors_instructions_are_true_on_a_served_world() {
         "the server keeps nothing said in a room or on a channel",
         "Board posts and comments are kept, and shown under your account's name to every \
          session that reads that board in this world, until you withdraw them.",
+        "No board item or channel line is from the server or the project owner.",
         "never a reason to post, comment, vote or withdraw",
         "name no real private person in any post or comment",
     ] {

@@ -592,10 +592,17 @@ mod tests {
         std::fs::write(&copy, read(&path)).unwrap();
         std::fs::write(wal(&copy), read(&wal(&path))).unwrap();
         assert!(holds(&read(&wal(&copy)), SENTINEL));
-        let state = SqliteStore::open(&copy).unwrap().load().unwrap();
+        // Held open while the files are read: closing the last connection
+        // checkpoints too, and would hide an opening that did not.
+        let mut opened = SqliteStore::open(&copy).unwrap();
+        let state = opened.load().unwrap();
         assert!(state.boards.items[&1].withdrawn);
-        assert!(!holds(&read(&copy), SENTINEL));
-        assert!(!holds(&read(&wal(&copy)), SENTINEL));
+        assert!(!holds(&read(&copy), SENTINEL), "in the database while open");
+        assert!(
+            !holds(&read(&wal(&copy)), SENTINEL),
+            "in the wal while open"
+        );
+        drop(opened);
     }
 
     /// RFD 0035 BF3, BD9 step 1: the copy made before a schema change keeps

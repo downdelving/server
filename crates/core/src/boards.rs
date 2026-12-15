@@ -91,6 +91,12 @@ pub const NO_LABEL: &str = "This account has no name to be shown under, so it ma
 pub const FULL: &str = "The boards are full: they hold the most items not withdrawn \
      that they may, and nothing was kept. Withdrawing an item makes room.";
 
+/// What `post` or `comment` is told once the last item number a board
+/// tool can name, [`crate::table::ITEM_MAX`], is used: an item numbered
+/// past it could be neither read nor withdrawn.
+pub const NUMBERED: &str = "The boards have used every item number they may, and nothing \
+     was kept.";
+
 /// The boards' limits and notice: BD7's numbers and BD4's notice, and
 /// others in tests.
 #[derive(Debug, Clone, Copy)]
@@ -583,6 +589,9 @@ impl WorldLoop {
             return self.refuse(session, FULL);
         }
         let number = items.keys().next_back().map_or(1, |n| n + 1);
+        if number > crate::table::ITEM_MAX {
+            return self.refuse(session, NUMBERED);
+        }
         let name = self.accounts[&session]
             .label
             .clone()

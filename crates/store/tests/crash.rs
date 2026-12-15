@@ -1202,8 +1202,13 @@ fn check_boards(
     }
     let log_before = read_or_empty(&with(&copy, "-wal"))?;
     let result = (|| {
-        let state = SqliteStore::open(&copy)
-            .and_then(|mut s| s.load())
+        // The copy stays open until its files are read: a server that
+        // restarts after a kill serves with the store open, and closing the
+        // last connection checkpoints, which would hide an opening that did
+        // not (BD5's "and again when it opens").
+        let mut opened = SqliteStore::open(&copy).map_err(|e| format!("the copied store: {e}"))?;
+        let state = opened
+            .load()
             .map_err(|e| format!("the copied store: {e}"))?;
         if state.clock < acked.store || state.clock > acked.known_store + 1 {
             return Err(format!(
@@ -1232,12 +1237,6 @@ fn check_boards(
                 return Err(format!(
                     "a vote of {account} names #{post}, which is no post"
                 ));
-            }
-        }
-        let mut seen = std::collections::BTreeSet::new();
-        for (post, account) in b.votes.keys() {
-            if !seen.insert((post, account)) {
-                return Err(format!("{account} has two votes on #{post}"));
             }
         }
         // One pass per file gathers every sentinel-shaped run of bytes, so
@@ -1274,6 +1273,27 @@ fn check_boards(
             }
             in_log |= before.contains(words.as_bytes());
         }
+        drop(opened);
+        // Votes read as rows, not through `load`, whose map would fold two
+        // into one: no account has two votes on one post.
+        let raw =
+            rusqlite::Connection::open(&copy).map_err(|e| format!("the copied store: {e}"))?;
+        let twice: Option<(i64, String)> = raw
+            .query_row(
+                "SELECT post, account FROM board_votes GROUP BY post, account
+                 HAVING count(*) > 1 LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .map(Some)
+            .or_else(|e| match e {
+                rusqlite::Error::QueryReturnedNoRows => Ok(None),
+                e => Err(format!("reading the copied votes: {e}")),
+            })?;
+        if let Some((post, account)) = twice {
+            return Err(format!("{account} has two votes on #{post}"));
+        }
+        drop(raw);
         stats.board_items = stats.board_items.max(b.items.len());
         stats.board_withdrawn = stats.board_withdrawn.max(withdrawn);
         if in_log {
