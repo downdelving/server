@@ -750,6 +750,134 @@ async fn a_flood_of_refusals_by_the_rate_is_logged_as_runs() {
     );
 }
 
+/// Refuses requests on `c` from `id` on: pings until the rate refuses one,
+/// then `more` pings, each refused too. The next id.
+async fn refuse(c: &mut Client, mut id: u64, more: u64) -> u64 {
+    loop {
+        let r = c.request(id, "ping", json!({})).await;
+        id += 1;
+        if r.get("error").is_some() {
+            assert_eq!(r["error"]["message"], TOO_MANY, "{r}");
+            break;
+        }
+        assert!(id < 100, "the rate refused nothing");
+    }
+    for _ in 0..more {
+        let r = c.request(id, "ping", json!({})).await;
+        assert_eq!(r["error"]["message"], TOO_MANY, "{r}");
+        id += 1;
+    }
+    id
+}
+
+/// The `limit` lines of the log, as (repeated, if a count) in order, and
+/// whether the session's `closed` line is written.
+fn runs(f: &Fixture) -> (Vec<Option<u64>>, bool) {
+    let log = f.records();
+    let limits = log
+        .iter()
+        .filter(|r| r["event"] == "limit")
+        .map(|r| {
+            assert_eq!(r["limit"], "requests", "{r}");
+            r["repeated"].as_u64()
+        })
+        .collect();
+    (limits, log.iter().any(|r| r["event"] == "closed"))
+}
+
+/// Server #103, M1: a run's count is logged when a request is next
+/// admitted, while the session is still open, not only at its close. Two
+/// runs: the first ended by an admitted request a second later, the second
+/// by the close. Fails if the count is written only at the session's end.
+#[tokio::test]
+async fn a_run_s_count_is_logged_when_a_request_is_next_admitted() {
+    let f = fixture("runs", limits());
+    f.passes.set(&pass(1), Ok(ACCOUNT));
+    // `open` sends one ping, admitted.
+    let mut c = f.open(&pass(1)).await;
+    let id = refuse(&mut c, 2, 3).await;
+    assert_eq!(runs(&f), (vec![None], false), "{}", f.log());
+
+    // A second on, the rate admits again: the first run ends, and its count
+    // is in the log by the time the admitted request is answered.
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let r = c.request(id, "ping", json!({})).await;
+    assert_eq!(r["result"], json!({}), "{r}");
+    assert_eq!(runs(&f), (vec![None, Some(3)], false), "{}", f.log());
+    // The count comes before the admitted request's own line.
+    let log = f.records();
+    let count = log.iter().position(|r| r["repeated"] == 3).unwrap();
+    assert_eq!(log[count + 1]["event"], "request", "{log:?}");
+
+    // The second run, ended by the close.
+    refuse(&mut c, id + 1, 2).await;
+    assert_eq!(runs(&f), (vec![None, Some(3), None], false), "{}", f.log());
+    drop(c);
+    f.logged("closed").await;
+    assert_eq!(
+        runs(&f),
+        (vec![None, Some(3), None, Some(2)], true),
+        "{}",
+        f.log()
+    );
+}
+
+/// The `limit` and `ended` lines of the log, in order: a run's first
+/// refusal as `requests`, its count as the number, any other limit by its
+/// name, and `ended`.
+fn closing(f: &Fixture) -> Vec<Value> {
+    f.records()
+        .into_iter()
+        .filter_map(|r| match r["event"].as_str() {
+            Some("ended") => Some(json!("ended")),
+            Some("limit") if r.get("repeated").is_some() => Some(r["repeated"].clone()),
+            Some("limit") => Some(r["limit"].clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Server #103, M4: a session that closes with a run still counted logs
+/// the count before the line that says why it closed: a message past the
+/// size limit, or `ended` when its pass is no longer live.
+#[tokio::test]
+async fn a_run_s_count_comes_before_the_line_that_closes_the_session() {
+    let f = fixture("runsize", limits());
+    f.passes.set(&pass(1), Ok(ACCOUNT));
+    let mut c = f.open(&pass(1)).await;
+    let id = refuse(&mut c, 2, 2).await;
+    let big = json!({ "jsonrpc": "2.0", "id": id, "method": "ping", "params": { "x": "y".repeat(MAX_MESSAGE) } });
+    c.send(&big.to_string()).await;
+    let r: Value = serde_json::from_str(&c.line().await.unwrap()).unwrap();
+    assert_eq!(r["error"]["message"], TOO_LONG);
+    c.closed().await;
+    f.logged("closed").await;
+    assert_eq!(
+        closing(&f),
+        [json!("requests"), json!(2), json!("message-size")],
+        "{}",
+        f.log()
+    );
+
+    let mut l = limits();
+    l.recheck = Duration::from_millis(100);
+    let f = fixture("runended", l);
+    f.passes.set(&pass(1), Ok(ACCOUNT));
+    let mut c = f.open(&pass(1)).await;
+    refuse(&mut c, 2, 2).await;
+    f.passes.set(&pass(1), Err("expired"));
+    let r: Value = serde_json::from_str(&c.line().await.unwrap()).unwrap();
+    assert_eq!(r["error"]["message"], ENDED, "{r}");
+    c.closed().await;
+    f.logged("closed").await;
+    assert_eq!(
+        closing(&f),
+        [json!("requests"), json!(2), json!("ended")],
+        "{}",
+        f.log()
+    );
+}
+
 #[test]
 fn a_run_of_refusals_is_one_line_then_one_count() {
     let mut r = Refusals::default();
