@@ -1299,7 +1299,7 @@ async fn still_live(front: &Front, hash: &str, account: &str) -> bool {
 
 /// Serves an open session's requests, one at a time. Returns why it ended,
 /// for the log. A run of refusals by the rate still being counted when it
-/// ends, by any path, is logged here ([`Refusals`]).
+/// ends, by any path, is logged by then ([`Refusals`], [`end_run`]).
 #[allow(clippy::too_many_arguments)]
 async fn serve_session(
     n: u64,
@@ -1324,10 +1324,18 @@ async fn serve_session(
         &mut refusals,
     )
     .await;
+    end_run(front, n, &mut refusals);
+    why
+}
+
+/// Ends `refusals`' run, if any, logging its count if it has one. Called
+/// when a request is admitted, before any line a closing session writes
+/// (`ended`, a `message-size` limit), and at the session's end, so that a
+/// run's count comes before every line after the run (#103, M4).
+fn end_run(front: &Front, n: u64, refusals: &mut Refusals) {
     if let Some(run) = refusals.end() {
         front.record(n, "limit", run);
     }
-    why
 }
 
 /// [`serve_session`]'s loop.
@@ -1360,6 +1368,7 @@ async fn serve_requests(
             biased;
             () = stopping(stop) => return "stopping",
             () = &mut lapsed => {
+                end_run(front, n, refusals);
                 front.record(n, "ended", front.who(account));
                 let line = refusal_line(Value::Null, ENDED);
                 refuse_and_close(reader, write, line.as_bytes(), Some((front, world))).await;
@@ -1395,6 +1404,7 @@ async fn serve_requests(
             }
             // The session's own pass may have been the one found.
             if !still_live(front, &session.hash, account).await {
+                end_run(front, n, refusals);
                 front.record(n, "ended", front.who(account));
                 let line = refusal_line(id.unwrap_or(Value::Null), ENDED);
                 refuse_and_close(reader, write, line.as_bytes(), Some((front, world))).await;
@@ -1413,6 +1423,7 @@ async fn serve_requests(
         }
         // The limit is the message's, without its `\n`.
         if too_long {
+            end_run(front, n, refusals);
             front.record(n, "limit", json!({ "limit": "message-size" }));
             let line = refusal_line(Value::Null, TOO_LONG);
             refuse_and_close(reader, write, line.as_bytes(), Some((front, world))).await;
@@ -1447,9 +1458,7 @@ async fn serve_requests(
             }
             continue;
         }
-        if let Some(run) = refusals.end() {
-            front.record(n, "limit", run);
-        }
+        end_run(front, n, refusals);
         // RFD 0008 I4: expiry and revocation end sessions.
         if !still_live(front, &session.hash, account).await {
             front.record(n, "ended", front.who(account));

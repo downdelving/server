@@ -244,6 +244,11 @@ pub(crate) mod fault {
         PLAN.with(|p| p.set(Some((pass, fault))));
     }
 
+    /// Drops this thread's planned fault, if it has not struck.
+    pub fn clear() {
+        PLAN.with(|p| p.set(None));
+    }
+
     /// The fault for this append, if it is the one planned.
     pub(super) fn next() -> Option<Fault> {
         PLAN.with(|p| match p.get() {
@@ -578,8 +583,13 @@ mod tests {
     /// server #83, #110, #111). The disk fills before any byte of the
     /// run's first append: `open` fails, and the file is as it was, torn and
     /// still to be named, not ended by a lone newline that no `start`
-    /// names. The next start then ends and names it in one record. Fails if
-    /// `open` writes the newline on its own before the `start`.
+    /// names. The next start then ends and names it in one record: with the
+    /// disk planned to fill at that `open`'s second append, it still
+    /// succeeds and adds exactly the newline and one `start`, so it made one
+    /// append (the review of #112, m1; server #113). Fails if `open` writes
+    /// the newline on its own before the `start`, whether or not that write
+    /// goes through the fault hook: outside it, the first `open` leaves a
+    /// lone newline; through it, the second `open`'s second append fails.
     #[test]
     fn a_torn_line_is_ended_only_with_the_start_that_names_it() {
         let dir = std::env::temp_dir().join(format!("dd-uselog-torn-{}", std::process::id()));
@@ -594,7 +604,10 @@ mod tests {
         assert!(UseLog::open(&dir, "full").is_err());
         assert_eq!(fs::read(&path).unwrap(), before, "a lone newline was left");
 
-        drop(UseLog::open(&dir, "next").unwrap());
+        fault::plan(1, fault::Fault::Full { bytes: 0 });
+        let next = UseLog::open(&dir, "next");
+        fault::clear();
+        drop(next.expect("the newline and the start were written in one append"));
         let after = fs::read(&path).unwrap();
         let (kept, added) = after.split_at(before.len());
         assert_eq!(kept, before);
