@@ -545,7 +545,7 @@ pub struct Looked {
 /// whole entry is no mark, and is refused as torn.
 ///
 /// The file is looked at, opened and its opened handle compared with what
-/// was looked at, as [`find`] does, so a link put in its place between the
+/// was looked at, as `find` does, so a link put in its place between the
 /// two is refused, and what is read is what was checked. No lock is taken:
 /// `serve` reads the ledger nowhere else when it is not configured, so
 /// nothing may rely on this check having been made under a lock.

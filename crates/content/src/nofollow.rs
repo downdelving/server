@@ -5,7 +5,7 @@
 //! The flags are passed through `OpenOptionsExt::custom_flags`, with their
 //! values for each supported target written out here (checked against `libc`
 //! 0.2.191). A target not listed does not build, rather than build without
-//! the guard; [`tests`] proves on every target the suite runs on that the
+//! the guard; `tests` proves on every target the suite runs on that the
 //! values do what they say.
 //!
 //! What these flags give:

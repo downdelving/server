@@ -105,7 +105,7 @@
 //! may `chat`, and its own `chat` on a channel is its asking to hear that
 //! channel: it hears it, and no other, until it detaches, is taken over, its
 //! lease lapses or it is otherwise unattached. Attaching again starts with no
-//! channel heard. A channel line is queued by [`queue::Scope::Channel`], and
+//! channel heard. A channel line is queued by `queue::Scope::Channel`, and
 //! dropped first (CH3). At most [`CHAT_PER_MINUTE`] per account (CH4).
 //!
 //! *Not here yet.* Zones (P33's return point) come with the code that makes
@@ -178,7 +178,7 @@ pub const NO_LABEL: &str = "This account has no name to chat under, so it may no
 /// says that unanswered, strict stands, so this is `false`. His answer of
 /// "opt-in" is carried out by one `server` pull request that quotes his
 /// word and sets this to `true`; nothing else changes. Tests turn it on
-/// through [`Limits::chat_while_playing`] alone, which no configuration
+/// through `Limits::chat_while_playing` alone, which no configuration
 /// reaches.
 pub const CHAT_WHILE_PLAYING: bool = false;
 

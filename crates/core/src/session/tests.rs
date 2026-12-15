@@ -127,3 +127,20 @@ fn a_lapsed_session_is_away_whatever_its_lease() {
     wl.accounts.get_mut(&other).unwrap().lapsed = true;
     assert!(wl.present(LOOKER).is_empty());
 }
+
+/// The lease runs out at its expiry, `renewed + lease`, not a tick later: a
+/// nanosecond before it the session is present, at it the session is away.
+/// That is the instant `expired` reads, so `settle` commits the lapse of
+/// exactly the sessions `present` leaves out, and `tell_place` and `hears`
+/// use the same bound (W9: the lease "is 10 minutes" from the last request;
+/// server #111). Fails if `present`'s `<` becomes `<=`, or the reverse.
+#[test]
+fn a_lease_runs_out_at_its_expiry() {
+    let (wl, ticks, other) = two_present();
+    ticks.advance(Duration::from_secs(1) - Duration::from_nanos(1));
+    assert!(!wl.expired(&wl.accounts[&other]));
+    assert_eq!(wl.present(LOOKER), ["Other"]);
+    ticks.advance(Duration::from_nanos(1));
+    assert!(wl.expired(&wl.accounts[&other]));
+    assert!(wl.present(LOOKER).is_empty());
+}

@@ -573,6 +573,43 @@ mod tests {
         assert!(fate(&open).starts_with("session 3 is refused and was never opened"));
     }
 
+    /// The newline that ends a torn last line is written in the same append
+    /// as the `start` that names it, never before it (the review of #79, M1;
+    /// server #83, #110, #111). The disk fills before any byte of the
+    /// run's first append: `open` fails, and the file is as it was, torn and
+    /// still to be named, not ended by a lone newline that no `start`
+    /// names. The next start then ends and names it in one record. Fails if
+    /// `open` writes the newline on its own before the `start`.
+    #[test]
+    fn a_torn_line_is_ended_only_with_the_start_that_names_it() {
+        let dir = std::env::temp_dir().join(format!("dd-uselog-torn-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let path = dir.join(USE_LOG);
+        let before = b"{\"event\":\"start\"}\n{\"event\":\"ca".to_vec();
+        fs::write(&path, &before).unwrap();
+
+        fault::plan(0, fault::Fault::Full { bytes: 0 });
+        assert!(UseLog::open(&dir, "full").is_err());
+        assert_eq!(fs::read(&path).unwrap(), before, "a lone newline was left");
+
+        drop(UseLog::open(&dir, "next").unwrap());
+        let after = fs::read(&path).unwrap();
+        let (kept, added) = after.split_at(before.len());
+        assert_eq!(kept, before);
+        let added = std::str::from_utf8(added).unwrap();
+        let line = added
+            .strip_prefix('\n')
+            .and_then(|l| l.strip_suffix('\n'))
+            .unwrap_or_else(|| panic!("not one ended record: {added:?}"));
+        assert!(!line.contains('\n'), "{added:?}");
+        let start: Value = serde_json::from_str(line).unwrap();
+        assert_eq!(start["event"], "start");
+        assert_eq!(start["after_torn_line"], true);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn timestamps() {
         let at = |s: u64, ms: u64| {
