@@ -1778,3 +1778,6 @@ pub(crate) fn reconcile_held(
     }
     (changes, notes)
 }
+
+#[cfg(test)]
+mod tests;
