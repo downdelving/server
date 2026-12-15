@@ -21,7 +21,9 @@
 //!   other than a whole record, and the next start must end it with a
 //!   newline before writing anything.
 //! - *A torn line is named* (c): a run's `start` says `after_torn_line`
-//!   exactly when the log ended in a torn line as the run began.
+//!   exactly when the log ended in a torn line as the run began, and the
+//!   newline that ends it is never on disk without that `start`, since the
+//!   two are one `write` (server #83).
 //! - *The server reopens* (d): every run after a kill reaches an open door,
 //!   and a last run after the loop serves a call and stops cleanly, with a
 //!   `stop` that names no unanswered call and no open session.
@@ -299,11 +301,9 @@ struct Stats {
     /// Kills that left an `outcome` not answered to the client.
     outcome_not_answered: u64,
     torn_written: u64,
-    /// Starts that named a torn line.
+    /// Starts that named a torn line, the last run's included, so that
+    /// `torn_written` is `torn_named` at the loop's end.
     torn_named: u64,
-    /// Kills that ended a torn line before the run's `start` was written,
-    /// so no `start` names it (see the report in `check`).
-    torn_ended_unnamed: u64,
 }
 
 /// What the parent knows between kills.
@@ -551,10 +551,9 @@ fn check(s: &Scratch, st: &mut State, sent: &[Sent], stats: &mut Stats) -> Resul
         }
         added = &added[1..];
         if added.is_empty() {
-            // Killed after the start ended the torn line and before its
-            // `start` record: the torn line stays, ended, and no `start`
-            // will name it. The line is still plainly not a record.
-            stats.torn_ended_unnamed += 1;
+            // (c): the newline is written with the `start` that names the
+            // torn line, in one `write`, which a kill cannot split.
+            return Err("a torn line was ended and no `start` names it".into());
         }
     }
     let keep = added.iter().rposition(|&b| b == b'\n').map_or(0, |p| p + 1);
@@ -728,13 +727,15 @@ fn tear(s: &Scratch, st: &mut State, r: &mut Rng) -> Result<bool, String> {
 }
 
 /// After the loop: a server starts, serves one call, and stops cleanly on
-/// SIGTERM, ending the log with a `stop` that lists nothing.
-fn last_run(s: &Scratch, st: &mut State) -> Result<(), String> {
+/// SIGTERM, ending the log with a `stop` that lists nothing. A torn line it
+/// names is counted in `stats`; nothing else of this run is, as it is not
+/// killed.
+fn last_run(s: &Scratch, st: &mut State, stats: &mut Stats) -> Result<(), String> {
     let mut server = Server {
         child: Server::spawn(s),
     };
     let mut r = Rng::new(0);
-    let mut stats = Stats::default();
+    let mut not_killed = Stats::default();
     let mut sent = Vec::new();
     // Arm::Answered with one call: drive stops after its reply.
     let conn = drive(
@@ -742,7 +743,7 @@ fn last_run(s: &Scratch, st: &mut State) -> Result<(), String> {
         &mut server.child,
         &mut r,
         st,
-        &mut stats,
+        &mut not_killed,
         Arm::Answered,
         1,
         &mut sent,
@@ -760,6 +761,11 @@ fn last_run(s: &Scratch, st: &mut State) -> Result<(), String> {
         return Err("use.log changed other than by appending".into());
     }
     let torn = st.log.last().is_some_and(|&b| b != b'\n');
+    // (b), (c): a torn last line is ended before anything is written, as
+    // `check` has it for every run in the loop.
+    if torn && log.get(st.log.len()) != Some(&b'\n') {
+        return Err("a record was written onto the end of a torn line".into());
+    }
     let text = String::from_utf8_lossy(&log[st.log.len()..]);
     let records: Vec<Value> = text
         .lines()
@@ -778,6 +784,9 @@ fn last_run(s: &Scratch, st: &mut State) -> Result<(), String> {
             "the log ended torn: {torn}; the last start says {}",
             records[0]
         ));
+    }
+    if torn {
+        stats.torn_named += 1;
     }
     let stop = &records[5];
     if stop.get("unanswered_calls").is_some() || stop.get("open_sessions").is_some() {
@@ -829,8 +838,19 @@ fn kill_loop_of(
         }
         stats.iterations += 1;
     }
-    let outcome =
-        outcome.and_then(|()| last_run(&s, &mut st).map_err(|w| format!("last run: {w}")));
+    let outcome = outcome
+        .and_then(|()| last_run(&s, &mut st, &mut stats).map_err(|w| format!("last run: {w}")));
+    // (c): every torn line written was named by the start after it.
+    let outcome = outcome.and_then(|()| {
+        if stats.torn_named == stats.torn_written {
+            Ok(())
+        } else {
+            Err(format!(
+                "{} torn lines were written and {} named",
+                stats.torn_written, stats.torn_named
+            ))
+        }
+    });
     if let Err(why) = outcome {
         // Kept for a look: the scratch directory removes itself on drop.
         let kept = base.join(format!("dd-uselog-crash-{seed:x}"));
