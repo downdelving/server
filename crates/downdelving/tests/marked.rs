@@ -44,6 +44,15 @@ const ACCOUNT_RECORD_B: &str = r#"{"kind":"account","account":"acct-bbcdefghijkl
 /// What plain `serve`'s refusal of a test instance's data says.
 const MARKED: &str = "plain `serve` never serves a test instance";
 
+/// What only its refusal of a ledger holding a whole mark says.
+const MARKED_WHOLE: &str = "its ledger is marked";
+
+/// What only its refusal of a ledger whose only line is torn where a mark
+/// would stand says: such a line may be a mark or an ordinary first entry,
+/// so it is not called marked (the review of #80; #82 M-d).
+const TORN_FIRST: &str =
+    "the ledger's only line is torn where a scratch test instance's mark would stand";
+
 /// A ledger whose entries hold `entries`, each the records' JSON as
 /// written, chained as `downdelving_store::ledger::checksum` chains them
 /// (SHA-256 of the previous sum, a newline and the entry without its sum),
@@ -177,6 +186,9 @@ fn a_marked_ledger_keeps_plain_serve_shut_without_the_ledger_configured() {
     fs::write(s.data().join("ledger"), marked_ledger()).unwrap();
     let log = stays_shut(&s, None, MARKED);
     assert!(log.contains("stays shut"), "{log}");
+    // A whole mark is called one, not a torn line (#82 M-d).
+    assert!(log.contains(MARKED_WHOLE), "{log}");
+    assert!(!log.contains(TORN_FIRST), "{log}");
     for value in ["inst-", "acct-", "project-sessions"] {
         assert!(!log.contains(value), "{log}");
     }
@@ -201,6 +213,28 @@ fn a_marked_ledger_with_no_final_newline_keeps_plain_serve_shut() {
         marked_ledger_unended()
     );
     assert_eq!(data_names(&s), ["ledger"]);
+}
+
+#[test]
+fn a_torn_first_line_is_not_called_a_marked_ledger() {
+    // #82 M-d: plain `serve` with no `[ledger]` refuses a ledger whose only
+    // line is torn where a mark would stand, and says so, in words of its
+    // own; not as a marked ledger, which it may not be. Torn right after
+    // the first `"kind":"`, and part way into `genesis`.
+    let whole = marked_ledger();
+    let at = whole.find(r#""kind":""#).unwrap() + r#""kind":""#.len();
+    for torn in [&whole[..at], &whole[..at + 3]] {
+        let s = Scratch::new("torn-first");
+        fs::write(s.data().join("ledger"), torn).unwrap();
+        let log = stays_shut(&s, None, MARKED);
+        assert!(log.contains(TORN_FIRST), "{log}");
+        assert!(!log.contains(MARKED_WHOLE), "{log}");
+        for value in ["inst-", "acct-", "project-sessions"] {
+            assert!(!log.contains(value), "{log}");
+        }
+        assert_eq!(fs::read_to_string(s.data().join("ledger")).unwrap(), torn);
+        assert_eq!(data_names(&s), ["ledger"]);
+    }
 }
 
 #[test]
