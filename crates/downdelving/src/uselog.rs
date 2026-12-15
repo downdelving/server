@@ -95,8 +95,13 @@
 //!
 //! The file must be a regular file; it is opened without following a link,
 //! created, or reset, to mode 0600, and only ever appended to. A last line
-//! left torn by an earlier run is ended with a newline before the first
-//! record of the next, so every record starts on its own line.
+//! left torn by an earlier run is ended with a newline, so every record
+//! starts on its own line. That newline and the run's `start`, which says
+//! `after_torn_line`, are one `write` and one sync, so a kill cannot leave
+//! the torn line ended but not named (the review of #79, M1; server #83).
+//! A power cut part way through that write, on storage that keeps part of
+//! an unsynced write, may still keep the newline alone, as it may keep part
+//! of any record; the torn line is then ended and no `start` names it.
 
 use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions};
@@ -129,6 +134,10 @@ struct LogFile {
     data: PathBuf,
     /// The file's size as this server's own appends leave it.
     len: u64,
+    /// The file ends in a torn line, to be ended by a newline written in
+    /// front of the next record, in the same `write` (see the module's
+    /// documentation).
+    torn: bool,
 }
 
 impl LogFile {
@@ -178,6 +187,13 @@ impl LogFile {
 impl Sink for LogFile {
     fn append(&mut self, line: &[u8]) -> io::Result<()> {
         self.verify()?;
+        let ended;
+        let line = if self.torn {
+            ended = [b"\n", line].concat();
+            &ended[..]
+        } else {
+            line
+        };
         #[cfg(test)]
         if let Some(fault) = fault::next() {
             return fault.strike(&mut self.file, line);
@@ -185,6 +201,7 @@ impl Sink for LogFile {
         self.file.write_all(line)?;
         self.file.sync_data()?;
         self.len += line.len() as u64;
+        self.torn = false;
         // The record must be on disk in the file the path names, before the
         // act it precedes.
         self.verify()
@@ -323,27 +340,23 @@ impl UseLog {
             sync_dir(data).map_err(|e| format!("cannot sync {}: {e}", data.display()))?;
         }
         // A last line left without its newline (a failed append, or a crash
-        // mid-write) is ended first, so the next record starts a line.
-        let mut len = m.len();
+        // mid-write) is ended by the `start` record's own write, so the next
+        // record starts a line and the `start` that names it cannot be lost
+        // apart from it.
+        let len = m.len();
         let mut torn = false;
         if len > 0 {
             let mut last = [0u8];
             file.read_exact_at(&mut last, len - 1)
                 .map_err(|e| format!("cannot read {shown}: {e}"))?;
-            if last[0] != b'\n' {
-                (&file)
-                    .write_all(b"\n")
-                    .and_then(|()| file.sync_data())
-                    .map_err(|e| format!("cannot write {shown}: {e}"))?;
-                len += 1;
-                torn = true;
-            }
+            torn = last[0] != b'\n';
         }
         let sink = LogFile {
             file,
             path: path.clone(),
             data: data.to_path_buf(),
             len,
+            torn,
         };
         let log = UseLog::with_sink(Box::new(sink), run);
         let mut start = json!({ "event": "start", "pid": std::process::id() });

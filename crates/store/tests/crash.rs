@@ -775,10 +775,12 @@ fn run(dirs: &Dirs, seed: u64, plan: Plan<'_>) -> Result<Stats, String> {
 /// acknowledged, this checks the refusal and that it changed nothing, then
 /// mends it as that person would: entry 0 was never answered, so both copies
 /// are emptied, a faithful roll back. Returns whether it mended. With entry
-/// 0 acknowledged the state is a real failure, which `check_files` reports.
+/// 0 acknowledged, or found by a driver, which needs it whole in both
+/// copies, the state is a real failure, a synced line lost, which
+/// `check_files` reports (#82 M-b).
 fn entry0_refused(dirs: &Dirs, acked: &Acked) -> Result<bool, String> {
     let p = paths(dirs);
-    if acked.ledger != 0 || !p.primary.exists() || !p.second.exists() {
+    if acked.ledger != 0 || acked.known_ledger != 0 || !p.primary.exists() || !p.second.exists() {
         return Ok(false);
     }
     let texts = [read_or_empty(&p.primary)?, read_or_empty(&p.second)?];
@@ -822,8 +824,10 @@ fn entry0_refused(dirs: &Dirs, acked: &Acked) -> Result<bool, String> {
 /// and the second copy is torn at entry `k` only when the data directory's
 /// copy holds `k + 1`. A copy that already ends torn is left alone. An
 /// entry 0 torn right after its first `"kind":"` may be a test instance's
-/// mark and is never cut (RFD 0023 J1), so such a cut is moved back one
-/// byte. Returns whether it wrote one.
+/// mark and is never cut (RFD 0023 J1), so that one cut is moved back one
+/// byte; a cut right after any later `"kind":"` in entry 0 is cut like any
+/// other, and is kept, so that it is covered (#82 M-c). Returns whether it
+/// wrote one.
 fn tear(dirs: &Dirs, model: &mut Model, r: &mut Rng) -> Result<bool, String> {
     let p = paths(dirs);
     if !p.primary.exists() || !p.second.exists() {
@@ -844,7 +848,7 @@ fn tear(dirs: &Dirs, model: &mut Model, r: &mut Rng) -> Result<bool, String> {
     };
     let next = model.lines(k + 1)[k].clone();
     let mut cut = 1 + r.below(next.len() as u64 - 1) as usize;
-    if k == 0 && next.as_bytes()[..cut].ends_with(br#""kind":""#) {
+    if k == 0 && Some(cut) == first_kind_value(&next) {
         cut -= 1;
     }
     let mut f = fs::OpenOptions::new()
@@ -855,6 +859,14 @@ fn tear(dirs: &Dirs, model: &mut Model, r: &mut Rng) -> Result<bool, String> {
         .and_then(|()| f.sync_all())
         .map_err(|e| format!("cannot tear {}: {e}", path.display()))?;
     Ok(true)
+}
+
+/// Where the value of `line`'s first `"kind"` key starts: the byte after its
+/// first `"kind":"`. The ledger's lines start with `seq`, `time` and
+/// `records`, which hold no string before the first record's kind.
+fn first_kind_value(line: &str) -> Option<usize> {
+    const KEY: &str = r#""kind":""#;
+    line.find(KEY).map(|at| at + KEY.len())
 }
 
 fn read_or_empty(path: &Path) -> Result<Vec<u8>, String> {
