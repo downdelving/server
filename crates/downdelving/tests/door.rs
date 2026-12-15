@@ -126,7 +126,7 @@ fn doors_prints_what_the_door_serves() {
         .collect();
     assert_eq!(
         front,
-        ["attach", "detach", "go", "look", "say", "wait"],
+        ["attach", "chat", "detach", "go", "look", "say", "wait"],
         "{text}"
     );
     // RFD 0027 S1, S7.1: `say`'s one argument, `text`, required, is printed
@@ -142,6 +142,28 @@ fn doors_prints_what_the_door_serves() {
     assert_eq!(args[0]["name"].as_str(), Some("text"), "{text}");
     assert_eq!(args[0]["type"].as_str(), Some("text"), "{text}");
     assert!(args[0].get("required").is_none(), "{text}");
+    // RFD 0032 CH1, CH6: `chat`'s `channel` is printed as `one-of`, with
+    // CH1's three values, and its `text` as `text`, both required.
+    let chat = doors[1]["tool"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"].as_str() == Some("chat"))
+        .unwrap();
+    let args = chat["arguments"].as_array().unwrap();
+    assert_eq!(args.len(), 2, "{text}");
+    assert_eq!(args[0]["name"].as_str(), Some("channel"), "{text}");
+    assert_eq!(args[0]["type"].as_str(), Some("one-of"), "{text}");
+    let values: Vec<&str> = args[0]["values"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert_eq!(values, ["newbie", "ooc", "outside"], "{text}");
+    assert_eq!(args[1]["name"].as_str(), Some("text"), "{text}");
+    assert_eq!(args[1]["type"].as_str(), Some("text"), "{text}");
+    assert!(args.iter().all(|a| a.get("required").is_none()), "{text}");
     let door = doors[0].as_table().unwrap();
     assert_eq!(door["id"].as_str(), Some("milestone-socket-door"));
     assert_eq!(door["transport"].as_str(), Some("unix-socket"));

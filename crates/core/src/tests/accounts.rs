@@ -640,6 +640,7 @@ async fn an_opening_is_told_its_terms_its_state_and_the_commands() {
             pass: "1".into(),
             in_force: "2".into(),
         }),
+        label: None,
     };
     let Opening::Opened(s) = w.open_for_with("acct-a", older).await.unwrap() else {
         panic!("not opened");
@@ -658,7 +659,7 @@ async fn an_opening_is_told_its_terms_its_state_and_the_commands() {
     );
     assert!(
         shown.ends_with(
-            "server out: The commands are look, go, attach, detach, say, wait and quit.\n"
+            "server out: The commands are look, go, attach, detach, say, chat, wait and\n.. quit.\n"
         ),
         "{shown}"
     );
@@ -694,6 +695,7 @@ async fn an_opening_is_told_its_terms_its_state_and_the_commands() {
             pass: "2".into(),
             in_force: "2".into(),
         }),
+        label: None,
     };
     let Opening::Opened(t) = w.open_for_with("acct-b", same).await.unwrap() else {
         panic!("not opened");
@@ -787,6 +789,7 @@ async fn a_found_pass_is_told_at_the_accounts_next_opening() {
     assert!(kept.positions.is_empty() && kept.holds.is_empty());
 }
 
+mod chat;
 mod check;
 mod look;
 mod say;

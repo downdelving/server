@@ -1110,12 +1110,19 @@ pub async fn serve_connection(
     let mut reader = BufReader::new(read);
 
     // W7 step 3, and what step 4 needs of the door: the pass's terms
-    // version against the one in force (RFD 0008 I10).
+    // version against the one in force (RFD 0008 I10); and the account's
+    // label from the gate set, the name `chat` speaks under (RFD 0032 CH1;
+    // RFD 0025 Z17). An account with none is refused `chat` by the loop.
     let at_opening = AtOpening {
         terms: Some(Terms {
             pass: proved.proved.terms.clone(),
             in_force: front.terms.clone(),
         }),
+        label: front
+            .project_only
+            .as_ref()
+            .and_then(|g| g.get(&proved.proved.account))
+            .cloned(),
     };
     let session = match world
         .open_for_with(&proved.proved.account, at_opening)
@@ -1822,8 +1829,9 @@ pub fn tool_result(outcome: &str, events: &[Event]) -> Value {
 }
 
 /// One event as fields (W13: "In a result, voice, tag and `quoted` are
-/// fields, which no text can set"; W15): kind, tag, voice, a character's
-/// name, and the text's parts, each stripped as the renderer strips it.
+/// fields, which no text can set"; W15): kind, tag, voice, a character's or
+/// an account's name, a channel line's channel (RFD 0032 CH3), and the
+/// text's parts, each stripped as the renderer strips it.
 /// Nothing the rendered text does not say: no identifier, count or time.
 fn event_fields(event: &Event) -> Value {
     let parts: Vec<Value> = event
@@ -1837,8 +1845,13 @@ fn event_fields(event: &Event) -> Value {
         "voice": event.voice.name(),
         "parts": parts,
     });
-    if let Voice::Character { name } = &event.voice {
-        fields["name"] = json!(name.as_str());
+    match &event.voice {
+        Voice::Character { name } => fields["name"] = json!(name.as_str()),
+        Voice::Account { name, channel } => {
+            fields["name"] = json!(name.as_str());
+            fields["channel"] = json!(channel);
+        }
+        _ => {}
     }
     fields
 }

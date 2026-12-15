@@ -526,6 +526,7 @@ fn start_with(
         policy,
         said: BTreeMap::new(),
         moved: BTreeMap::new(),
+        chatted: BTreeMap::new(),
     };
     let (mut changes, mut notes) = reconcile(&wl.world, &wl.live);
     let (held, held_notes) = session::reconcile_held(&wl.world, &wl.live.positions, &wl.live.holds);
@@ -614,6 +615,9 @@ struct WorldLoop {
     /// `attach` that was not a takeover, in the last
     /// [`session::SAY_WINDOW`] (`server` #98), oldest first.
     moved: BTreeMap<String, std::collections::VecDeque<Duration>>,
+    /// For each account, the ticks of its `chat`s heard in the last minute,
+    /// oldest first (RFD 0032 CH4). Times only: never the text or channel.
+    chatted: BTreeMap<String, std::collections::VecDeque<Duration>>,
 }
 
 impl WorldLoop {

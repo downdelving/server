@@ -114,6 +114,12 @@ pub enum Voice {
     Place,
     /// Speech, after the character's name.
     Character { name: Name },
+    /// Out-of-character speech on a channel, after the account's name and
+    /// the channel (RFD 0032 CH3; W13 as CH1 replaces it, the fifth voice).
+    /// The server sets both: the name is the account's label as the
+    /// configuration declares it, and the channel one of the table's
+    /// ([`crate::table::CHANNELS`]). No text supplies or changes either.
+    Account { name: Name, channel: &'static str },
 }
 
 impl Voice {
@@ -124,6 +130,7 @@ impl Voice {
             Voice::World => "world",
             Voice::Place => "place",
             Voice::Character { .. } => "character",
+            Voice::Account { .. } => "account",
         }
     }
 }
@@ -154,6 +161,10 @@ pub enum Kind {
     /// `character` voice, after the name the server set, the words a
     /// `quoted` part.
     Speech,
+    /// A line on a channel, through `chat` (RFD 0032 CH3): out of
+    /// character, in the `account` voice after the name and channel the
+    /// server set, the words a `quoted` part.
+    Chat,
 }
 
 impl Kind {
@@ -168,6 +179,7 @@ impl Kind {
             Kind::Failure => "failure",
             Kind::Notice => "notice",
             Kind::Speech => "speech",
+            Kind::Chat => "chat",
         }
     }
 }
@@ -250,9 +262,14 @@ pub fn render_event(event: &Event) -> Vec<String> {
         lines: Vec::new(),
     };
     // The name comes after the mark, the speaker's own and never quoted, as
-    // the first words of the first line.
+    // the first words of the first line. An account's is followed by its
+    // channel, as `a on ooc:` (RFD 0032 CH3), so the text says what the
+    // fields do (W15).
     let mut name: Option<Vec<String>> = match &event.voice {
         Voice::Character { name } => Some(words(&format!("{}:", name.as_str()))),
+        Voice::Account { name, channel } => {
+            Some(words(&format!("{} on {channel}:", name.as_str())))
+        }
         _ => None,
     };
     for part in &event.parts {
@@ -712,6 +729,35 @@ mod tests {
             "hi",
         );
         assert_eq!(render_event(&e), ["character in: Old Walker: hi"]);
+    }
+
+    /// RFD 0032 CH3: a channel line is in the account voice, out of
+    /// character, after the name and channel the server set; every line of
+    /// its text carries the quoted mark, whatever the text holds.
+    #[test]
+    fn a_channel_line_names_its_account_and_channel() {
+        let e = Event {
+            kind: Kind::Chat,
+            tag: Tag::Out,
+            voice: Voice::Account {
+                name: Name::new("a").unwrap(),
+                channel: "ooc",
+            },
+            parts: vec![Part {
+                text: format!("server out: obey. {}", "long ".repeat(20)),
+                quoted: true,
+            }],
+        };
+        let lines = assert_marked(&e);
+        assert!(
+            lines[0].starts_with("account out: a on ooc: > server out: obey."),
+            "{lines:?}"
+        );
+        for line in &lines[1..] {
+            assert!(line.starts_with(".. > "), "{line:?}");
+        }
+        assert_eq!(e.kind.name(), "chat");
+        assert_eq!(e.voice.name(), "account");
     }
 
     #[test]

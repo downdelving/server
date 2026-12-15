@@ -53,8 +53,10 @@ const REFUSED: &str = "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-320
 
 /// Y4's whole base set, as a deployment's policy would state it.
 const POLICY: &str = "commands play look go attach detach say wait
+commands talk chat
 base play character own
 base play character free
+base talk account own
 base release personal-character own
 base keep draft own
 ";
@@ -331,7 +333,10 @@ fn a_project_pass_opens_a_session_and_a_pass_in_the_clear_is_revoked() {
         .iter()
         .map(|t| t["name"].as_str().unwrap())
         .collect();
-    assert_eq!(names, ["look", "go", "attach", "detach", "say", "wait"]);
+    assert_eq!(
+        names,
+        ["look", "go", "attach", "detach", "say", "chat", "wait"]
+    );
 
     // W7 step 4 with the first call; then play, W17's state first.
     let (told, outcome) = door.play(3, "wait", json!({"timeout": 0}));
@@ -340,7 +345,9 @@ fn a_project_pass_opens_a_session_and_a_pass_in_the_clear_is_revoked() {
         told.contains("server out: This session is unattached"),
         "{told}"
     );
-    assert!(told.contains("The commands are look, go, attach, detach, say, wait and quit."));
+    assert!(
+        told.contains("The commands are look, go, attach, detach, say, chat, wait and\n.. quit.")
+    );
     let (text, outcome) = door.play(4, "look", json!({}));
     assert_eq!(outcome, "refused");
     assert!(text.contains("unattached"), "{text}");
@@ -572,6 +579,113 @@ fn say_is_heard_by_those_present_and_kept_by_the_server_nowhere() {
     }
 }
 
+// --- RFD 0032: `chat`, through the real binary (CH6 step 1) ---------------------
+
+/// RFD 0032 CH1, CH3, W18, W21, CH6: two project accounts, neither playing,
+/// hear each other on a channel through the door, each under the label the
+/// configuration declares; after the run, the sentinel they said is in no
+/// file of the data directory (the store, the ledger, the door's log, the
+/// use log, the pass file), in neither copy of the ledger, and not in what
+/// the server wrote to standard error; and the door's log names each `chat`
+/// by its command and outcome.
+#[test]
+fn chat_is_heard_by_the_unattached_and_kept_by_the_server_nowhere() {
+    let Some(second) = second_device("chat") else {
+        return;
+    };
+    let s = Scratch::new("front-chat");
+    let path = config_on(&s, &second);
+    declare(&s, &[("a", &pass(1)), ("b", &pass(2))]);
+    let mut server = start_front(&s, &path);
+
+    let mut a = Door::connect(&s);
+    a.send(&pass(1));
+    let mut b = Door::connect(&s);
+    b.send(&pass(2));
+    for d in [&mut a, &mut b] {
+        assert_eq!(d.play(1, "wait", json!({"timeout": 0})).1, "done");
+    }
+
+    let (said, outcome) = a.play(
+        2,
+        "chat",
+        json!({"channel": "ooc", "text": format!("hello {SENTINEL}")}),
+    );
+    assert_eq!(outcome, "done", "{said}");
+    assert!(
+        said.contains(&format!("account out: a on ooc: > hello {SENTINEL}")),
+        "{said}"
+    );
+    let heard = b.call(3, "wait", json!({"timeout": 5}));
+    let events = heard["result"]["structuredContent"]["events"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{heard}"));
+    assert_eq!(events.len(), 1, "{heard}");
+    assert_eq!(events[0]["kind"], "chat");
+    assert_eq!(events[0]["voice"], "account");
+    assert_eq!(events[0]["name"], "a");
+    assert_eq!(events[0]["channel"], "ooc");
+    assert_eq!(events[0]["parts"][0]["quoted"], true);
+    let (said, outcome) = b.play(
+        4,
+        "chat",
+        json!({"channel": "outside", "text": format!("and {SENTINEL} back")}),
+    );
+    assert_eq!(outcome, "done", "{said}");
+    let (heard, _) = a.play(5, "wait", json!({"timeout": 5}));
+    assert!(
+        heard.contains(&format!("account out: b on outside: > and {SENTINEL} back")),
+        "{heard}"
+    );
+    // Refused text is kept nowhere either; and an attached session is
+    // refused under strict.
+    let (refused, outcome) = a.play(
+        6,
+        "chat",
+        json!({"channel": "ooc", "text": format!("{SENTINEL} caf\u{e9}")}),
+    );
+    assert_eq!(outcome, "refused", "{refused}");
+    assert!(!refused.contains(SENTINEL), "{refused}");
+    assert_eq!(
+        b.play(7, "attach", json!({"character": "characters/walker"}))
+            .1,
+        "done"
+    );
+    let (refused, outcome) = b.play(8, "chat", json!({"channel": "ooc", "text": SENTINEL}));
+    assert_eq!(outcome, "refused", "{refused}");
+    assert!(refused.contains("This session is attached to"), "{refused}");
+    drop((a, b));
+
+    server.signal("TERM");
+    assert!(server.wait_exit());
+
+    let log = fs::read_to_string(s.data().join("door.log")).unwrap();
+    let chats: Vec<Value> = log
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .filter(|r| r["command"] == "chat")
+        .collect();
+    let outcomes: Vec<&str> = chats
+        .iter()
+        .map(|r| r["outcome"].as_str().unwrap())
+        .collect();
+    assert_eq!(outcomes, ["done", "done", "refused", "refused"], "{log}");
+    let wide: Vec<u8> = SENTINEL.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let mut files = every_file(&s.data());
+    files.extend(every_file(&second.0));
+    assert!(files.iter().any(|(p, _)| p.ends_with("door.log")));
+    files.push((s.root.join("server.log"), s.server_log().into_bytes()));
+    for (path, bytes) in files {
+        for needle in [SENTINEL.as_bytes(), &wide[..]] {
+            assert!(
+                !bytes.windows(needle.len()).any(|w| w == needle),
+                "the sentinel in {}",
+                path.display()
+            );
+        }
+    }
+}
+
 // --- connect --pass-file, end to end (W5; RFD 0008 I6, step 6) -------------------
 
 /// A second fake DID, for a second account.
@@ -695,7 +809,10 @@ fn connect_with_a_pass_file_plays_through_the_front_door() {
         .iter()
         .map(|t| t["name"].as_str().unwrap())
         .collect();
-    assert_eq!(names, ["look", "go", "attach", "detach", "say", "wait"]);
+    assert_eq!(
+        names,
+        ["look", "go", "attach", "detach", "say", "chat", "wait"]
+    );
 
     // W7 step 4, with the first call; then W17's state.
     let (told, outcome) = play(&mut c, "wait", json!({"timeout": 0}));

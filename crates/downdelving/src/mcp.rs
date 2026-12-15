@@ -468,6 +468,12 @@ fn table_schema(arg: &table::Arg) -> Value {
             "minLength": 1,
             "description": arg.description,
         }),
+        // RFD 0032 CH1: one of the stated words, whole.
+        table::ArgType::OneOf { values } => json!({
+            "type": "string",
+            "enum": values,
+            "description": arg.description,
+        }),
     }
 }
 
@@ -540,6 +546,7 @@ pub fn parse_table_call(params: &Value) -> Result<(&'static Row, TableCall), Tab
     let mut identifier = None;
     let mut seconds = None;
     let mut text = None;
+    let mut choice = None;
     for a in row.arguments {
         let given = args.get(a.name).filter(|v| !(v.is_null() && !a.required));
         let Some(v) = given else {
@@ -564,6 +571,10 @@ pub fn parse_table_call(params: &Value) -> Result<(&'static Row, TableCall), Tab
                 .as_str()
                 .and_then(|s| a.ty.text(s))
                 .map(|t| text = Some(t)),
+            table::ArgType::OneOf { .. } => v
+                .as_str()
+                .and_then(|s| a.ty.one_of(s))
+                .map(|c| choice = Some(c)),
         };
         if taken.is_none() {
             // The value is not repeated (W21; W12: it may hold anything).
@@ -585,6 +596,10 @@ pub fn parse_table_call(params: &Value) -> Result<(&'static Row, TableCall), Tab
         }),
         "detach" => TableCall::Request(Request::Detach),
         "say" => TableCall::Request(Request::Say {
+            text: text.unwrap_or_default(),
+        }),
+        "chat" => TableCall::Request(Request::Chat {
+            channel: choice.unwrap_or_default().to_string(),
             text: text.unwrap_or_default(),
         }),
         "wait" => TableCall::Wait(seconds),
@@ -830,6 +845,39 @@ mod tests {
                 panic!("{bad} was not refused");
             };
             assert_eq!(row.name, "say");
+            assert!(!why.contains(sentinel), "{why}");
+        }
+        // RFD 0032 CH1, CH2: `chat`'s channel whole and as written, its text
+        // folded; anything else refused, with no word of it repeated.
+        assert_eq!(
+            call(json!({"name": "chat", "arguments": {"channel": "outside", "text": " a  b "}})),
+            Ok((
+                "chat",
+                TableCall::Request(Request::Chat {
+                    channel: "outside".into(),
+                    text: "a b".into()
+                })
+            ))
+        );
+        for bad in [
+            json!({"name": "chat"}),
+            json!({"name": "chat", "arguments": {"text": "hi"}}),
+            json!({"name": "chat", "arguments": {"channel": "ooc"}}),
+            json!({"name": "chat", "arguments": {"channel": null, "text": "hi"}}),
+            json!({"name": "chat", "arguments": {"channel": "ic", "text": "hi"}}),
+            json!({"name": "chat", "arguments": {"channel": "Ooc", "text": "hi"}}),
+            json!({"name": "chat", "arguments": {"channel": " ooc", "text": "hi"}}),
+            json!({"name": "chat", "arguments": {"channel": sentinel, "text": "hi"}}),
+            json!({"name": "chat", "arguments": {"channel": ["ooc"], "text": "hi"}}),
+            json!({"name": "chat", "arguments": {"channel": "ooc", "text": ""}}),
+            json!({"name": "chat", "arguments": {"channel": "ooc", "text": "x".repeat(501)}}),
+            json!({"name": "chat", "arguments": {"channel": "ooc", "text": format!("{sentinel} caf\u{e9}")}}),
+            json!({"name": "chat", "arguments": {"channel": "ooc", "text": "hi", "to": "b"}}),
+        ] {
+            let Err(TableCallError::BadArguments(row, why)) = call_row(&bad) else {
+                panic!("{bad} was not refused");
+            };
+            assert_eq!(row.name, "chat");
             assert!(!why.contains(sentinel), "{why}");
         }
         // `quit` is no tool (W15): closing the connection is quit.

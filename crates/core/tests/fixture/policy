@@ -5,7 +5,12 @@
 # the act RFD 0012 W11 lists it under. `quit`, and `wait` while unattached,
 # are not commands (W10) and pass no check.
 commands play look go attach detach say wait
+# RFD 0032 CH1: `chat`, under `talk` (RFD 0009 Y4 as CH1 replaces it).
+commands talk chat
 
 # The base set (RFD 0009 Y4): its two lines for `play`.
 base play character own
 base play character free
+
+# RFD 0032 CH1: the base set's line for `talk`, on the account itself.
+base talk account own
