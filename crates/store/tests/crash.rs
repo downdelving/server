@@ -776,8 +776,15 @@ fn run(dirs: &Dirs, seed: u64, plan: Plan<'_>) -> Result<Stats, String> {
 /// mends it as that person would: entry 0 was never answered, so both copies
 /// are emptied, a faithful roll back. Returns whether it mended. With entry
 /// 0 acknowledged, or found by a driver, which needs it whole in both
-/// copies, the state is a real failure, a synced line lost, which
-/// `check_files` reports (#82 M-b).
+/// copies, the state is a real failure, a synced line lost, and it is left
+/// to fail the run (#82 M-b). Acknowledged, `check_files` reports it, an
+/// acknowledged entry missing from the second copy. Found but not
+/// acknowledged, `check_files` passes it (the copies hold 1 and 0, within
+/// one entry past what the driver knew of); `check_recovered` then fails
+/// the run, as `ledger::open` refuses it (A6), and so does any later driver
+/// that reaches the ledger's opening, which then ends by itself and not by
+/// the kill, whichever comes first; the loop's last iteration always runs
+/// `check_recovered` (server #110 m4, #111).
 fn entry0_refused(dirs: &Dirs, acked: &Acked) -> Result<bool, String> {
     let p = paths(dirs);
     if acked.ledger != 0 || acked.known_ledger != 0 || !p.primary.exists() || !p.second.exists() {

@@ -66,7 +66,7 @@ pub struct Report {
 /// followed nor opened, so nothing outside the tree is ever read or quoted, and
 /// nothing can block the loader. Only the root itself, which the operator
 /// names, may be a link; it is resolved once, at the start. A file larger
-/// than [`MAX_FILE_BYTES`] is an error.
+/// than `MAX_FILE_BYTES` is an error.
 ///
 /// This holds while the tree changes under the load (issue 2), as follows.
 /// Each file is opened with `O_NOFOLLOW` and `O_NONBLOCK`

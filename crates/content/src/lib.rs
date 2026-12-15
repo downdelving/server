@@ -10,7 +10,7 @@
 //! characters/<slug>.md               a played character
 //! ```
 //!
-//! The fields of each file are documented in [`format`]. An entity's
+//! The fields of each file are documented in [`format`](mod@format). An entity's
 //! identifier is its path without `.md` (P6): `areas/test/places/first`,
 //! `characters/walker`, and `areas/test` for an area.
 //!

@@ -17,7 +17,7 @@
 //!
 //! *Channel lines* (RFD 0032 CH3; W16 as it replaces it): "nearby" also
 //! covers each channel the session hears. They come by a scope of their own,
-//! [`Scope::Channel`], so that chat can push out only chat.
+//! `Scope::Channel`, so that chat can push out only chat.
 //!
 //! *Numbering.* "Events are numbered within the session only" (W16). Each
 //! queue is the session's own, its order is the order the loop committed in,
