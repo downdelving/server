@@ -72,23 +72,7 @@ impl Store for SharedStore {
         if self.fail.load(Ordering::SeqCst) {
             return Err(StoreError("refused".to_string()));
         }
-        let mut s = self.state.lock().unwrap();
-        s.clock = change.clock;
-        for (c, p) in &change.positions {
-            s.positions.insert(c.clone(), p.clone());
-        }
-        for (c, h) in &change.holds {
-            match h {
-                Some(h) => s.holds.insert(c.clone(), h.clone()),
-                None => s.holds.remove(c),
-            };
-        }
-        for (a, g) in &change.found {
-            match g {
-                Some(g) => s.found.insert(a.clone(), *g),
-                None => s.found.remove(a),
-            };
-        }
+        self.state.lock().unwrap().apply(change);
         self.log.lock().unwrap().push(change.clone());
         Ok(())
     }

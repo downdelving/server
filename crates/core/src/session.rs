@@ -108,6 +108,12 @@
 //! channel heard. A channel line is queued by `queue::Scope::Channel`, and
 //! dropped first (CH3). At most [`CHAT_PER_MINUTE`] per account (CH4).
 //!
+//! *Boards* (RFD 0036 BD1 to BD8). `board`, `read`, `post`, `comment`,
+//! `vote` and `withdraw` are out of character, under `talk` on the account
+//! itself, and refused to an attached session for its state (W17, strict).
+//! Their built-in parts are [`crate::boards`]'s; their record is the
+//! store's ([`downdelving_store::boards`]), the one speech the server keeps.
+//!
 //! *Not here yet.* Zones (P33's return point) come with the code that makes
 //! them. The milestone's sessions have
 //! no queue, and its played character's moves are told to nobody: the two
@@ -220,6 +226,12 @@ pub(crate) struct Limits {
     pub chat_per_minute: usize,
     /// RFD 0032 O-a's opt-in: [`CHAT_WHILE_PLAYING`], or on in a test.
     pub chat_while_playing: bool,
+    /// The boards' switch (RFD 0036 BD8): off unless the configuration
+    /// read at start turns it on.
+    pub boards: bool,
+    /// The boards' limits and notice (BD4, BD7): [`crate::boards`]'s
+    /// constants, and smaller ones, or another notice, in tests.
+    pub board: crate::boards::BoardLimits,
 }
 
 impl Default for Limits {
@@ -233,6 +245,8 @@ impl Default for Limits {
             moves_per_minute: MOVES_PER_MINUTE,
             chat_per_minute: CHAT_PER_MINUTE,
             chat_while_playing: CHAT_WHILE_PLAYING,
+            boards: false,
+            board: crate::boards::BoardLimits::default(),
         }
     }
 }
@@ -264,6 +278,38 @@ pub enum Request {
         channel: String,
         text: String,
     },
+    /// List up to 20 posts on `board` (RFD 0036 BD1, BD3): `order` `new`
+    /// or `top`, and `before` a number, all held to the table by a door.
+    Board {
+        board: String,
+        order: Option<String>,
+        before: Option<u64>,
+    },
+    /// Show item `item` (BD1).
+    Read {
+        item: u64,
+    },
+    /// Add a post (BD1, BD2): text as the table folds it, which a door has
+    /// already held to BD2. The loop keeps it only as BD5 says.
+    Post {
+        board: String,
+        title: String,
+        text: String,
+        report: Option<String>,
+    },
+    /// Add a comment to post `post` (BD1, BD2).
+    Comment {
+        post: u64,
+        text: String,
+    },
+    /// One up-vote for post `post` (BD3).
+    Vote {
+        post: u64,
+    },
+    /// Withdraw item `item`, the account's own (RFD 0035 BF5).
+    Withdraw {
+        item: u64,
+    },
     /// Take up to 20 queued events without sleeping (W16), after one
     /// renewal of the lease. `timeout` is the wait's, in whole seconds, held
     /// to the table's limits; only [`WorldHandle::wait`](crate::WorldHandle::wait)
@@ -283,6 +329,12 @@ impl Request {
             Request::Detach => "detach",
             Request::Say { .. } => "say",
             Request::Chat { .. } => "chat",
+            Request::Board { .. } => "board",
+            Request::Read { .. } => "read",
+            Request::Post { .. } => "post",
+            Request::Comment { .. } => "comment",
+            Request::Vote { .. } => "vote",
+            Request::Withdraw { .. } => "withdraw",
             Request::Wait { .. } => "wait",
         };
         table::find(name).expect("every request is a row of the table")
@@ -298,7 +350,8 @@ enum Subject {
     /// built-in part lists, or refuses, from there.
     Any,
     /// The account itself: `chat`'s target (RFD 0032; 0009 Y4 as CH1
-    /// replaces it), which is always its own.
+    /// replaces it), and the board tools' (RFD 0036 BD1), which is always
+    /// its own.
     Account,
 }
 
@@ -327,8 +380,9 @@ pub struct AtOpening {
     /// force (RFD 0008 I9, I10; RFD 0019 M13), if the door read both.
     pub terms: Option<Terms>,
     /// The account's label as the server's configuration declares it (RFD
-    /// 0025 Z17: `a`, `b`), the name `chat` speaks under (RFD 0032 CH1).
-    /// `None` for an account with none, which `chat` refuses.
+    /// 0025 Z17: `a`, `b`), the name `chat` speaks under (RFD 0032 CH1)
+    /// and board items are shown under (RFD 0036 BD1). `None` for an
+    /// account with none, which `chat` and the boards refuse.
     pub label: Option<String>,
 }
 
@@ -383,12 +437,16 @@ pub(crate) struct AccountSession {
     found: Option<FoundShown>,
     /// The name `chat` speaks under (RFD 0032 CH1), from the label the door
     /// gave at opening, if it had one.
-    label: Option<Name>,
+    pub(crate) label: Option<Name>,
     /// The channels it has asked to hear while attached, by its own `chat`
     /// on each, under O-a's opt-in (RFD 0032 CH1). Empty whenever it is
     /// unattached or lapsed: emptied as it detaches, is taken over, lapses
     /// or is otherwise unattached, so attaching again starts with none.
     channels: BTreeSet<&'static str>,
+    /// The version of the board notice this session has been shown, if
+    /// any (RFD 0036 BD4: "Which sessions have seen it is kept in
+    /// memory").
+    pub(crate) board_notice: Option<u32>,
 }
 
 /// A found-pass notice queued for a session: the generation it showed
@@ -529,6 +587,7 @@ impl WorldLoop {
             found,
             label: at_opening.label.as_deref().and_then(Name::new),
             channels: BTreeSet::new(),
+            board_notice: None,
         };
         self.accounts.insert(id, session);
         Opening::Opened(id)
@@ -611,7 +670,7 @@ impl WorldLoop {
         }
     }
 
-    fn renew(&mut self, session: SessionId) {
+    pub(crate) fn renew(&mut self, session: SessionId) {
         let now = self.clock.tick();
         if let Some(s) = self.accounts.get_mut(&session) {
             s.renewed = now;
@@ -774,7 +833,12 @@ impl WorldLoop {
 
     /// The answer to `session`: everything queued for it, then `events`, its
     /// request's own (W15).
-    fn answer(&mut self, session: SessionId, status: Status, events: Vec<Event>) -> Answer {
+    pub(crate) fn answer(
+        &mut self,
+        session: SessionId,
+        status: Status,
+        events: Vec<Event>,
+    ) -> Answer {
         let mut all = self
             .accounts
             .get_mut(&session)
@@ -960,6 +1024,11 @@ impl WorldLoop {
                 return Ok(self.answer(session, Status::Refused, vec![line]));
             }
         }
+        // RFD 0036 BD1, BD2: an argument outside the table is malformed,
+        // and refused the same way, before anything.
+        if let Some(line) = crate::boards::malformed(&request) {
+            return Ok(self.answer(session, Status::Refused, vec![line]));
+        }
         // The hold of the character it plays has ended unseen (D19): the
         // session is attached in name only. Settle and tell it now, before
         // the tag test reads a state it is not in (see the module's doc).
@@ -980,6 +1049,7 @@ impl WorldLoop {
         };
         let subject = match (&request, &attached) {
             (Request::Chat { .. }, _) => Subject::Account,
+            (r, _) if crate::boards::is_board(r) => Subject::Account,
             (Request::Attach { character: Some(c) }, _) => Subject::Character(c.trim().to_string()),
             (Request::Attach { character: None }, _) | (_, None) => Subject::Any,
             (_, Some(c)) => Subject::Character(c.clone()),
@@ -1040,6 +1110,11 @@ impl WorldLoop {
                 let line = refusal(Tag::Out, why);
                 return Ok(self.answer(session, Status::Refused, vec![line]));
             }
+        }
+        // RFD 0036: the boards' built-in parts, which refuse without
+        // renewing and renew when they go ahead.
+        if crate::boards::is_board(&request) {
+            return self.board_request(session, &account, request);
         }
         self.renew(session);
         match (request, attached) {
@@ -1385,7 +1460,10 @@ impl WorldLoop {
         let line = Event {
             kind: Kind::Chat,
             tag: Tag::Out,
-            voice: Voice::Account { name, channel },
+            voice: Voice::Account {
+                name,
+                channel: Some(channel),
+            },
             parts: vec![Part { text, quoted: true }],
         };
         let lease = self.limits.lease;

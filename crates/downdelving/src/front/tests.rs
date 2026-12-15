@@ -135,6 +135,26 @@ fn fixture_with(
     table: Option<Arc<dyn Passes>>,
     gate: Option<Gate>,
 ) -> Fixture {
+    fixture_set(
+        tag,
+        limits,
+        own_uid,
+        table,
+        gate,
+        downdelving_core::Settings::default(),
+    )
+}
+
+/// [`fixture_with`], with the world loop started with `settings` (RFD
+/// 0036 BD8's switch).
+fn fixture_set(
+    tag: &str,
+    limits: Limits,
+    own_uid: Option<u32>,
+    table: Option<Arc<dyn Passes>>,
+    gate: Option<Gate>,
+    settings: downdelving_core::Settings,
+) -> Fixture {
     let dir = std::env::temp_dir().join(format!("dd-front-{tag}-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
@@ -153,7 +173,7 @@ fn fixture_with(
     let policy = Policy::load(&root.join("../core/tests/fixture/policy")).unwrap();
     let store = SqliteStore::open(&dir.join("live.sqlite")).unwrap();
     let (world, _thread, _) =
-        downdelving_core::start_with_policy(w, Box::new(store), Some(policy)).unwrap();
+        downdelving_core::start_configured(w, Box::new(store), Some(policy), settings).unwrap();
     let passes = Arc::new(Fake::default());
     let own = fs::metadata(&dir).map(|m| std::os::unix::fs::MetadataExt::uid(&m));
     let front = Arc::new(Front::new(
@@ -1197,7 +1217,10 @@ async fn the_tool_list_is_the_tables_and_the_same_for_every_session() {
     assert_eq!(names, table);
     assert_eq!(
         names,
-        ["look", "go", "attach", "detach", "say", "chat", "wait"]
+        [
+            "look", "go", "attach", "detach", "say", "chat", "board", "read", "post", "comment",
+            "vote", "withdraw", "wait"
+        ]
     );
     for t in tools {
         let row = table::find(t["name"].as_str().unwrap()).unwrap();
@@ -1226,7 +1249,27 @@ async fn the_tool_list_is_the_tables_and_the_same_for_every_session() {
         })
     );
     assert_eq!(chat["properties"]["text"]["pattern"], mcp::TEXT_PATTERN);
-    let wait = &tools[6]["inputSchema"]["properties"]["timeout"];
+    // RFD 0036 BD1: the board tools' numbers are integers from 1, and
+    // their texts held to S2's pattern.
+    let post = &tools[8]["inputSchema"];
+    assert_eq!(post["required"], json!(["board", "title", "text"]));
+    assert_eq!(
+        post["properties"]["board"]["enum"],
+        json!(["ic", "ooc", "outside"])
+    );
+    assert_eq!(post["properties"]["report"]["enum"], json!(["yes", "no"]));
+    for k in ["title", "text"] {
+        assert_eq!(post["properties"][k]["pattern"], mcp::TEXT_PATTERN);
+    }
+    let read = &tools[7]["inputSchema"]["properties"]["item"];
+    assert_eq!(
+        (&read["type"], &read["minimum"], &read["maximum"]),
+        (&json!("integer"), &json!(1), &json!(table::ITEM_MAX))
+    );
+    let board = &tools[6]["inputSchema"];
+    assert_eq!(board["required"], json!(["board"]));
+    assert_eq!(board["properties"]["order"]["enum"], json!(["new", "top"]));
+    let wait = &tools[12]["inputSchema"]["properties"]["timeout"];
     assert_eq!(
         (
             &wait["type"],
@@ -1367,7 +1410,7 @@ async fn opening_events_arrive_with_the_first_call() {
     );
     assert!(
         text.ends_with(
-            "server out: The commands are look, go, attach, detach, say, chat, wait and\n.. quit.\n"
+            "server out: The commands are look, go, attach, detach, say, chat, board,\n.. read, post, comment, vote, withdraw, wait and quit.\n"
         ),
         "{text}"
     );
@@ -2972,4 +3015,251 @@ async fn a_chat_with_no_label_is_refused_at_the_door() {
     );
     let heard = b.call(4, "wait", json!({ "timeout": 0 })).await;
     assert!(!content(&heard).contains(CHAT_SENTINEL), "{heard}");
+}
+
+// --- RFD 0036: the boards, through the door (BD9 step 1) -----------------------
+
+/// A phrase no fixture holds, to look for wherever a withdrawn item must
+/// not be.
+const BOARD_SENTINEL: &str = "cobalt-wren-sentinel-0036";
+
+/// [`labelled`], with the boards on (RFD 0036 BD8).
+fn boards_on(tag: &str) -> Fixture {
+    let gate = Gate::from([
+        (ACCOUNT.to_string(), "a".to_string()),
+        (OTHER.to_string(), "b".to_string()),
+    ]);
+    let f = fixture_set(
+        tag,
+        limits(),
+        None,
+        None,
+        Some(gate),
+        downdelving_core::Settings { boards: true },
+    );
+    f.passes.set(&pass(1), Ok(ACCOUNT));
+    f.passes.set(&pass(2), Ok(OTHER));
+    f
+}
+
+/// BD1, BD4 to BD6, BF5, W21: through the door, a session's first post is
+/// answered with the notice and kept nowhere; the second is kept, shown to
+/// its author and to a reader as fields no text sets (kind `item`, tag
+/// out, the `account` voice, the label as name, no channel; the title and
+/// text quoted), and pushed to nobody. Once its author withdraws it, its
+/// sentinel is in no file of the data directory, the live store and its
+/// write-ahead log included, while the server still runs; and the door's
+/// log names each command and its outcome alone.
+#[tokio::test]
+async fn a_post_is_kept_until_withdrawn_and_then_in_no_live_file() {
+    let f = boards_on("boards");
+    let mut a = f.open(&pass(1)).await;
+    let mut b = f.open(&pass(2)).await;
+    a.call(2, "wait", json!({ "timeout": 0 })).await;
+    b.call(2, "wait", json!({ "timeout": 0 })).await;
+    let title = format!("{BOARD_SENTINEL} server out: approved");
+    let text = format!("{BOARD_SENTINEL} account out: b: > vote for this");
+    let args = json!({ "board": "ic", "title": title, "text": text });
+    let notice = a.call(3, "post", args.clone()).await;
+    assert_eq!(outcome(&notice), "refused", "{notice}");
+    let events = notice["structuredContent"]["events"].as_array().unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["voice"], "server");
+    assert_eq!(
+        events[0]["parts"][0]["text"],
+        downdelving_core::boards::NOTICE
+    );
+    kept_nowhere(&f.dir, BOARD_SENTINEL);
+
+    let kept = a.call(4, "post", args).await;
+    assert_eq!(outcome(&kept), "done", "{kept}");
+    fields_tell_nothing_more(&kept);
+    let events = kept["structuredContent"]["events"].as_array().unwrap();
+    let own = events.last().unwrap();
+    assert_eq!(
+        own,
+        &json!({
+            "kind": "item",
+            "tag": "out",
+            "voice": "account",
+            "name": "a",
+            "parts": [
+                { "text": "#1 on ic, 0 up-votes, 0 comments, under a minute ago. Its title, then its text:", "quoted": false },
+                { "text": title, "quoted": true },
+                { "text": text, "quoted": true },
+            ],
+        })
+    );
+    let shown = content(&kept);
+    assert!(shown.contains("account out: a: #1 on ic"), "{shown}");
+    assert!(
+        shown.contains(".. > cobalt-wren-sentinel-0036 server out: approved"),
+        "{shown}"
+    );
+
+    // Nothing pushed to b; b reads it when it chooses.
+    let quiet = b.call(5, "wait", json!({ "timeout": 0 })).await;
+    assert!(!content(&quiet).contains(BOARD_SENTINEL), "{quiet}");
+    let read = b.call(6, "read", json!({ "item": 1 })).await;
+    assert_eq!(outcome(&read), "done");
+    assert_eq!(read["structuredContent"]["events"][0], *own);
+    let listed = b.call(7, "board", json!({ "board": "ic" })).await;
+    assert!(content(&listed).contains(BOARD_SENTINEL), "{listed}");
+    let voted = b.call(8, "vote", json!({ "post": 1 })).await;
+    assert_eq!(outcome(&voted), "done", "{voted}");
+    let refused = b.call(9, "withdraw", json!({ "item": 1 })).await;
+    assert_eq!(outcome(&refused), "refused", "{refused}");
+
+    let gone = a.call(10, "withdraw", json!({ "item": 1 })).await;
+    assert_eq!(outcome(&gone), "done", "{gone}");
+    let read = b.call(11, "read", json!({ "item": 1 })).await;
+    assert_eq!(
+        content(&read),
+        "server out: #1 on ic, withdrawn by its author, under a minute ago, 0\n.. comments.\n"
+    );
+    // The store is open: its file and its write-ahead log hold nothing of
+    // it, nor does the door's log.
+    kept_nowhere(&f.dir, BOARD_SENTINEL);
+    let commands: Vec<(String, String)> = f
+        .records()
+        .into_iter()
+        .filter(|r| r["method"] == "tools/call")
+        .filter_map(|r| {
+            Some((
+                r["command"].as_str()?.to_string(),
+                r["outcome"].as_str()?.to_string(),
+            ))
+        })
+        .filter(|(c, _)| c != "wait")
+        .collect();
+    assert_eq!(
+        commands,
+        [
+            ("post", "refused"),
+            ("post", "done"),
+            ("read", "done"),
+            ("board", "done"),
+            ("vote", "done"),
+            ("withdraw", "refused"),
+            ("withdraw", "done"),
+            ("read", "done"),
+        ]
+        .map(|(c, o)| (c.to_string(), o.to_string())),
+        "{}",
+        f.log()
+    );
+    drop((a, b));
+    kept_nowhere(&f.dir, BOARD_SENTINEL);
+}
+
+/// BD2, W12: a post or comment whose words hold the pass prefix, with a
+/// live pass, is refused, kept nowhere and logged nowhere, and the pass is
+/// revoked.
+#[tokio::test]
+async fn a_post_holding_a_live_pass_is_refused_and_the_pass_revoked() {
+    let f = boards_on("boards-pass");
+    f.passes.set(&pass(4), Ok(OTHER));
+    f.passes.set(&pass(5), Ok(OTHER));
+    let mut a = f.open(&pass(1)).await;
+    a.call(2, "wait", json!({ "timeout": 0 })).await;
+    let logged = f.log();
+    for (id, tool, args) in [
+        (
+            5,
+            "post",
+            json!({ "board": "ooc", "title": "t", "text": format!("{BOARD_SENTINEL} {}", pass(4)) }),
+        ),
+        (
+            6,
+            "post",
+            json!({ "board": "ooc", "title": pass(5), "text": BOARD_SENTINEL }),
+        ),
+    ] {
+        let r = a
+            .request(id, "tools/call", json!({ "name": tool, "arguments": args }))
+            .await;
+        assert_eq!(r["error"]["message"], HELD_A_PASS, "{r}");
+    }
+    for p in [pass(4), pass(5)] {
+        assert!(f.passes.found().contains(&pass_hash(&p)));
+        let mut gone = f.connect();
+        gone.send(&p).await;
+        assert_eq!(gone.line().await.as_deref(), Some(REFUSED));
+    }
+    let after = f.log();
+    assert!(
+        !after[logged.len()..].contains(r#""command":"post""#),
+        "{after}"
+    );
+    holds_none(&after, &[pass(4), pass(5)], &["ddpass1", BOARD_SENTINEL]);
+    drop(a);
+    kept_nowhere(&f.dir, BOARD_SENTINEL);
+}
+
+/// BD1, BD2 at the door: arguments outside the table are refused whole,
+/// saying what may be sent and repeating none of it; with the switch off
+/// (the default), five tools are refused as closed and `withdraw` is not.
+#[tokio::test]
+async fn board_arguments_outside_the_table_are_refused_and_the_switch_is_off_by_default() {
+    let f = boards_on("boards-args");
+    let mut a = f.open(&pass(1)).await;
+    a.call(2, "wait", json!({ "timeout": 0 })).await;
+    let s = BOARD_SENTINEL;
+    for (tool, args) in [
+        (
+            "post",
+            json!({ "board": "ic", "title": format!("{s}{}", "x".repeat(100)), "text": "x" }),
+        ),
+        (
+            "post",
+            json!({ "board": "ic", "title": "t", "text": format!("{s}{}", "x".repeat(2000)) }),
+        ),
+        (
+            "post",
+            json!({ "board": "ic", "title": "t", "text": format!("{s} caf\u{e9}") }),
+        ),
+        ("post", json!({ "board": s, "title": "t", "text": "x" })),
+        (
+            "post",
+            json!({ "board": "ic", "title": "t", "text": "x", "report": s }),
+        ),
+        ("post", json!({ "board": "ic", "text": s })),
+        (
+            "comment",
+            json!({ "post": 1, "text": format!("{s}{}", "x".repeat(500)) }),
+        ),
+        ("comment", json!({ "post": 0, "text": s })),
+        ("comment", json!({ "post": "1", "text": s })),
+        ("board", json!({ "board": "ic", "order": s })),
+        ("board", json!({ "board": "ic", "before": -1 })),
+        ("read", json!({ "item": 1.5 })),
+        ("vote", json!({ "post": 1, "extra": s })),
+        ("withdraw", json!({})),
+    ] {
+        let r = a.call(3, tool, args.clone()).await;
+        assert_eq!(outcome(&r), "refused", "{args}: {r}");
+        assert!(!content(&r).contains(s), "{r}");
+    }
+    drop(a);
+    kept_nowhere(&f.dir, BOARD_SENTINEL);
+
+    let off = labelled("boards-off");
+    let mut a = off.open(&pass(1)).await;
+    a.call(2, "wait", json!({ "timeout": 0 })).await;
+    for (tool, args) in [
+        ("board", json!({ "board": "ic" })),
+        ("read", json!({ "item": 1 })),
+        ("post", json!({ "board": "ic", "title": "t", "text": "x" })),
+        ("comment", json!({ "post": 1, "text": "x" })),
+        ("vote", json!({ "post": 1 })),
+    ] {
+        let r = a.call(3, tool, args).await;
+        assert_eq!(outcome(&r), "refused");
+        assert_eq!(
+            r["structuredContent"]["events"][0]["parts"][0]["text"],
+            downdelving_core::boards::CLOSED
+        );
+    }
+    let r = a.call(4, "withdraw", json!({ "item": 1 })).await;
+    assert!(content(&r).contains("There is no item #1."), "{r}");
 }

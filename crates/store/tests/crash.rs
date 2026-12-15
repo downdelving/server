@@ -77,6 +77,21 @@
 //! closed and at once reopened its ledger sometimes found it "in use by
 //! another process".
 //!
+//! *Boards* (RFD 0036 BD9 step 1; RFD 0028 PL1 for a new record). Store
+//! commands also write board items, up-votes, withdrawals and notices
+//! ([`downdelving_store::boards`]), chosen from the seed and the state
+//! before the command, so the driver and the model choose alike. Each
+//! item's title and text carry a sentinel of its own. After every kill,
+//! the store's files are copied as the kill left them and the copy opened,
+//! which runs recovery, the opening checkpoint included, and the copy is
+//! checked (`check_boards`): the store equals the model after some command
+//! between the last acknowledged and one past the last known, so each item
+//! is whole or absent and a withdrawal whole or not done; no vote names a
+//! missing post, or anything but a post; no account has two votes on one
+//! post; and the sentinel of every withdrawn item is in neither the copy's
+//! database file nor its write-ahead log. The originals are left for the
+//! next driver's own recovery.
+//!
 //! No command today writes both the store and the ledger: the ledger holds
 //! enrolments (RFD 0019 M14) and the store holds positions, the clock and
 //! holds, and nothing about passes is in SQLite (`passes.rs`). So
@@ -109,6 +124,7 @@ use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
 
+use downdelving_store::boards::{BoardChange, Item};
 use downdelving_store::enrolment::Enrolment;
 use downdelving_store::ledger::{self, Entry, GENESIS, PASS_HASH_FN, Record};
 use downdelving_store::passes::Lookup;
@@ -164,14 +180,20 @@ fn stream(seed: u64, purpose: u64, index: u64) -> Rng {
 const STORE_CMD: u64 = 1;
 const LEDGER_CMD: u64 = 2;
 const RUN: u64 = 3;
+const BOARD_CMD: u64 = 4;
+
+/// The workload writes no item past this number, so the store stays small
+/// however long a run is.
+const ITEMS_MAX: u64 = 3000;
 
 // --- The workload, a pure function of the seed. ---
 
-/// Store command `i` (from 1). Every command sets the clock to `i` and
-/// `characters/last` to `cmd-i`, and changes several other rows, so a
-/// command applied in part shows. One in eight is large, spanning many
-/// pages, so that a write torn between pages shows too.
-fn store_command(seed: u64, i: u64) -> Change {
+/// Store command `i` (from 1), given the state after command `i - 1`.
+/// Every command sets the clock to `i` and `characters/last` to `cmd-i`,
+/// and changes several other rows, so a command applied in part shows. One
+/// in eight is large, spanning many pages, so that a write torn between
+/// pages shows too. Most also write to the boards ([`board_change`]).
+fn store_command(seed: u64, i: u64, before: &LiveState) -> Change {
     let mut r = stream(seed, STORE_CMD, i);
     let mut positions = vec![("characters/last".to_string(), format!("cmd-{i}"))];
     for _ in 0..1 + r.below(4) {
@@ -210,24 +232,81 @@ fn store_command(seed: u64, i: u64) -> Change {
         positions,
         holds,
         found: Vec::new(),
+        boards: board_change(seed, i, before),
     }
 }
 
-fn apply(state: &mut LiveState, change: &Change) {
-    state.clock = change.clock;
-    for (c, p) in &change.positions {
-        state.positions.insert(c.clone(), p.clone());
-    }
-    for (c, h) in &change.holds {
-        match h {
-            Some(h) => {
-                state.holds.insert(c.clone(), h.clone());
+/// The sentinel item `n`'s title and text carry, its own in the run.
+fn sentinel(seed: u64, n: u64) -> String {
+    format!("snt{}", &digest(seed, "item", n)[..24])
+}
+
+/// Command `i`'s board changes (RFD 0036 BD5), from the state before it:
+/// up to three of a post, a comment on a post not withdrawn, an up-vote of
+/// an account that has none on that post, a withdrawal of an item not
+/// withdrawn, and a notice shown. Targets are drawn by number, so the cost
+/// does not grow with the store.
+fn board_change(seed: u64, i: u64, before: &LiveState) -> BoardChange {
+    let mut r = stream(seed, BOARD_CMD, i);
+    let b = &before.boards;
+    let mut c = BoardChange::default();
+    let mut next = b.items.keys().next_back().map_or(1, |n| n + 1);
+    let boards = ["ic", "ooc", "outside"];
+    for _ in 0..r.below(4) {
+        let account = format!("acct-v{}", r.below(4));
+        let pick = 1 + r.below(next.max(2) - 1);
+        let target = b.items.get(&pick).filter(|_| pick < next);
+        match r.below(10) {
+            0..=4 if next <= ITEMS_MAX => {
+                let on = target.filter(|t| t.is_post() && !t.withdrawn);
+                let is_post = r.below(2) == 0 || on.is_none();
+                let words = sentinel(seed, next);
+                let long = if r.below(8) == 0 {
+                    1900
+                } else {
+                    r.below(200) as usize
+                };
+                let board = boards[r.below(3) as usize].to_string();
+                let item = Item {
+                    board: if is_post {
+                        board.clone()
+                    } else {
+                        on.map(|t| t.board.clone()).unwrap_or_default()
+                    },
+                    post: if is_post { None } else { Some(pick) },
+                    title: is_post.then(|| format!("{words} title")),
+                    report: is_post && (board == "ooc" || r.below(3) == 0),
+                    text: format!("{words} {}", "w".repeat(long)),
+                    name: "a".to_string(),
+                    time: i,
+                    account,
+                    withdrawn: false,
+                };
+                c.items.push((next, item));
+                next += 1;
             }
-            None => {
-                state.holds.remove(c);
+            5..=6 => {
+                let key = (pick, account.clone());
+                if target.is_some_and(|t| t.is_post() && !t.withdrawn)
+                    && !b.votes.contains_key(&key)
+                    && !c.votes.iter().any(|(p, a, _)| *p == pick && *a == account)
+                {
+                    c.votes.push((pick, account, i));
+                }
             }
+            7..=8 => {
+                if target.is_some_and(|t| !t.withdrawn) && !c.withdrawals.contains(&pick) {
+                    c.withdrawals.push(pick);
+                }
+            }
+            _ => c.notices.push((account, 1, i)),
         }
     }
+    c
+}
+
+fn apply(state: &mut LiveState, change: &Change) {
+    state.apply(change);
 }
 
 /// Lowercase hex of SHA-256 over the seed, a tag and `j`.
@@ -314,7 +393,7 @@ impl Model {
     /// store that did would already have failed the check.
     fn store_at(&mut self, i: u64) -> &LiveState {
         while self.store.clock < i {
-            let next = store_command(self.seed, self.store.clock + 1);
+            let next = store_command(self.seed, self.store.clock + 1, &self.store);
             apply(&mut self.store, &next);
         }
         &self.store
@@ -391,7 +470,8 @@ fn child() {
     writeln!(out, "\n{STARTED}").expect("stdout");
     out.flush().expect("stdout");
     let mut store = SqliteStore::open(&p.store).expect("store opens");
-    let mut i = store.load().expect("store loads").clock;
+    let mut state = store.load().expect("store loads");
+    let mut i = state.clock;
     let opened = ledger::open(&p.primary, &p.second).expect("ledger opens");
     let mut j = opened.entries.len() as u64;
     let mut ledger = opened.ledger;
@@ -401,9 +481,9 @@ fn child() {
     loop {
         if r.below(10) < 7 {
             i += 1;
-            store
-                .commit(&store_command(seed, i))
-                .expect("store commits");
+            let change = store_command(seed, i, &state);
+            store.commit(&change).expect("store commits");
+            state.apply(&change);
             writeln!(out, "\n{ACK}S {i}").expect("stdout");
         } else {
             let entry = ledger
@@ -462,6 +542,15 @@ struct Stats {
     torn_cut: u64,
     unacked_store: u64,
     unacked_ledger: u64,
+    /// Board checks run, one after every kill (`check_boards`).
+    board_checks: u64,
+    /// The most items, and withdrawn items, any board check found.
+    board_items: usize,
+    board_withdrawn: usize,
+    /// Board checks whose copy's write-ahead log held a withdrawn item's
+    /// sentinel before it was opened: a kill between a withdrawal's commit
+    /// and its checkpoint, which the opening's checkpoint then cleared.
+    withdrawn_in_log_before_opening: u64,
 }
 
 /// How to run a loop.
@@ -753,6 +842,7 @@ fn run(dirs: &Dirs, seed: u64, plan: Plan<'_>) -> Result<Stats, String> {
             stats.torn_written += 1;
         }
         check_files(dirs, &mut model, &acked, &mut stats).map_err(at)?;
+        check_boards(dirs, &mut model, &acked, &mut stats).map_err(at)?;
         if k + 1 == plan.iterations || r.below(2) == 0 {
             check_recovered(dirs, &mut model, &acked, &mut stats).map_err(at)?;
             stats.full_checks += 1;
@@ -1077,6 +1167,111 @@ fn check_recovered(
     Ok(())
 }
 
+/// RFD 0036 BD9 step 1, after every kill: copies the store's files as the
+/// kill left them, opens the copy (recovery, and the opening's
+/// checkpoint), and checks it, leaving the originals for the next driver.
+fn check_boards(
+    dirs: &Dirs,
+    model: &mut Model,
+    acked: &Acked,
+    stats: &mut Stats,
+) -> Result<(), String> {
+    let p = paths(dirs);
+    if !p.store.exists() {
+        return Ok(());
+    }
+    let copy_dir = std::env::temp_dir().join(format!(
+        "dd-crash-boards-{}-{:x}",
+        std::process::id(),
+        model.seed
+    ));
+    let _ = fs::remove_dir_all(&copy_dir);
+    fs::create_dir_all(&copy_dir).map_err(|e| format!("{}: {e}", copy_dir.display()))?;
+    let copy = copy_dir.join("live.sqlite");
+    let with = |path: &Path, suffix: &str| {
+        let mut s = path.as_os_str().to_owned();
+        s.push(suffix);
+        PathBuf::from(s)
+    };
+    for suffix in ["", "-wal"] {
+        let from = with(&p.store, suffix);
+        if from.exists() {
+            fs::write(with(&copy, suffix), read_or_empty(&from)?)
+                .map_err(|e| format!("copying {}: {e}", from.display()))?;
+        }
+    }
+    let log_before = read_or_empty(&with(&copy, "-wal"))?;
+    let result = (|| {
+        let state = SqliteStore::open(&copy)
+            .and_then(|mut s| s.load())
+            .map_err(|e| format!("the copied store: {e}"))?;
+        if state.clock < acked.store || state.clock > acked.known_store + 1 {
+            return Err(format!(
+                "the copied store is at command {}; {} were acknowledged and {} known",
+                state.clock, acked.store, acked.known_store
+            ));
+        }
+        if model.store.clock > state.clock {
+            return Err(format!(
+                "the store went back from command {} to {}",
+                model.store.clock, state.clock
+            ));
+        }
+        let want = model.store_at(state.clock);
+        if &state != want {
+            return Err(format!(
+                "the copied store at command {} is not commands 1..={} applied whole: {}",
+                state.clock,
+                state.clock,
+                diff(want, &state)
+            ));
+        }
+        let b = &state.boards;
+        for (post, account) in b.votes.keys() {
+            if !b.items.get(post).is_some_and(|i| i.is_post()) {
+                return Err(format!(
+                    "a vote of {account} names #{post}, which is no post"
+                ));
+            }
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for (post, account) in b.votes.keys() {
+            if !seen.insert((post, account)) {
+                return Err(format!("{account} has two votes on #{post}"));
+            }
+        }
+        let files = [read_or_empty(&copy)?, read_or_empty(&with(&copy, "-wal"))?];
+        let holds = |bytes: &[u8], needle: &str| {
+            bytes.windows(needle.len()).any(|w| w == needle.as_bytes())
+        };
+        let mut withdrawn = 0;
+        let mut in_log = false;
+        for (n, item) in &b.items {
+            if !item.withdrawn {
+                continue;
+            }
+            withdrawn += 1;
+            let words = sentinel(model.seed, *n);
+            if files.iter().any(|f| holds(f, &words)) {
+                return Err(format!(
+                    "#{n} is withdrawn, and its sentinel is in a live file after recovery"
+                ));
+            }
+            in_log |= holds(&log_before, &words);
+        }
+        stats.board_items = stats.board_items.max(b.items.len());
+        stats.board_withdrawn = stats.board_withdrawn.max(withdrawn);
+        if in_log {
+            stats.withdrawn_in_log_before_opening += 1;
+        }
+        Ok(())
+    })();
+    let _ = fs::remove_dir_all(&copy_dir);
+    result?;
+    stats.board_checks += 1;
+    Ok(())
+}
+
 /// Where two states differ, by key; no value is secret here.
 fn diff(want: &LiveState, got: &LiveState) -> String {
     let mut out = Vec::new();
@@ -1104,6 +1299,20 @@ fn diff(want: &LiveState, got: &LiveState) -> String {
     // Account identifiers and generations only (`LiveState::found`).
     if want.found != got.found {
         out.push(format!("found {:?}, expected {:?}", got.found, want.found));
+    }
+    // Item numbers, votes and notices; never an item's words.
+    let (w, g) = (&want.boards, &got.boards);
+    for n in w.items.keys().chain(g.items.keys()) {
+        if w.items.get(n) != g.items.get(n) {
+            out.push(format!("board item #{n} differs"));
+            break;
+        }
+    }
+    if w.votes != g.votes {
+        out.push(format!("votes {:?}, expected {:?}", g.votes, w.votes));
+    }
+    if w.notices != g.notices {
+        out.push(format!("notices {:?}, expected {:?}", g.notices, w.notices));
     }
     out.truncate(10);
     out.join("; ")

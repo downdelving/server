@@ -474,6 +474,13 @@ fn table_schema(arg: &table::Arg) -> Value {
             "enum": values,
             "description": arg.description,
         }),
+        // RFD 0036 BD1: an item's number.
+        table::ArgType::Number { max } => json!({
+            "type": "integer",
+            "minimum": 1,
+            "maximum": max,
+            "description": arg.description,
+        }),
     }
 }
 
@@ -545,8 +552,11 @@ pub fn parse_table_call(params: &Value) -> Result<(&'static Row, TableCall), Tab
     }
     let mut identifier = None;
     let mut seconds = None;
-    let mut text = None;
-    let mut choice = None;
+    // Text, words of a set and numbers, by argument name: a row may take
+    // more than one of each (RFD 0036 BD1).
+    let mut texts: Map<String, Value> = Map::new();
+    let mut choices: std::collections::BTreeMap<&str, &'static str> = Default::default();
+    let mut numbers: std::collections::BTreeMap<&str, u64> = Default::default();
     for a in row.arguments {
         let given = args.get(a.name).filter(|v| !(v.is_null() && !a.required));
         let Some(v) = given else {
@@ -567,14 +577,15 @@ pub fn parse_table_call(params: &Value) -> Result<(&'static Row, TableCall), Tab
                 .as_u64()
                 .and_then(|n| a.ty.seconds(n))
                 .map(|n| seconds = Some(n)),
-            table::ArgType::Text { .. } => v
-                .as_str()
-                .and_then(|s| a.ty.text(s))
-                .map(|t| text = Some(t)),
-            table::ArgType::OneOf { .. } => v
-                .as_str()
-                .and_then(|s| a.ty.one_of(s))
-                .map(|c| choice = Some(c)),
+            table::ArgType::Text { .. } => v.as_str().and_then(|s| a.ty.text(s)).map(|t| {
+                texts.insert(a.name.to_string(), Value::String(t));
+            }),
+            table::ArgType::OneOf { .. } => v.as_str().and_then(|s| a.ty.one_of(s)).map(|c| {
+                choices.insert(a.name, c);
+            }),
+            table::ArgType::Number { .. } => v.as_u64().and_then(|n| a.ty.number(n)).map(|n| {
+                numbers.insert(a.name, n);
+            }),
         };
         if taken.is_none() {
             // The value is not repeated (W21; W12: it may hold anything).
@@ -586,6 +597,15 @@ pub fn parse_table_call(params: &Value) -> Result<(&'static Row, TableCall), Tab
             ));
         }
     }
+    let text = |name: &str| {
+        texts
+            .get(name)
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string()
+    };
+    let choice = |name: &str| choices.get(name).map(|c| c.to_string());
+    let number = |name: &str| numbers.get(name).copied();
     let call = match row.name {
         "look" => TableCall::Request(Request::Look),
         "go" => TableCall::Request(Request::Go {
@@ -595,12 +615,36 @@ pub fn parse_table_call(params: &Value) -> Result<(&'static Row, TableCall), Tab
             character: identifier,
         }),
         "detach" => TableCall::Request(Request::Detach),
-        "say" => TableCall::Request(Request::Say {
-            text: text.unwrap_or_default(),
-        }),
+        "say" => TableCall::Request(Request::Say { text: text("text") }),
         "chat" => TableCall::Request(Request::Chat {
-            channel: choice.unwrap_or_default().to_string(),
-            text: text.unwrap_or_default(),
+            channel: choice("channel").unwrap_or_default(),
+            text: text("text"),
+        }),
+        // RFD 0036 BD1. A required argument has been given; a number
+        // missing here is one that was not, which the loop refuses.
+        "board" => TableCall::Request(Request::Board {
+            board: choice("board").unwrap_or_default(),
+            order: choice("order"),
+            before: number("before"),
+        }),
+        "read" => TableCall::Request(Request::Read {
+            item: number("item").unwrap_or_default(),
+        }),
+        "post" => TableCall::Request(Request::Post {
+            board: choice("board").unwrap_or_default(),
+            title: text("title"),
+            text: text("text"),
+            report: choice("report"),
+        }),
+        "comment" => TableCall::Request(Request::Comment {
+            post: number("post").unwrap_or_default(),
+            text: text("text"),
+        }),
+        "vote" => TableCall::Request(Request::Vote {
+            post: number("post").unwrap_or_default(),
+        }),
+        "withdraw" => TableCall::Request(Request::Withdraw {
+            item: number("item").unwrap_or_default(),
         }),
         "wait" => TableCall::Wait(seconds),
         other => unreachable!("tool {other} is in the table but not handled"),
@@ -793,6 +837,150 @@ mod tests {
 
     fn call_row(v: &Value) -> Result<(&'static Row, TableCall), TableCallError> {
         parse_table_call(v)
+    }
+
+    /// RFD 0036 BD1, BD2: the six board tools are read against the table:
+    /// several words of a set and several texts in one call, each by its
+    /// name; numbers from 1; text folded; anything else refused, with no
+    /// word of it repeated.
+    #[test]
+    fn parses_the_board_tools() {
+        let call = |v: Value| parse_table_call(&v).map(|(row, c)| (row.name, c));
+        let req = |r: Request| TableCall::Request(r);
+        assert_eq!(
+            call(
+                json!({"name": "post", "arguments": {"board": "ooc", "title": " A  tale ", "text": "x  y", "report": "yes"}})
+            ),
+            Ok((
+                "post",
+                req(Request::Post {
+                    board: "ooc".into(),
+                    title: "A tale".into(),
+                    text: "x y".into(),
+                    report: Some("yes".into())
+                })
+            ))
+        );
+        assert_eq!(
+            call(
+                json!({"name": "post", "arguments": {"board": "ic", "title": "t", "text": "x", "report": null}})
+            ),
+            Ok((
+                "post",
+                req(Request::Post {
+                    board: "ic".into(),
+                    title: "t".into(),
+                    text: "x".into(),
+                    report: None
+                })
+            ))
+        );
+        assert_eq!(
+            call(
+                json!({"name": "board", "arguments": {"board": "outside", "order": "top", "before": 7}})
+            ),
+            Ok((
+                "board",
+                req(Request::Board {
+                    board: "outside".into(),
+                    order: Some("top".into()),
+                    before: Some(7)
+                })
+            ))
+        );
+        assert_eq!(
+            call(json!({"name": "board", "arguments": {"board": "ic"}})),
+            Ok((
+                "board",
+                req(Request::Board {
+                    board: "ic".into(),
+                    order: None,
+                    before: None
+                })
+            ))
+        );
+        assert_eq!(
+            call(json!({"name": "comment", "arguments": {"post": 3, "text": "hi"}})),
+            Ok((
+                "comment",
+                req(Request::Comment {
+                    post: 3,
+                    text: "hi".into()
+                })
+            ))
+        );
+        assert_eq!(
+            call(json!({"name": "read", "arguments": {"item": 1}})),
+            Ok(("read", req(Request::Read { item: 1 })))
+        );
+        assert_eq!(
+            call(json!({"name": "vote", "arguments": {"post": 2}})),
+            Ok(("vote", req(Request::Vote { post: 2 })))
+        );
+        assert_eq!(
+            call(json!({"name": "withdraw", "arguments": {"item": 999_999_999}})),
+            Ok(("withdraw", req(Request::Withdraw { item: 999_999_999 })))
+        );
+        let sentinel = "zebra-quartz-0036";
+        for (tool, bad) in [
+            (
+                "post",
+                json!({"name": "post", "arguments": {"board": "ic", "title": sentinel}}),
+            ),
+            (
+                "post",
+                json!({"name": "post", "arguments": {"board": sentinel, "title": "t", "text": "x"}}),
+            ),
+            (
+                "post",
+                json!({"name": "post", "arguments": {"board": "ic", "title": "x".repeat(101), "text": "x"}}),
+            ),
+            (
+                "post",
+                json!({"name": "post", "arguments": {"board": "ic", "title": "t", "text": "x".repeat(2001)}}),
+            ),
+            (
+                "post",
+                json!({"name": "post", "arguments": {"board": "ic", "title": "t", "text": format!("{sentinel} caf\u{e9}")}}),
+            ),
+            (
+                "post",
+                json!({"name": "post", "arguments": {"board": "ic", "title": "t", "text": "x", "report": "Yes"}}),
+            ),
+            (
+                "comment",
+                json!({"name": "comment", "arguments": {"post": 1, "text": "x".repeat(501)}}),
+            ),
+            (
+                "comment",
+                json!({"name": "comment", "arguments": {"post": 0, "text": "x"}}),
+            ),
+            (
+                "comment",
+                json!({"name": "comment", "arguments": {"post": "1", "text": "x"}}),
+            ),
+            (
+                "board",
+                json!({"name": "board", "arguments": {"board": "ic", "before": 1_000_000_000u64}}),
+            ),
+            (
+                "board",
+                json!({"name": "board", "arguments": {"board": "ic", "order": sentinel}}),
+            ),
+            ("read", json!({"name": "read", "arguments": {"item": -1}})),
+            ("read", json!({"name": "read", "arguments": {"item": 1.5}})),
+            ("vote", json!({"name": "vote", "arguments": {}})),
+            (
+                "withdraw",
+                json!({"name": "withdraw", "arguments": {"item": 1, "why": sentinel}}),
+            ),
+        ] {
+            let Err(TableCallError::BadArguments(row, why)) = call_row(&bad) else {
+                panic!("{bad} was not refused");
+            };
+            assert_eq!(row.name, tool);
+            assert!(!why.contains(sentinel), "{why}");
+        }
     }
 
     /// RFD 0012 W10, W12: a front door's call is read against the table

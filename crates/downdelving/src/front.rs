@@ -1839,7 +1839,8 @@ pub fn tool_result(outcome: &str, events: &[Event]) -> Value {
 
 /// One event as fields (W13: "In a result, voice, tag and `quoted` are
 /// fields, which no text can set"; W15): kind, tag, voice, a character's or
-/// an account's name, a channel line's channel (RFD 0032 CH3), and the
+/// an account's name (a board item's author's, RFD 0036 BD6), a channel
+/// line's channel (RFD 0032 CH3), and the
 /// text's parts, each stripped as the renderer strips it.
 /// Nothing the rendered text does not say: no identifier, count or time.
 fn event_fields(event: &Event) -> Value {
@@ -1858,7 +1859,9 @@ fn event_fields(event: &Event) -> Value {
         Voice::Character { name } => fields["name"] = json!(name.as_str()),
         Voice::Account { name, channel } => {
             fields["name"] = json!(name.as_str());
-            fields["channel"] = json!(channel);
+            if let Some(channel) = channel {
+                fields["channel"] = json!(channel);
+            }
         }
         _ => {}
     }

@@ -10,6 +10,11 @@
 //! and revoked to be told of at their next opening (RFD 0008 G4; RFD 0012
 //! W7 step 4, W12; RFD 0019 M14).
 //!
+//! A fifth is the boards (RFD 0036 BD5; RFD 0037 E-B1): board items,
+//! their up-votes and which board notice each account was shown, the one
+//! speech the server keeps, with withdrawal that erases an item's words
+//! from the live store ([`boards`]).
+//!
 //! A scratch test instance's store also holds its *instance mark* (RFD
 //! 0023 U2): the instance identifier of its ledger's genesis record, set
 //! once at the instance's first start by [`SqliteStore::mark_instance`], so
@@ -22,6 +27,7 @@
 //! never leaves a half-applied command (P20 a). [`Store`] is the whole
 //! interface, so that another database can replace SQLite.
 
+pub mod boards;
 pub mod enrolment;
 pub mod ledger;
 pub mod passes;
@@ -52,6 +58,33 @@ pub struct LiveState {
     /// identifier is kept: never a DID (0008 I1), a pass, its hash or where
     /// it was found. The revocation itself is the ledger's record (M14).
     pub found: BTreeMap<String, u64>,
+    /// The boards (RFD 0036 BD5).
+    pub boards: boards::Boards,
+}
+
+impl LiveState {
+    /// Applies `change` in memory, as [`Store::commit`] applies it on
+    /// disk: the one rule for both, so the world loop's memory, a test's
+    /// fake store and the crash tests' model agree.
+    pub fn apply(&mut self, change: &Change) {
+        self.clock = change.clock;
+        for (character, place) in &change.positions {
+            self.positions.insert(character.clone(), place.clone());
+        }
+        for (character, hold) in &change.holds {
+            match hold {
+                Some(hold) => self.holds.insert(character.clone(), hold.clone()),
+                None => self.holds.remove(character),
+            };
+        }
+        for (account, generation) in &change.found {
+            match generation {
+                Some(g) => self.found.insert(account.clone(), *g),
+                None => self.found.remove(account),
+            };
+        }
+        self.boards.apply(&change.boards);
+    }
 }
 
 /// An account's hold on a pooled character (RFD 0007, D19): "it stays that
@@ -80,6 +113,9 @@ pub struct Change {
     /// Found-pass notices set, `(account, Some(generation))`, or cleared,
     /// `(account, None)`, in order ([`LiveState::found`]).
     pub found: Vec<(String, Option<u64>)>,
+    /// Board items written and withdrawn, up-votes and notices shown (RFD
+    /// 0036 BD5).
+    pub boards: boards::BoardChange,
 }
 
 /// A failure of the store. Its text is for an operator's log.
@@ -148,6 +184,10 @@ const MIGRATIONS: &[&str] = &[
          id INTEGER PRIMARY KEY CHECK (id = 1),
          genesis TEXT NOT NULL
      );",
+    // 4 -> 5: the boards (RFD 0036 BD5). A store at version 4 is copied
+    // whole first, as every migrated store is (P20 f), and that copy keeps
+    // whatever it held; RFD 0035 BF3's notice says so.
+    boards::MIGRATION,
 ];
 
 /// The SQLite store: one file in the data directory, opened by one process.
@@ -188,7 +228,15 @@ impl SqliteStore {
     }
 
     fn open_marking(path: &Path, mark: Option<&str>) -> Result<SqliteStore, StoreError> {
-        Self::open_inner(path, mark).map_err(|e| match e {
+        Self::open_with(path, mark, MIGRATIONS)
+    }
+
+    fn open_with(
+        path: &Path,
+        mark: Option<&str>,
+        migrations: &[&str],
+    ) -> Result<SqliteStore, StoreError> {
+        Self::open_inner(path, mark, migrations).map_err(|e| match e {
             Opening::Sqlite(rusqlite::Error::SqliteFailure(f, _))
                 if matches!(
                     f.code,
@@ -205,7 +253,11 @@ impl SqliteStore {
         })
     }
 
-    fn open_inner(path: &Path, mark: Option<&str>) -> Result<SqliteStore, Opening> {
+    fn open_inner(
+        path: &Path,
+        mark: Option<&str>,
+        migrations: &[&str],
+    ) -> Result<SqliteStore, Opening> {
         let other = |e: std::io::Error| {
             Opening::Other(StoreError(format!("store {}: {e}", path.display())))
         };
@@ -246,6 +298,10 @@ impl SqliteStore {
         // only when this is on (the use log and the ledger get it from std's
         // `sync_data` and `sync_all`). Elsewhere it does nothing (issue 4).
         conn.pragma_update(None, "fullfsync", "ON")?;
+        // RFD 0036 BD5: what a withdrawal frees in the database file is
+        // overwritten with zeros, not left in free space. It does not reach
+        // blocks a file system or a drive keeps elsewhere.
+        conn.pragma_update(None, "secure_delete", "ON")?;
 
         // P20 (f): "Schema changes are numbered, forward-only, and preceded
         // by a snapshot." A store that has a schema and is about to change
@@ -261,7 +317,7 @@ impl SqliteStore {
         }
         if let Ok(version) = usize::try_from(version)
             && version > 0
-            && version < MIGRATIONS.len()
+            && version < migrations.len()
         {
             snapshot_before_migrating(&conn, path, version)?;
         }
@@ -273,16 +329,16 @@ impl SqliteStore {
                 "store schema version {version} is not valid"
             )))
         })?;
-        if version > MIGRATIONS.len() {
+        if version > migrations.len() {
             return Err(Opening::Other(StoreError(format!(
                 "store schema version {version} is newer than this server knows ({})",
-                MIGRATIONS.len()
+                migrations.len()
             ))));
         }
-        for sql in &MIGRATIONS[version..] {
+        for sql in &migrations[version..] {
             tx.execute_batch(sql)?;
         }
-        tx.pragma_update(None, "user_version", MIGRATIONS.len() as i64)?;
+        tx.pragma_update(None, "user_version", migrations.len() as i64)?;
         if let Some(genesis) = mark {
             // Checked again under the transaction's lock.
             if version != 0 {
@@ -297,6 +353,11 @@ impl SqliteStore {
             )?;
         }
         tx.commit()?;
+        // RFD 0036 BD5: a withdrawal's commit is followed by a checkpoint
+        // that empties the write-ahead log; a kill between the two leaves
+        // the withdrawn words in the log's earlier frames, so the log is
+        // emptied here too, before anything is served.
+        checkpoint(&conn).map_err(Opening::Other)?;
         for suffix in ["", "-wal", "-shm"] {
             let mut p = path.as_os_str().to_owned();
             p.push(suffix);
@@ -307,6 +368,23 @@ impl SqliteStore {
         }
         Ok(SqliteStore { conn })
     }
+}
+
+/// Copies every frame of the write-ahead log into the database file and
+/// truncates the log to nothing (RFD 0036 BD5). The store holds its file
+/// with exclusive locking and has no other reader, so the checkpoint is
+/// never left part done; if SQLite says it was, that is an error.
+fn checkpoint(conn: &Connection) -> Result<(), StoreError> {
+    let (busy, _, _): (i64, i64, i64) =
+        conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })?;
+    if busy != 0 {
+        return Err(StoreError(
+            "store: the write-ahead log could not be checkpointed and emptied".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// What a look at a store found, changing nothing in it (RFD 0023 U2;
@@ -617,11 +695,13 @@ impl Store for SqliteStore {
             })?;
             found.insert(account, generation);
         }
+        let boards = boards::load(&self.conn)?;
         Ok(LiveState {
             clock,
             positions,
             holds,
             found,
+            boards,
         })
     }
 
@@ -673,7 +753,17 @@ impl Store for SqliteStore {
                 }
             }
         }
+        boards::commit(&tx, &change.boards)?;
         tx.commit()?;
+        // RFD 0036 BD5: once a withdrawal is committed, the log's frames
+        // that held the words are copied over and the log emptied. The
+        // withdrawal stands whether or not this succeeds; if it does not,
+        // the next opening empties the log.
+        if !change.boards.withdrawals.is_empty()
+            && let Err(e) = checkpoint(&self.conn)
+        {
+            eprintln!("downdelving: after a withdrawal, {e}; it is emptied at the next start");
+        }
         Ok(())
     }
 }
@@ -1106,7 +1196,8 @@ mod tests {
             conn.pragma_update(None, "user_version", 3).unwrap();
         }
         let mut store = SqliteStore::open(&path).unwrap();
-        assert_eq!(MIGRATIONS.len(), 4);
+        // 4, and RFD 0036's boards after it.
+        assert_eq!(MIGRATIONS.len(), 5);
         assert_eq!(store.instance().unwrap(), None);
         assert_eq!(store.load().unwrap().found["acct-a"], 1);
         // Its copy, kept before the migration, is version 3 and has no
@@ -1290,7 +1381,8 @@ mod tests {
     #[test]
     fn a_version_2_store_migrates_through_3_and_4_with_no_mark() {
         // `main`'s store, at its version 2, opened by this branch: both of
-        // the branch's migrations in one open, one copy kept, no mark.
+        // the branch's migrations in one open, one copy kept, no mark; and
+        // the boards' migration after them (RFD 0036 BD5).
         let dir = TempDir::new("migrate-2");
         let path = dir.0.join("live.sqlite");
         {
@@ -1309,6 +1401,6 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 4);
+        assert_eq!(version, 5);
     }
 }

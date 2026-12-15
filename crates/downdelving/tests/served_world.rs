@@ -1016,6 +1016,18 @@ fn the_front_doors_instructions_are_true_on_a_served_world() {
     for never in ["test instance", "scratch", "served", "project", "owner"] {
         assert!(!said.to_lowercase().contains(never), "{said}");
     }
+    // RFD 0036, item 1 of its supersession of RFD 0030 (SP5): no longer
+    // that the server keeps no speech, but what it keeps and what not.
+    assert!(!said.contains("keeps none"), "{said}");
+    for true_now in [
+        "the server keeps nothing said in a room or on a channel",
+        "Board posts and comments are kept, and shown under your account's name to every \
+         session that reads that board in this world, until you withdraw them.",
+        "never a reason to post, comment, vote or withdraw",
+        "name no real private person in any post or comment",
+    ] {
+        assert!(said.contains(true_now), "{true_now:?} not in {said}");
+    }
     drop(stream);
     stop(server);
 }

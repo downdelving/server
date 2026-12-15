@@ -51,6 +51,16 @@
 //! labels = ["a", "b"]         # Z17, O6: one or two project accounts
 //! lifetime_hours = 24         # Z18, O7: 1 to 168 (K6.3's ceiling, in code)
 //!
+//! [boards]
+//! # The boards (RFD 0036 BD8): off unless this is true. On only in CI
+//! # tests, scratch instances, a rehearsal instance, and his world by a
+//! # `server` pull request he reviews. Any project session may stop the
+//! # server, or set this false and restart it, at once; it then reports
+//! # that in an issue and opens a pull request for his review that turns
+//! # it off in the deployment files. Off, every board tool but `withdraw`
+//! # is refused, saying the boards are closed; the record stays.
+//! on = true
+//!
 //! [policy]
 //! # The policy (RFD 0009 Y1): the file that lists the commands under each
 //! # act and the base set's lines, in the form `downdelving_core::policy`
@@ -149,6 +159,8 @@ pub struct Config {
     pub test_instance_only: bool,
     /// RFD 0025 K7's setting, `[project_accounts]`, if it is on.
     pub project_accounts: Option<ProjectAccounts>,
+    /// The boards' switch, `[boards] on` (RFD 0036 BD8): off unless true.
+    pub boards: bool,
 }
 
 /// RFD 0025 K7's setting, when it is on: the project accounts of a served
@@ -235,6 +247,7 @@ pub fn parse(text: &str) -> Result<Config, String> {
             "policy",
             "test_instance",
             "project_accounts",
+            "boards",
         ]
         .contains(&k.as_str())
     }) {
@@ -299,6 +312,9 @@ pub fn parse(text: &str) -> Result<Config, String> {
             );
         }
         config.mcp = Some(Mcp { terms });
+    }
+    if let Some(boards) = table(&t, "boards", &["on"])? {
+        config.boards = switch(boards, "boards.on", "on")?;
     }
     config.project_accounts = project_accounts(&t, &config)?;
     Ok(config)
@@ -1301,14 +1317,23 @@ mod tests {
     }
 
     /// U6: the profile's policy grants the base set's two `play` lines and
-    /// RFD 0032's `talk` line, and nothing more, the reviewed fixture's
-    /// content.
+    /// RFD 0032's `talk` line, and nothing more: the reviewed fixture's
+    /// content but for RFD 0036's six board tools, which the fixture lists
+    /// under `talk` and the deployment file, his, does not yet. Until it
+    /// does, the check refuses them there whatever `[boards]` says.
     #[test]
     fn the_profile_s_policy_is_the_base_set_s_play_lines() {
         use downdelving_core::policy::Policy;
         let policy = Policy::load(&deploy().join("scratch-agent.policy")).unwrap();
         let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../core/tests/fixture/policy");
-        assert_eq!(policy, Policy::load(&fixture).unwrap());
+        let fixture = std::fs::read_to_string(fixture).unwrap().replace(
+            "commands talk chat board read post comment vote withdraw",
+            "commands talk chat",
+        );
+        assert_eq!(policy, Policy::parse(&fixture).unwrap());
+        for tool in ["board", "read", "post", "comment", "vote", "withdraw"] {
+            assert_eq!(policy.act_of(tool), None, "{tool}");
+        }
         assert_eq!(
             policy,
             Policy::parse(
@@ -1320,6 +1345,24 @@ mod tests {
             )
             .unwrap()
         );
+    }
+
+    /// RFD 0036 BD8: the boards are off unless `[boards] on = true`; only
+    /// a boolean is taken, and no other key.
+    #[test]
+    fn the_boards_are_off_unless_set() {
+        assert!(!parse("").unwrap().boards);
+        assert!(!parse("[boards]\n").unwrap().boards);
+        assert!(!parse("[boards]\non = false\n").unwrap().boards);
+        assert!(parse("[boards]\non = true\n").unwrap().boards);
+        for bad in [
+            "[boards]\non = \"yes\"\n",
+            "[boards]\non = 1\n",
+            "[boards]\nopen = true\n",
+            "boards = true\n",
+        ] {
+            assert!(parse(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

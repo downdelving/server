@@ -335,7 +335,10 @@ fn a_project_pass_opens_a_session_and_a_pass_in_the_clear_is_revoked() {
         .collect();
     assert_eq!(
         names,
-        ["look", "go", "attach", "detach", "say", "chat", "wait"]
+        [
+            "look", "go", "attach", "detach", "say", "chat", "board", "read", "post", "comment",
+            "vote", "withdraw", "wait"
+        ]
     );
 
     // W7 step 4 with the first call; then play, W17's state first.
@@ -346,7 +349,7 @@ fn a_project_pass_opens_a_session_and_a_pass_in_the_clear_is_revoked() {
         "{told}"
     );
     assert!(
-        told.contains("The commands are look, go, attach, detach, say, chat, wait and\n.. quit.")
+        told.contains("The commands are look, go, attach, detach, say, chat, board,\n.. read, post, comment, vote, withdraw, wait and quit.")
     );
     let (text, outcome) = door.play(4, "look", json!({}));
     assert_eq!(outcome, "refused");
@@ -686,6 +689,138 @@ fn chat_is_heard_by_the_unattached_and_kept_by_the_server_nowhere() {
     }
 }
 
+// --- RFD 0036: the boards, through the real binary (BD9 step 1) -----------------
+
+/// RFD 0036 BD4, BD5, BD8, W21, BF5: with `[boards] on = true`, two project
+/// accounts post, comment, vote and withdraw through the door; once the
+/// author withdraws, the sentinel its post held is in neither the live
+/// store nor its write-ahead log while the server runs, and after it stops
+/// in no file of the data directory, in neither copy of the ledger and not
+/// in what the server wrote; the door's log names each command and its
+/// outcome. Without the setting the boards are closed.
+#[test]
+fn a_withdrawn_post_is_in_no_live_file_through_the_real_binary() {
+    let Some(second) = second_device("boards") else {
+        return;
+    };
+    let s = Scratch::new("front-boards");
+    let path = config_on(&s, &second);
+    let text = fs::read_to_string(&path).unwrap();
+    fs::write(&path, format!("{text}\n[boards]\non = true\n")).unwrap();
+    let policy = s.root.join("policy");
+    let p = fs::read_to_string(&policy).unwrap().replace(
+        "commands talk chat\n",
+        "commands talk chat board read post comment vote withdraw\n",
+    );
+    fs::write(&policy, p).unwrap();
+    declare(&s, &[("a", &pass(1)), ("b", &pass(2))]);
+    let mut server = start_front(&s, &path);
+    assert!(
+        s.server_log().contains("the boards are on"),
+        "{}",
+        s.server_log()
+    );
+
+    let mut a = Door::connect(&s);
+    a.send(&pass(1));
+    let mut b = Door::connect(&s);
+    b.send(&pass(2));
+    for d in [&mut a, &mut b] {
+        assert_eq!(d.play(1, "wait", json!({"timeout": 0})).1, "done");
+    }
+    let post = json!({"board": "outside", "title": format!("{SENTINEL} t"), "text": format!("{SENTINEL} {}", "x".repeat(1500))});
+    let (notice, outcome) = a.play(2, "post", post.clone());
+    assert_eq!(outcome, "refused", "{notice}");
+    assert!(notice.contains("Board notice, version 1."), "{notice}");
+    let (kept, outcome) = a.play(3, "post", post);
+    assert_eq!(outcome, "done", "{kept}");
+    assert!(kept.contains("Kept as #1"), "{kept}");
+    assert_eq!(
+        b.play(2, "comment", json!({"post": 1, "text": "x"})).1,
+        "refused"
+    );
+    assert_eq!(
+        b.play(3, "comment", json!({"post": 1, "text": "nice"})).1,
+        "done"
+    );
+    assert_eq!(b.play(4, "vote", json!({"post": 1})).1, "done");
+    let (read, _) = b.play(5, "read", json!({"item": 1}));
+    assert!(read.contains(SENTINEL), "{read}");
+    assert_eq!(b.play(6, "withdraw", json!({"item": 1})).1, "refused");
+    assert_eq!(a.play(4, "withdraw", json!({"item": 1})).1, "done");
+    let (read, _) = b.play(7, "read", json!({"item": 1}));
+    assert!(read.contains("withdrawn by its author"), "{read}");
+    assert!(!read.contains(SENTINEL), "{read}");
+    // While the server runs: the live store and its log.
+    let wide: Vec<u8> = SENTINEL.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let holds = |bytes: &[u8]| {
+        [SENTINEL.as_bytes(), &wide[..]]
+            .iter()
+            .any(|n| bytes.windows(n.len()).any(|w| w == *n))
+    };
+    for name in ["live.sqlite", "live.sqlite-wal"] {
+        let bytes = fs::read(s.data().join(name)).unwrap_or_default();
+        assert!(!holds(&bytes), "the sentinel in {name} while serving");
+    }
+    drop((a, b));
+    server.signal("TERM");
+    assert!(server.wait_exit());
+
+    let log = fs::read_to_string(s.data().join("door.log")).unwrap();
+    let calls: Vec<(String, String)> = log
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .filter(|r| r["method"] == "tools/call" && r["command"] != "wait")
+        .map(|r| {
+            (
+                r["command"].as_str().unwrap().to_string(),
+                r["outcome"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect();
+    let want = [
+        ("post", "refused"),
+        ("post", "done"),
+        ("comment", "refused"),
+        ("comment", "done"),
+        ("vote", "done"),
+        ("read", "done"),
+        ("withdraw", "refused"),
+        ("withdraw", "done"),
+        ("read", "done"),
+    ];
+    let mut got = calls.clone();
+    got.sort();
+    let mut want: Vec<(String, String)> = want
+        .iter()
+        .map(|(c, o)| (c.to_string(), o.to_string()))
+        .collect();
+    want.sort();
+    assert_eq!(got, want, "{log}");
+    let mut files = every_file(&s.data());
+    files.extend(every_file(&second.0));
+    files.push((s.root.join("server.log"), s.server_log().into_bytes()));
+    for (path, bytes) in files {
+        assert!(!holds(&bytes), "the sentinel in {}", path.display());
+    }
+
+    // Without `[boards]`, the boards are closed, and withdraw still works.
+    fs::write(&path, text).unwrap();
+    declare(&s, &[("a", &pass(3))]);
+    let server = start_front(&s, &path);
+    let mut a = Door::connect(&s);
+    a.send(&pass(3));
+    a.play(1, "wait", json!({"timeout": 0}));
+    let (closed, outcome) = a.play(2, "board", json!({"board": "outside"}));
+    assert_eq!(outcome, "refused");
+    assert!(closed.contains("The boards are closed"), "{closed}");
+    let (again, outcome) = a.play(3, "withdraw", json!({"item": 1}));
+    assert_eq!(outcome, "refused");
+    assert!(again.contains("#1 is withdrawn already"), "{again}");
+    drop(a);
+    stop(server);
+}
+
 // --- connect --pass-file, end to end (W5; RFD 0008 I6, step 6) -------------------
 
 /// A second fake DID, for a second account.
@@ -811,7 +946,10 @@ fn connect_with_a_pass_file_plays_through_the_front_door() {
         .collect();
     assert_eq!(
         names,
-        ["look", "go", "attach", "detach", "say", "chat", "wait"]
+        [
+            "look", "go", "attach", "detach", "say", "chat", "board", "read", "post", "comment",
+            "vote", "withdraw", "wait"
+        ]
     );
 
     // W7 step 4, with the first call; then W17's state.

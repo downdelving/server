@@ -126,7 +126,10 @@ fn doors_prints_what_the_door_serves() {
         .collect();
     assert_eq!(
         front,
-        ["attach", "chat", "detach", "go", "look", "say", "wait"],
+        [
+            "attach", "board", "chat", "comment", "detach", "go", "look", "post", "read", "say",
+            "vote", "wait", "withdraw"
+        ],
         "{text}"
     );
     // RFD 0027 S1, S7.1: `say`'s one argument, `text`, required, is printed

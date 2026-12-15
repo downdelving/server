@@ -27,6 +27,7 @@
 //! `wait` takes from without holding up the loop ([`queue`], W16). The
 //! milestone's sessions are untouched by them.
 
+pub mod boards;
 pub mod check;
 pub mod event;
 pub mod policy;
@@ -502,7 +503,31 @@ pub fn start_with_policy(
     store: Box<dyn Store>,
     policy: Option<Policy>,
 ) -> Result<(WorldHandle, JoinHandle<()>, Vec<String>), StoreError> {
-    start_with(world, store, Limits::default(), Ticks::real(), policy)
+    start_configured(world, store, policy, Settings::default())
+}
+
+/// What the configuration read at start sets in the world loop, beside the
+/// policy.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Settings {
+    /// The boards' switch, `[boards] on = true` (RFD 0036 BD8): off by
+    /// default. Off, five board tools are refused, saying the boards are
+    /// closed, and `withdraw` still works; the record stays, unserved.
+    pub boards: bool,
+}
+
+/// [`start_with_policy`], with `settings`.
+pub fn start_configured(
+    world: World,
+    store: Box<dyn Store>,
+    policy: Option<Policy>,
+    settings: Settings,
+) -> Result<(WorldHandle, JoinHandle<()>, Vec<String>), StoreError> {
+    let limits = Limits {
+        boards: settings.boards,
+        ..Limits::default()
+    };
+    start_with(world, store, limits, Ticks::real(), policy)
 }
 
 fn start_with(
@@ -702,7 +727,7 @@ impl WorldLoop {
             clock: self.clock.now(),
             positions,
             holds,
-            found: Vec::new(),
+            ..Change::default()
         })
     }
 
@@ -713,20 +738,7 @@ impl WorldLoop {
         self.store
             .commit(&change)
             .map_err(|e| Failure(format!("the world could not be saved: {e}")))?;
-        self.live.clock = change.clock;
-        self.live.positions.extend(change.positions);
-        for (character, hold) in change.holds {
-            match hold {
-                Some(hold) => self.live.holds.insert(character, hold),
-                None => self.live.holds.remove(&character),
-            };
-        }
-        for (account, generation) in change.found {
-            match generation {
-                Some(g) => self.live.found.insert(account, g),
-                None => self.live.found.remove(&account),
-            };
-        }
+        self.live.apply(&change);
         Ok(())
     }
 

@@ -659,7 +659,7 @@ async fn an_opening_is_told_its_terms_its_state_and_the_commands() {
     );
     assert!(
         shown.ends_with(
-            "server out: The commands are look, go, attach, detach, say, chat, wait and\n.. quit.\n"
+            "server out: The commands are look, go, attach, detach, say, chat, board,\n.. read, post, comment, vote, withdraw, wait and quit.\n"
         ),
         "{shown}"
     );
@@ -789,6 +789,7 @@ async fn a_found_pass_is_told_at_the_accounts_next_opening() {
     assert!(kept.positions.is_empty() && kept.holds.is_empty());
 }
 
+mod boards;
 mod chat;
 mod check;
 mod look;
