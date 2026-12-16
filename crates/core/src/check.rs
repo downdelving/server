@@ -193,7 +193,12 @@ mod tests {
                 .map(|r| r.name)
                 .collect()
         };
-        assert_eq!(permitted(State::Unattached), ["attach", "detach", "chat"]);
+        assert_eq!(
+            permitted(State::Unattached),
+            [
+                "attach", "detach", "chat", "board", "read", "post", "comment", "vote", "withdraw"
+            ]
+        );
         assert_eq!(
             permitted(State::Attached),
             ["look", "go", "detach", "say", "wait"]
@@ -210,7 +215,12 @@ mod tests {
                 .map(|r| r.name)
                 .collect()
         };
-        assert_eq!(opt_in(State::Unattached), ["attach", "detach", "chat"]);
+        assert_eq!(
+            opt_in(State::Unattached),
+            [
+                "attach", "detach", "chat", "board", "read", "post", "comment", "vote", "withdraw"
+            ]
+        );
         assert_eq!(
             opt_in(State::Attached),
             ["look", "go", "detach", "say", "chat", "wait"]

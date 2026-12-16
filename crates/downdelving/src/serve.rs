@@ -309,8 +309,16 @@ pub fn run(
         (Some(_), None) => return Err("the MCP front door needs the ledger".into()),
         (None, _) => None,
     };
+    // RFD 0036 BD8: the boards' switch, read once at start.
+    let settings = downdelving_core::Settings {
+        boards: config.boards,
+    };
+    if settings.boards {
+        say("the boards are on ([boards] on = true)");
+    }
     let (handle, world_loop, notes) =
-        downdelving_core::start_with_policy(world, store, policy).map_err(|e| e.to_string())?;
+        downdelving_core::start_configured(world, store, policy, settings)
+            .map_err(|e| e.to_string())?;
     for note in notes {
         say(note);
     }

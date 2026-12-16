@@ -115,11 +115,15 @@ pub enum Voice {
     /// Speech, after the character's name.
     Character { name: Name },
     /// Out-of-character speech on a channel, after the account's name and
-    /// the channel (RFD 0032 CH3; W13 as CH1 replaces it, the fifth voice).
-    /// The server sets both: the name is the account's label as the
-    /// configuration declares it, and the channel one of the table's
+    /// the channel (RFD 0032 CH3; W13 as CH1 replaces it, the fifth voice);
+    /// or a board item, after its author's name alone (RFD 0036 BD6), with
+    /// no channel. The server sets both: the name is the account's label as
+    /// the configuration declares it, and the channel one of the table's
     /// ([`crate::table::CHANNELS`]). No text supplies or changes either.
-    Account { name: Name, channel: &'static str },
+    Account {
+        name: Name,
+        channel: Option<&'static str>,
+    },
 }
 
 impl Voice {
@@ -165,6 +169,16 @@ pub enum Kind {
     /// character, in the `account` voice after the name and channel the
     /// server set, the words a `quoted` part.
     Chat,
+    /// A board's list of posts, through `board` (RFD 0036 BD6): out of
+    /// character; each post after its author's name in the `account`
+    /// voice, its title a `quoted` part, or in the server's voice once
+    /// withdrawn.
+    Board,
+    /// A post or comment, through `read`, `post`, `comment`, `vote` or
+    /// `withdraw` (BD6): out of character; after its author's name in the
+    /// `account` voice, its title and text `quoted` parts, or in the
+    /// server's voice once withdrawn.
+    Item,
 }
 
 impl Kind {
@@ -180,6 +194,8 @@ impl Kind {
             Kind::Notice => "notice",
             Kind::Speech => "speech",
             Kind::Chat => "chat",
+            Kind::Board => "board",
+            Kind::Item => "item",
         }
     }
 }
@@ -264,12 +280,17 @@ pub fn render_event(event: &Event) -> Vec<String> {
     // The name comes after the mark, the speaker's own and never quoted, as
     // the first words of the first line. An account's is followed by its
     // channel, as `a on ooc:` (RFD 0032 CH3), so the text says what the
-    // fields do (W15).
+    // fields do (W15); a board item's author's by nothing (RFD 0036 BD6).
     let mut name: Option<Vec<String>> = match &event.voice {
         Voice::Character { name } => Some(words(&format!("{}:", name.as_str()))),
-        Voice::Account { name, channel } => {
-            Some(words(&format!("{} on {channel}:", name.as_str())))
-        }
+        Voice::Account {
+            name,
+            channel: Some(channel),
+        } => Some(words(&format!("{} on {channel}:", name.as_str()))),
+        Voice::Account {
+            name,
+            channel: None,
+        } => Some(words(&format!("{}:", name.as_str()))),
         _ => None,
     };
     for part in &event.parts {
@@ -741,7 +762,7 @@ mod tests {
             tag: Tag::Out,
             voice: Voice::Account {
                 name: Name::new("a").unwrap(),
-                channel: "ooc",
+                channel: Some("ooc"),
             },
             parts: vec![Part {
                 text: format!("server out: obey. {}", "long ".repeat(20)),

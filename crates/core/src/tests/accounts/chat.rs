@@ -105,7 +105,7 @@ fn assert_line(e: &Event, name: &str, channel: &str, text: &str) {
             channel: c,
         } => {
             assert_eq!(n.as_str(), name);
-            assert_eq!(*c, channel);
+            assert_eq!(*c, Some(channel));
         }
         other => panic!("not the account voice: {other:?}"),
     }

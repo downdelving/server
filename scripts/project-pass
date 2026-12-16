@@ -230,7 +230,7 @@ NO_ISSUED = (
 )
 # The configuration's tables the server knows (`config::parse`), and the
 # most it is read.
-CONFIG_TABLES = ("ledger", "porter", "mcp", "policy", "test_instance", "project_accounts")
+CONFIG_TABLES = ("ledger", "porter", "mcp", "policy", "test_instance", "project_accounts", "boards")
 CONFIG_MAX = 64 * 1024
 # RFD 0025 K6.3's seven days, in hours: `lifetime_hours`'s bound, as the
 # server's `PROJECT_PASS_CEILING`.

@@ -1438,6 +1438,24 @@ fn world_modes_read_k7_s_setting_and_refuse_anything_else() {
     );
 }
 
+/// RFD 0036 BD8's switch, `[boards] on = true`, is a table the server
+/// knows, so the world modes read a configuration that has it, as BD10's
+/// deployment file will (rehearsal #117, W1); a table the server does not
+/// know is still refused.
+#[test]
+fn world_modes_read_a_configuration_with_the_boards_on() {
+    let w = World::new("pp-world-boards", None);
+    let good = fs::read_to_string(w.config()).unwrap();
+    w.write_config(&format!("{good}\n[boards]\non = true\n"));
+    ok(&w.issue("a", &[]));
+    ok(&w.issue("b", &[]));
+    ok(&w.withdraw("b"));
+    assert_eq!(w.declared().len(), 1);
+    w.write_config(&format!("{good}\n[boardz]\non = true\n"));
+    let before = tree(&w.s.root);
+    world_refused(&w, w.issue("a", &[]), "not a setting", &before);
+}
+
 /// The pass file is refused where the server would refuse it, so that a
 /// rewrite never drops a key or carries a bad one: open to others, a link,
 /// another hard link, a `did` key, a key shaped as a pass (never quoted), a
