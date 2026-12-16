@@ -898,6 +898,37 @@ async fn a_run_s_count_comes_before_the_line_that_closes_the_session() {
     );
 }
 
+/// Server #115, m1: a session whose own pass is found in a message (W12)
+/// while a run is still counted logs the count before `ended`, as the
+/// other closing paths do. The message holding the pass is not a refusal
+/// by the rate, so the count is the run's own. Fails if that path leaves
+/// the count to the session's end, after `ended`.
+#[tokio::test]
+async fn a_run_s_count_comes_before_ended_when_the_session_sends_its_own_pass() {
+    let f = fixture("runownpass", limits());
+    f.passes.set(&pass(1), Ok(ACCOUNT));
+    let mut c = f.open(&pass(1)).await;
+    let id = refuse(&mut c, 2, 2).await;
+    let r = c
+        .request(
+            id,
+            "ping",
+            json!({ "note": format!("my pass is {}", pass(1)) }),
+        )
+        .await;
+    assert_eq!(r["id"], id, "{r}");
+    assert_eq!(r["error"]["message"], ENDED, "{r}");
+    c.closed().await;
+    assert_eq!(f.logged("closed").await["why"], "pass-not-live");
+    assert_eq!(
+        closing(&f),
+        [json!("requests"), json!(2), json!("ended")],
+        "{}",
+        f.log()
+    );
+    holds_none(&f.log(), &[pass(1)], &["my pass"]);
+}
+
 #[test]
 fn a_run_of_refusals_is_one_line_then_one_count() {
     let mut r = Refusals::default();
