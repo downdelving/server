@@ -1,46 +1,16 @@
-# Who must review what on this repository: RFD 0017 T6, as RFD 0014 N5. GitHub
-# reads this file from the base branch. Only these paths are his: what decides
-# what CI checks and what gets deployed. Everything else is reviewed by project
-# sessions. Enforced by the ruleset on `main` (code-owner review, no bypass);
-# until RFD 0014's switch (N7) his credentials stay readable on his machine, so
-# it still holds by honesty (`approval-by-convention`).
+# Who must review what on `server`: RFD 0040 C4 ("On `server` and `world`:
+# `.github/`, `CODEOWNERS` and the licence files stay his; deployment, Cargo
+# and toolchain files leave"), which replaces RFD 0017 T5 and T6 as RFD 0034
+# section 4 read them. GitHub reads this file from the base branch; the last
+# matching line wins. There is no `*` line: every other path, a new one
+# included, has no owner and is reviewed by one project session (C3).
+# Enforced by the ruleset on `main` (code-owner review, no bypass); until
+# RFD 0014's switch (N7) his credentials stay readable on his machine, so the
+# review itself still holds by honesty (`approval-by-convention`).
 
+# This directory: CODEOWNERS, the workflows and their scripts.
 /.github/                   @ndouglas
-# Every crate's Cargo.toml, matched anywhere, not only the root's (RFD 0020,
-# S7 step 1): the `lockfile` check passes a Cargo.lock change that comes with
-# a Cargo.toml change because that change is his to review. Making any
-# Cargo.toml unowned changes RFD 0020's S2.
-Cargo.toml                  @ndouglas
-# /Cargo.lock is no longer listed (RFD 0020, S7 step 5). The required `lockfile`
-# check refuses any Cargo.lock change but version bumps of packages already in
-# it, unless a Cargo.toml (his, above) changes too; whether a bump fixes a cited
-# advisory at its lowest fixing version is the reviewer's (S1, S8), not CI's.
-# Exercised on server#16 (step 4) before this line was removed.
-/.cargo/                    @ndouglas
-/rust-toolchain             @ndouglas
-/rust-toolchain.toml        @ndouglas
 
-# deny.toml decides what the required `deny` check allows. T6 does not name it;
-# kept as his under RFD 0017 V2, since doubt means inside.
-/deny.toml                  @ndouglas
-# rustfmt and clippy read their files from any crate directory: matched anywhere.
-/.deny.toml                 @ndouglas
-rustfmt.toml                @ndouglas
-.rustfmt.toml               @ndouglas
-clippy.toml                 @ndouglas
-.clippy.toml                @ndouglas
-
-# Deployment files are his too (T6). The first are the scratch-instance profile,
-# deploy/scratch-agent.toml, and its policy (RFD 0023 U8; RFD 0012 W2), added
-# with this line on the front door's branch. The ruleset binds only `main`, so
-# his review of them is asked for in the pull request that brings that branch
-# on (RFD 0023 U8), and is enforced only once they reach `main`. Every file
-# under deploy/ is a deployment file; put new ones there.
-/deploy/                    @ndouglas
-# The scratch-instance script decides what an instance holds: its accounts,
-# each pass's not_after, and its bootstrap (RFD 0023 U3, U4). On a served
-# world it is the one reviewed script that writes the pass file, each
-# label's hash, issued and not_after, within K7's lifetime counted from
-# issued (RFD 0022 S6; RFD 0025 Z18). Deployment tooling under T6, so his too. deploy/rehearsal.toml, the
-# S7.2 rehearsal's profile, is his under /deploy/ above.
-/scripts/project-pass       @ndouglas
+# Licence files.
+/LICENSE-CC0                @ndouglas
+/UNLICENSE                  @ndouglas
