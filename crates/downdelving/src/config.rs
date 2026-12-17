@@ -61,6 +61,15 @@
 //! # is refused, saying the boards are closed; the record stays.
 //! on = true
 //!
+//! [host]
+//! # A host that restarts the server on its own, such as a Kubernetes
+//! # StatefulSet (RFD 0040 C2): off unless true. On, a start after an
+//! # unclean end (the use log's last run has no `stop`) binds nothing and
+//! # changes nothing until `downdelving recover` has checked the ledger,
+//! # run `integrity_check` on a copy of the store and rotated the project
+//! # passes (`crate::host`).
+//! unattended = true
+//!
 //! [policy]
 //! # The policy (RFD 0009 Y1): the file that lists the commands under each
 //! # act and the base set's lines, in the form `downdelving_core::policy`
@@ -161,6 +170,10 @@ pub struct Config {
     pub project_accounts: Option<ProjectAccounts>,
     /// The boards' switch, `[boards] on` (RFD 0036 BD8): off unless true.
     pub boards: bool,
+    /// `[host] unattended`: the host restarts the server on its own
+    /// (Kubernetes), so a start after an unclean end holds until a session
+    /// has run `downdelving recover` (RFD 0040 C2; `crate::host`).
+    pub unattended: bool,
 }
 
 /// RFD 0025 K7's setting, when it is on: the project accounts of a served
@@ -248,6 +261,7 @@ pub fn parse(text: &str) -> Result<Config, String> {
             "test_instance",
             "project_accounts",
             "boards",
+            "host",
         ]
         .contains(&k.as_str())
     }) {
@@ -315,6 +329,9 @@ pub fn parse(text: &str) -> Result<Config, String> {
     }
     if let Some(boards) = table(&t, "boards", &["on"])? {
         config.boards = switch(boards, "boards.on", "on")?;
+    }
+    if let Some(host) = table(&t, "host", &["unattended"])? {
+        config.unattended = switch(host, "host.unattended", "unattended")?;
     }
     config.project_accounts = project_accounts(&t, &config)?;
     Ok(config)
@@ -752,9 +769,21 @@ mod tests {
             "[policy]\nfile = \"\"\n",
             "[policy]\nfile = 3\n",
             "[policy]\npath = \"/p\"\n",
+            "[host]\nunattended = \"yes\"\n",
+            "[host]\nrestart = true\n",
+            "host = true",
         ] {
             assert!(parse(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn unattended_is_off_unless_set() {
+        // RFD 0040 C2: the hold after an unclean end (`crate::host`).
+        assert!(!parse("").unwrap().unattended);
+        assert!(!parse("[host]\n").unwrap().unattended);
+        assert!(!parse("[host]\nunattended = false\n").unwrap().unattended);
+        assert!(parse("[host]\nunattended = true\n").unwrap().unattended);
     }
 
     // --- RFD 0025 K7, Z17, Z18; RFD 0022 Q4, S5, S6: `[project_accounts]` ---
@@ -1220,6 +1249,72 @@ mod tests {
         );
         // Marked as a profile, which plain `serve` refuses (J1).
         assert!(config.test_instance_only);
+    }
+
+    /// His world on Goldentooth, `deploy/goldentooth-world.toml` (RFD 0040
+    /// C2): the front door, K7's setting (`a` and `b`, 24 hours), the boards
+    /// and `[host] unattended` on; the porter's interface off by its
+    /// absence; the second copy on the SD card's mount; the policy beside it
+    /// and the same lines as the scratch profile's.
+    #[test]
+    fn his_goldentooth_world_turns_on_the_door_k7_boards_and_the_hold() {
+        let path = deploy().join("goldentooth-world.toml");
+        let text = std::fs::read_to_string(&path).unwrap();
+        let config = read(&path).unwrap();
+        assert_eq!(config.mcp, Some(Mcp { terms: "1".into() }));
+        assert_eq!(
+            config.project_accounts,
+            Some(ProjectAccounts {
+                labels: vec!["a".into(), "b".into()],
+                lifetime: 24 * 3600,
+            })
+        );
+        assert!(config.boards && config.unattended);
+        assert_eq!(config.porter, None);
+        assert!(!config.test_instance_only);
+        assert_eq!(config.ledger_second, Some(PathBuf::from("/second/ledger")));
+        let policy = config.policy.unwrap();
+        assert_eq!(
+            policy,
+            std::fs::canonicalize(deploy().join("goldentooth-world.policy")).unwrap()
+        );
+        let lines = |p: &Path| -> Vec<String> {
+            std::fs::read_to_string(p)
+                .unwrap()
+                .lines()
+                .filter(|l| !l.starts_with('#') && !l.trim().is_empty())
+                .map(String::from)
+                .collect()
+        };
+        assert_eq!(
+            lines(&policy),
+            lines(&deploy().join("scratch-agent.policy"))
+        );
+        let t: Table = text.parse().unwrap();
+        let mut keys: Vec<String> = t
+            .iter()
+            .flat_map(|(k, v)| {
+                v.as_table()
+                    .unwrap()
+                    .keys()
+                    .map(move |inner| format!("{k}.{inner}"))
+            })
+            .collect();
+        keys.sort();
+        assert_eq!(
+            keys,
+            [
+                "boards.on",
+                "host.unattended",
+                "ledger.second",
+                "mcp.door",
+                "policy.file",
+                "porter.terms",
+                "project_accounts.labels",
+                "project_accounts.lifetime_hours",
+                "project_accounts.on",
+            ]
+        );
     }
 
     /// RFD 0022 S7.2 phase two, Ambiguity 17: the rehearsal profile,

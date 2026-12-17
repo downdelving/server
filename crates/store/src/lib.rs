@@ -370,6 +370,52 @@ impl SqliteStore {
     }
 }
 
+/// SQLite's `integrity_check` on a copy of the store at `path`, made in a
+/// new directory of its own under `dir` and removed afterwards, so the
+/// store itself is neither opened nor changed (RFD 0040 C2: after an
+/// unclean end, a session "runs `integrity_check` on a copy"). The copy
+/// takes the store's write-ahead log with it, if there is one, so what is
+/// checked is what the server would open. Returns SQLite's rows: `["ok"]`
+/// for a store that passes. The caller must hold the store still (no
+/// server serving it) while the copy is made.
+pub fn integrity_check_copy(path: &Path, dir: &Path) -> Result<Vec<String>, StoreError> {
+    use std::os::unix::fs::DirBuilderExt;
+    let io = |what: &str, e: std::io::Error| StoreError(format!("store: {what}: {e}"));
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let tmp = dir.join(format!("integrity-{}-{nanos}", std::process::id()));
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&tmp)
+        .map_err(|e| io(&format!("cannot make {}", tmp.display()), e))?;
+    let name = path
+        .file_name()
+        .ok_or_else(|| StoreError(format!("store: {} names no file", path.display())))?;
+    let result = (|| {
+        for suffix in ["", "-wal"] {
+            let mut from = path.as_os_str().to_owned();
+            from.push(suffix);
+            let mut to = name.to_owned();
+            to.push(suffix);
+            let from = Path::new(&from);
+            if suffix.is_empty() || from.exists() {
+                fs::copy(from, tmp.join(&to))
+                    .map_err(|e| io(&format!("cannot copy {}", from.display()), e))?;
+            }
+        }
+        let conn = Connection::open(tmp.join(name))?;
+        let mut stmt = conn.prepare("PRAGMA integrity_check")?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    })();
+    let _ = fs::remove_dir_all(&tmp);
+    result
+}
+
 /// Copies every frame of the write-ahead log into the database file and
 /// truncates the log to nothing (RFD 0036 BD5). The store holds its file
 /// with exclusive locking and has no other reader, so the checkpoint is

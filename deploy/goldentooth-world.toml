@@ -1,0 +1,89 @@
+# His world, on Goldentooth (RFD 0040 C2): the configuration the server in
+# the cluster reads at start. It is baked into the image beside the binary
+# (deploy/Dockerfile) at /deploy/goldentooth-world.toml, so what runs is
+# what was reviewed here; nothing copies or rewrites it in the cluster.
+#
+# His words, whole, in the controller's session
+# 81e4d9af-f97d-4b34-8f95-2053e65ad359 (RFD 0040 C1):
+#
+# - 2026-12-17T21:34:09.815Z, answering RFD 0040 O1: "Nooooooo, put the
+#   game on Goldentooth".
+# - 2026-12-16T21:55:41.425Z (an AskUserQuestion answer), the option he
+#   picked, label and description written by the controller, quoted whole:
+#   "Yes, turn it on" -- "Your recorded word to switch it on once it's
+#   deployed (RFD 0025 K7). You still review the PR that records it and the
+#   deploy PR." The question, whole: "When your world is ready on
+#   Goldentooth, turn agent play on there? That means project accounts a
+#   and b on 24-hour passes, the front door, chat and boards. Agent sessions
+#   on this Mac reach the world through kubectl exec, and their passes never
+#   leave the cluster. While it's on, the world is agents-only: you can't
+#   play it yourself there. Anyone can switch it off at any time." This is
+#   RFD 0025 K7's word for this world. RFD 0040 C1 and C2, which he approved
+#   later (rfd #116), make his plain word enough and drop the owner-record
+#   pull request; he still merges the gitops pull request that deploys it
+#   himself (controller/owner-bin/push-gt-world).
+# - 2026-12-16T18:27:34.071Z, on turning the boards on in his world:
+#   "Yeah, turn 'em on! And let's gooooooo!"
+# - 2026-12-16T21:55:41.425Z, the option he picked for the ledger's
+#   second copy: "Use the boot SD card".
+#
+# Where it runs (gitops `apps/downdelving-world/`): one pod, `world-0`, on
+# the Pi 5 `oakheart`. Inside the container:
+#
+#   /srv/world/data    the data directory, on the node's NVMe
+#                      (local-path-nvme, /var/lib/longhorn/...)
+#   /srv/world/pass    the pass directory, beside it, never in it (Z18)
+#   /second/ledger     the ledger's second copy, on the node's boot SD card
+#                      (a hostPath outside /var/lib/longhorn)
+#   /world             the world, from `world`'s main at the commit the
+#                      image was built from
+#   /tmp               scratch for `downdelving recover`'s copy of the store
+#
+# The server refuses to open the ledger if the data directory and the
+# second copy are on one filesystem (`ledger::open` compares `st_dev` of
+# both directories and both files).
+#
+# Sessions on his Mac reach the front door only by `kubectl exec` into the
+# server's container, which has no shell (RFD 0040 C2, "not leaving the
+# world"); nothing listens on the network. Off, at once, by any session
+# (K7's off-switch): `downdelving pass withdraw` for `a` and `b`, then
+# `downdelving stop`; the start that follows revokes every project pass.
+# Then it files an issue and opens a pull request taking
+# `[project_accounts]` out of this file.
+
+[ledger]
+# RFD 0006 P32: on another device from the data directory: the SD card.
+second = "/second/ledger"
+
+[porter]
+# The terms version in force (RFD 0019 M13), as AGENTS.md names it. No
+# `interface` key: the porter's interface is off by its absence (M11).
+terms = "1"
+
+[mcp]
+# The MCP front door (RFD 0012 W2, W5), at <data>/mcp/mcp.sock; with it
+# on, the milestone's door is not bound.
+door = true
+
+[project_accounts]
+# RFD 0025 K7's setting, on by his word above.
+on = true
+# Z17; his O6: two project accounts, `a` and `b`.
+labels = ["a", "b"]
+# Z18; his O7: a pass lives at most 24 hours from its issue. Sessions
+# rotate them with `downdelving pass issue` and `downdelving stop`.
+lifetime_hours = 24
+
+[boards]
+# RFD 0036 BD8: the boards, on by his word above.
+on = true
+
+[host]
+# A StatefulSet restarts the server by itself: after an unclean end a start
+# holds until a session has run `downdelving recover` (RFD 0040 C2;
+# `crates/downdelving/src/host.rs`).
+unattended = true
+
+[policy]
+# Beside this file in the image.
+file = "goldentooth-world.policy"

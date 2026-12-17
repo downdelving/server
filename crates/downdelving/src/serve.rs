@@ -97,6 +97,7 @@ use crate::config::Config;
 use crate::door;
 use crate::doors::{MCP_FRONT_DOOR, MILESTONE_SOCKET_DOOR, PORTER_INTERFACE};
 use crate::front::{self, DoorLog, Front};
+use crate::host;
 use crate::interface::{self, Handler, InterfaceLog, Shared, SharedEnrolment};
 use crate::project_passes;
 use crate::test_instance;
@@ -172,6 +173,18 @@ pub fn run(
                 .map_err(|e| format!("{e}; the server stays shut (RFD 0009 Y1, Y17)"))?,
         ),
     };
+
+    // RFD 0040 C2: on a host that restarts the server by itself, a start
+    // after an unclean end holds, opening and binding nothing, until a
+    // session has run `downdelving recover` (`crate::host`). Before
+    // `decide`, so the pass file read below is the one `recover` rotated.
+    if config.unattended
+        && let Some(end) = host::unclean_end(&data_dir)?
+        && !host::is_recovered(&data_dir, &end)?
+        && !host::hold(&data_dir, &end)?
+    {
+        return Ok(());
+    }
 
     // Decided before anything is created or changed: whether this start
     // may go on, plain or as a scratch test instance (RFD 0023 U2; see

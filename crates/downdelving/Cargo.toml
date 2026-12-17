@@ -11,9 +11,15 @@ publish.workspace = true
 downdelving-content.workspace = true
 downdelving-core.workspace = true
 downdelving-store.workspace = true
+# `downdelving stop`: SIGTERM to the server (`crate::host`), as `porter` uses it.
+rustix.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["rt", "net", "io-util", "signal", "sync", "macros", "time"] }
 toml.workspace = true
+
+[dev-dependencies]
+# tests/unattended.rs: a store made inconsistent, for `recover` to refuse.
+rusqlite.workspace = true
 
 [lints]
 workspace = true
