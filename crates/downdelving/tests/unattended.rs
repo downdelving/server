@@ -352,6 +352,48 @@ fn an_unattended_start_after_an_unclean_end_holds_until_recovered() {
     drop(dir);
 }
 
+/// `recover` refuses a store whose copy fails `integrity_check`, and records
+/// nothing: the end stays unrecovered and the passes are not rotated. The
+/// store is made inconsistent the way a lost write would: an index whose
+/// entries no longer match its definition.
+#[test]
+fn recover_refuses_a_store_that_fails_integrity_check() {
+    let Some(dir) = second_device("ua-corrupt") else {
+        return;
+    };
+    let second = dir.0.join("ledger");
+    let s = Scratch::new("ua-corrupt");
+    let cfg = config(&s, &second, true, true);
+    let passes = s.root.join("pass");
+    ok(&issue(&cfg, &s.data(), &passes, "a"));
+    let mut child = spawn(&s, &cfg);
+    wait_front(&s, &mut child);
+    kill(&mut child);
+
+    let conn = rusqlite::Connection::open(s.data().join("live.sqlite")).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE zz (a, b); CREATE INDEX zzi ON zz (a);
+         INSERT INTO zz VALUES (1, 2), (3, 4);
+         PRAGMA writable_schema = ON;
+         UPDATE sqlite_schema SET sql = 'CREATE INDEX zzi ON zz (b)' WHERE name = 'zzi';
+         PRAGMA writable_schema = OFF;",
+    )
+    .unwrap();
+    drop(conn);
+
+    let pass_before = fs::read(passes.join("a.pass")).unwrap();
+    let declared_before = declared(&s.data());
+    refused(
+        &recover(&s, &cfg),
+        "integrity_check on a copy of the store failed",
+    );
+    assert!(!s.data().join("recovered").exists(), "nothing is recorded");
+    assert_eq!(fs::read(passes.join("a.pass")).unwrap(), pass_before);
+    assert_eq!(declared(&s.data()), declared_before);
+    assert_eq!(fs::read_dir(s.root.join("copies")).unwrap().count(), 0);
+    drop(dir);
+}
+
 #[test]
 fn without_the_setting_a_start_after_an_unclean_end_serves() {
     let Some(dir) = second_device("ua-plain") else {

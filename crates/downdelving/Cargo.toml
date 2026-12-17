@@ -17,5 +17,9 @@ serde_json.workspace = true
 tokio = { workspace = true, features = ["rt", "net", "io-util", "signal", "sync", "macros", "time"] }
 toml.workspace = true
 
+[dev-dependencies]
+# tests/unattended.rs: a store made inconsistent, for `recover` to refuse.
+rusqlite.workspace = true
+
 [lints]
 workspace = true

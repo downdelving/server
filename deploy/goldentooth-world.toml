@@ -8,11 +8,20 @@
 #
 # - 2026-12-17T21:34:09.815Z, answering RFD 0040 O1: "Nooooooo, put the
 #   game on Goldentooth".
-# - 2026-12-16T21:55:41.425Z, the option he picked, whose label the
-#   controller wrote, to the question whether to turn agent play on there
-#   (accounts a and b, 24-hour passes, the front door, chat and boards,
-#   reached by `kubectl exec`, agents only, anyone may switch it off):
-#   "Yes, turn it on". This is RFD 0025 K7's word for this world.
+# - 2026-12-16T21:55:41.425Z (an AskUserQuestion answer), the option he
+#   picked, label and description written by the controller, quoted whole:
+#   "Yes, turn it on" -- "Your recorded word to switch it on once it's
+#   deployed (RFD 0025 K7). You still review the PR that records it and the
+#   deploy PR." The question, whole: "When your world is ready on
+#   Goldentooth, turn agent play on there? That means project accounts a
+#   and b on 24-hour passes, the front door, chat and boards. Agent sessions
+#   on this Mac reach the world through kubectl exec, and their passes never
+#   leave the cluster. While it's on, the world is agents-only: you can't
+#   play it yourself there. Anyone can switch it off at any time." This is
+#   RFD 0025 K7's word for this world. RFD 0040 C1 and C2, which he approved
+#   later (rfd #116), make his plain word enough and drop the owner-record
+#   pull request; he still merges the gitops pull request that deploys it
+#   himself (controller/owner-bin/push-gt-world).
 # - 2026-12-16T18:27:34.071Z, on turning the boards on in his world:
 #   "Yeah, turn 'em on! And let's gooooooo!"
 # - 2026-12-16T21:55:41.425Z, the option he picked for the ledger's
