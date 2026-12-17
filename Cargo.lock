@@ -198,6 +198,7 @@ dependencies = [
  "downdelving-content",
  "downdelving-core",
  "downdelving-store",
+ "rustix",
  "serde_json",
  "tokio",
  "toml",

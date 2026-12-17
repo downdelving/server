@@ -10,6 +10,12 @@
 //! downdelving connect --data <dir> --pass-file <file>
 //!                                                the same, to the MCP front door, the pass
 //!                                                read from the file (branch only, RFD 0012 W5)
+//! downdelving pass issue --config <f> --data <d> --pass-dir <p> --label <l> [--hours N]
+//! downdelving pass withdraw --config <f> --data <d> --label <l>
+//!                                                a served world's project passes (`host`)
+//! downdelving recover --config <f> --data <d> --pass-dir <p> --copy-dir <t>
+//!                                                after an unclean end (RFD 0040 C2; `host`)
+//! downdelving stop [--pid <n>]                   SIGTERM to the server, process 1 by default
 //! ```
 //!
 //! What stays out of this process (P3): git and GitHub, model calls and
@@ -24,6 +30,7 @@ mod connect;
 mod door;
 mod doors;
 mod front;
+mod host;
 mod interface;
 mod mcp;
 mod project_passes;
@@ -48,7 +55,19 @@ const USAGE: &str = "usage:
   downdelving connect --data <dir> [--pass-file <file>]
                                                  speak MCP on stdin/stdout, relayed to the server's door;
                                                  with --pass-file, to the MCP front door, presenting the
-                                                 pass in that file (mode 0600)";
+                                                 pass in that file (mode 0600)
+  downdelving pass issue --config <file> --data <dir> --pass-dir <dir> --label <label> [--hours <n>]
+                                                 a new pass for a project account of K7's setting,
+                                                 in <pass-dir>/<label>.pass; takes effect at restart
+  downdelving pass withdraw --config <file> --data <dir> --label <label>
+                                                 withdraw that account's pass; revoked at restart
+  downdelving recover --config <file> --data <dir> --pass-dir <dir> --copy-dir <dir>
+                                                 after an unclean end: check the ledger opens, run
+                                                 integrity_check on a copy of the store, rotate the
+                                                 project passes, and let a held server reopen
+                                                 (RFD 0040 C2)
+  downdelving stop [--pid <n>]                   SIGTERM to the server (process 1 by default, as in
+                                                 its container): a clean stop, and the host restarts it";
 
 enum Cmd {
     Serve {
@@ -69,7 +88,41 @@ enum Cmd {
         /// The pass itself is never an argument.
         pass_file: Option<PathBuf>,
     },
+    PassIssue {
+        config: PathBuf,
+        data: PathBuf,
+        pass_dir: PathBuf,
+        label: String,
+        hours: Option<u64>,
+    },
+    PassWithdraw {
+        config: PathBuf,
+        data: PathBuf,
+        label: String,
+    },
+    Recover {
+        config: PathBuf,
+        data: PathBuf,
+        pass_dir: PathBuf,
+        copy_dir: PathBuf,
+    },
+    Stop {
+        pid: u32,
+    },
     Help,
+}
+
+/// A flag's value as text or a number.
+fn text(p: PathBuf, flag: &str) -> Result<String, String> {
+    p.into_os_string()
+        .into_string()
+        .map_err(|_| format!("{flag} is not text"))
+}
+
+fn number<T: std::str::FromStr>(p: PathBuf, flag: &str) -> Result<T, String> {
+    text(p, flag)?
+        .parse()
+        .map_err(|_| format!("{flag} must be a whole number"))
 }
 
 /// Reads `--name <value>` flags: each in `names` is required, once; each in
@@ -156,6 +209,67 @@ fn parse(args: &[String]) -> Result<Cmd, String> {
                 pass_file: optional.into_iter().next().flatten(),
             })
         }
+        "pass" => match rest.split_first() {
+            Some((mode, rest)) if mode == "issue" => {
+                let (r, o) = flags_optional(
+                    rest,
+                    &["--config", "--data", "--pass-dir", "--label"],
+                    &["--hours"],
+                )?;
+                let mut r = r.into_iter();
+                let (config, data, pass_dir) = (
+                    r.next().unwrap_or_default(),
+                    r.next().unwrap_or_default(),
+                    r.next().unwrap_or_default(),
+                );
+                Ok(Cmd::PassIssue {
+                    config,
+                    data,
+                    pass_dir,
+                    label: text(r.next().unwrap_or_default(), "--label")?,
+                    hours: o
+                        .into_iter()
+                        .next()
+                        .flatten()
+                        .map(|h| number(h, "--hours"))
+                        .transpose()?,
+                })
+            }
+            Some((mode, rest)) if mode == "withdraw" => {
+                let (r, _) = flags_optional(rest, &["--config", "--data", "--label"], &[])?;
+                let mut r = r.into_iter();
+                let (config, data) = (r.next().unwrap_or_default(), r.next().unwrap_or_default());
+                Ok(Cmd::PassWithdraw {
+                    config,
+                    data,
+                    label: text(r.next().unwrap_or_default(), "--label")?,
+                })
+            }
+            _ => Err("pass takes `issue` or `withdraw`".into()),
+        },
+        "recover" => {
+            let (r, _) = flags_optional(
+                rest,
+                &["--config", "--data", "--pass-dir", "--copy-dir"],
+                &[],
+            )?;
+            let mut r = r.into_iter();
+            Ok(Cmd::Recover {
+                config: r.next().unwrap_or_default(),
+                data: r.next().unwrap_or_default(),
+                pass_dir: r.next().unwrap_or_default(),
+                copy_dir: r.next().unwrap_or_default(),
+            })
+        }
+        "stop" => {
+            let (_, o) = flags_optional(rest, &[], &["--pid"])?;
+            Ok(Cmd::Stop {
+                pid: match o.into_iter().next().flatten() {
+                    Some(p) => number(p, "--pid")?,
+                    None => 1,
+                },
+            })
+        }
         "help" | "--help" | "-h" => Ok(Cmd::Help),
         other => Err(format!("unknown command `{other}`")),
     }
@@ -195,6 +309,25 @@ fn cli(args: &[String]) -> u8 {
             Err(e) => Err(e),
         },
         Cmd::Connect { data, pass_file } => connect::run(&data, pass_file.as_deref()),
+        Cmd::PassIssue {
+            config,
+            data,
+            pass_dir,
+            label,
+            hours,
+        } => host::pass_issue(&config, &data, &pass_dir, &label, hours).map(|m| println!("{m}")),
+        Cmd::PassWithdraw {
+            config,
+            data,
+            label,
+        } => host::pass_withdraw(&config, &data, &label).map(|m| println!("{m}")),
+        Cmd::Recover {
+            config,
+            data,
+            pass_dir,
+            copy_dir,
+        } => host::recover(&config, &data, &pass_dir, &copy_dir).map(|m| println!("{m}")),
+        Cmd::Stop { pid } => host::stop(pid).map(|m| println!("{m}")),
     };
     match result {
         Ok(()) => 0,
@@ -274,6 +407,31 @@ mod tests {
     }
 
     #[test]
+    fn parses_the_unattended_host_s_commands() {
+        assert!(matches!(
+            parse(&args("pass issue --label a --config c --data d --pass-dir p")),
+            Ok(Cmd::PassIssue { label, hours: None, .. }) if label == "a"
+        ));
+        assert!(matches!(
+            parse(&args("pass issue --config c --data d --pass-dir p --label b --hours 3")),
+            Ok(Cmd::PassIssue { label, hours: Some(3), .. }) if label == "b"
+        ));
+        assert!(matches!(
+            parse(&args("pass withdraw --config c --data d --label a")),
+            Ok(Cmd::PassWithdraw { label, .. }) if label == "a"
+        ));
+        assert!(matches!(
+            parse(&args("recover --config c --data d --pass-dir p --copy-dir t")),
+            Ok(Cmd::Recover { copy_dir, .. }) if copy_dir.as_os_str() == "t"
+        ));
+        assert!(matches!(parse(&args("stop")), Ok(Cmd::Stop { pid: 1 })));
+        assert!(matches!(
+            parse(&args("stop --pid 42")),
+            Ok(Cmd::Stop { pid: 42 })
+        ));
+    }
+
+    #[test]
     fn parses_commands() {
         assert!(matches!(
             parse(&args("serve --data d --world w")),
@@ -313,6 +471,15 @@ mod tests {
             "connect --data d --pass-file p --pass-file q",
             "connect --data d --pass ddpass1_x",
             "listen",
+            "pass",
+            "pass issue --config c --data d --pass-dir p",
+            "pass issue --config c --data d --pass-dir p --label a --hours x",
+            "pass issue --config c --data d --pass-dir p --label a --pass ddpass1_x",
+            "pass withdraw --config c --data d",
+            "pass rotate --config c --data d --label a",
+            "recover --config c --data d --pass-dir p",
+            "stop --pid x",
+            "stop 1",
         ] {
             assert!(parse(&args(bad)).is_err(), "{bad}");
         }

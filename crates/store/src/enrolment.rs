@@ -279,6 +279,19 @@ pub fn new_account() -> std::io::Result<String> {
     Ok(format!("acct-{}", base32(&bytes)))
 }
 
+/// A new project pass: `ddpass1_` and 256 random bits from the operating
+/// system in lowercase base32 without padding, 52 characters (RFD 0019
+/// M14; RFD 0023 U3), as `scripts/project-pass` makes one. Returned as
+/// bytes so the caller can zero them once written.
+pub fn new_project_pass() -> std::io::Result<Vec<u8>> {
+    let mut bytes = [0u8; 32];
+    File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+    let mut pass = b"ddpass1_".to_vec();
+    pass.extend_from_slice(base32(&bytes).as_bytes());
+    bytes.fill(0);
+    Ok(pass)
+}
+
 /// How many project accounts a test instance may hold: two, as the project
 /// owner answered RFD 0023's O2, so that an attack can check that one cannot
 /// see or act for the other (U1). A third takes his recorded word.
