@@ -11,6 +11,17 @@
 # This directory: CODEOWNERS, the workflows and their scripts.
 /.github/                   @ndouglas
 
+# The check's build: a root cargo config (a test `runner`, say) or a
+# toolchain swap can neuter CI, and deny.toml decides what the supply-chain
+# check allows (controller's ruling, as rfd's C4 list keeps its checker's
+# build files). Cargo.toml and Cargo.lock leave his review; the `deny` and
+# `lockfile` checks still run on them.
+/.cargo/                    @ndouglas
+/rust-toolchain             @ndouglas
+/rust-toolchain.toml        @ndouglas
+/deny.toml                  @ndouglas
+/.deny.toml                 @ndouglas
+
 # Licence files.
 /LICENSE-CC0                @ndouglas
 /UNLICENSE                  @ndouglas
