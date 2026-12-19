@@ -22,8 +22,8 @@
 //!   newline before writing anything.
 //! - *A torn line is named* (c): a run's `start` says `after_torn_line`
 //!   exactly when the log ended in a torn line as the run began, and the
-//!   newline that ends it is never on disk without that `start`, since the
-//!   two are one `write` (server #83).
+//!   newline that ends it is on disk without that `start` only when a kill
+//!   tore their one `write` just after the newline (server #83, #125).
 //! - *The server reopens* (d): every run after a kill reaches an open door,
 //!   and a last run after the loop serves a call and stops cleanly, with a
 //!   `stop` that names no unanswered call and no open session.
@@ -55,10 +55,12 @@
 //! kill between the commit's write and the record's, which a wait at random
 //! rarely hits and a kill on the commit hits most times.
 //!
-//! *Torn lines are written, not caused.* A record is one `write`, which a
-//! kill cannot tear. So after one kill in four the parent appends a strict
-//! prefix of a record, synced, where a power cut part way through an append
-//! could leave one, and the next start must name it (c).
+//! *Torn lines are mostly written, not caused.* A record is one `write`,
+//! which a kill tears only on Linux and only where the record crosses a
+//! page boundary of the file (server #125), so a kill seldom leaves one. So
+//! after one kill in four the parent appends a strict prefix of a record,
+//! synced, where a power cut part way through an append could leave one,
+//! and the next start must name it (c), as it must name one a kill left.
 //!
 //! The store is read from a copy of its files after each kill, so its own
 //! recovery is left to the next server, which may be killed during it.
@@ -301,8 +303,13 @@ struct Stats {
     /// Kills that left an `outcome` not answered to the client.
     outcome_not_answered: u64,
     torn_written: u64,
+    /// Records a kill left in part (see `check`).
+    torn_by_kill: u64,
+    /// Torn lines ended by a newline that a kill left without its `start`.
+    torn_ended_unnamed: u64,
     /// Starts that named a torn line, the last run's included, so that
-    /// `torn_written` is `torn_named` at the loop's end.
+    /// `torn_written + torn_by_kill` is `torn_named + torn_ended_unnamed`
+    /// at the loop's end.
     torn_named: u64,
 }
 
@@ -552,17 +559,26 @@ fn check(s: &Scratch, st: &mut State, sent: &[Sent], stats: &mut Stats) -> Resul
         added = &added[1..];
         if added.is_empty() {
             // (c): the newline is written with the `start` that names the
-            // torn line, in one `write`, which a kill cannot split.
-            return Err("a torn line was ended and no `start` names it".into());
+            // torn line, in one `write`; only a kill that tears that write
+            // just after the newline leaves it alone (see below).
+            stats.torn_ended_unnamed += 1;
         }
     }
     let keep = added.iter().rposition(|&b| b == b'\n').map_or(0, |p| p + 1);
     let (whole, tail) = added.split_at(keep);
+    // A kill can tear a record. On Linux a buffered `write` copies a page
+    // at a time and stops between pages once a fatal signal is pending, so
+    // a record that crosses a page boundary of the file can be left in part
+    // (server #125). The next start must then name it, as it names a line
+    // torn by a power cut (c).
     if !tail.is_empty() {
-        return Err(format!(
-            "a kill tore a record, which one `write` should not allow: {:?}",
-            String::from_utf8_lossy(tail)
-        ));
+        if !tail.starts_with(b"{\"") {
+            return Err(format!(
+                "a run's last bytes are not the start of a record: {:?}",
+                String::from_utf8_lossy(tail)
+            ));
+        }
+        stats.torn_by_kill += 1;
     }
     let mut records = Vec::new();
     for line in whole.split(|&b| b == b'\n').filter(|l| !l.is_empty()) {
@@ -840,14 +856,16 @@ fn kill_loop_of(
     }
     let outcome = outcome
         .and_then(|()| last_run(&s, &mut st, &mut stats).map_err(|w| format!("last run: {w}")));
-    // (c): every torn line written was named by the start after it.
+    // (c): every torn line, written or left by a kill, was named by the
+    // start after it, unless a kill left its ending newline alone.
     let outcome = outcome.and_then(|()| {
-        if stats.torn_named == stats.torn_written {
+        let torn = stats.torn_written + stats.torn_by_kill;
+        if torn == stats.torn_named + stats.torn_ended_unnamed {
             Ok(())
         } else {
             Err(format!(
-                "{} torn lines were written and {} named",
-                stats.torn_written, stats.torn_named
+                "{} torn lines were written or left by kills, {} named and {} ended unnamed",
+                torn, stats.torn_named, stats.torn_ended_unnamed
             ))
         }
     });

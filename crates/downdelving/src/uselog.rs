@@ -97,11 +97,16 @@
 //! created, or reset, to mode 0600, and only ever appended to. A last line
 //! left torn by an earlier run is ended with a newline, so every record
 //! starts on its own line. That newline and the run's `start`, which says
-//! `after_torn_line`, are one `write` and one sync, so a kill cannot leave
-//! the torn line ended but not named (the review of #79, M1; server #83).
-//! A power cut part way through that write, on storage that keeps part of
-//! an unsynced write, may still keep the newline alone, as it may keep part
-//! of any record; the torn line is then ended and no `start` names it.
+//! `after_torn_line`, are one `write` and one sync, so the torn line is
+//! named whenever that `write` is whole (the review of #79, M1; server #83).
+//! One `write` is not always whole, though. A power cut part way through
+//! it, on storage that keeps part of an unsynced write, may keep only part
+//! of it; and on Linux so may a kill, since a buffered `write` copies a page
+//! at a time and stops between pages once a fatal signal is pending, so a
+//! record that crosses a page boundary of the file can be torn (server
+//! #125). Either may leave part of any record, which the next start names,
+//! or the newline alone, and then the torn line is ended and no `start`
+//! names it.
 
 use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions};
