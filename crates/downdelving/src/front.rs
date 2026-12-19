@@ -1724,11 +1724,7 @@ async fn call<F: Future<Output = ()>>(
         Ok(parsed) => parsed,
         Err(TableCallError::BadParams(message)) => return Called::BadParams(message),
         Err(TableCallError::UnknownTool) => {
-            let names: Vec<&str> = table::TABLE
-                .iter()
-                .filter(|r| r.is_tool())
-                .map(|r| r.name)
-                .collect();
+            let names = table::tool_names();
             let (last, rest) = names.split_last().expect("the table has tools");
             let line = Event::new(
                 Kind::Refusal,

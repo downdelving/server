@@ -1027,6 +1027,9 @@ class World:
     def __init__(self, data):
         self.data = os.path.abspath(data)
         self.file = os.path.join(self.data, WORLD_FILE)
+        # The labels of declarations the last `read` set aside because they
+        # left `project_accounts.labels` (RFD 0025 Z17).
+        self.set_aside = []
         self.lock = None
 
     def take(self):
@@ -1112,6 +1115,7 @@ class World:
         if there is none. Refuses anything the server's parser
         (`crates/downdelving/src/project_passes.rs`) would refuse, so a
         rewrite never drops a key or carries a bad one."""
+        self.set_aside = []
         st = lstat_or_none(self.file)
         if st is None:
             return []
@@ -1179,6 +1183,7 @@ class World:
         # checked in its form above, is set aside, as the server sets it
         # aside (its pass revoked at the next start), so `write` leaves it
         # out of the file it rewrites. One never declared is refused above.
+        self.set_aside = [p[0] for p in passes if p[0] not in labels]
         return [p for p in passes if p[0] in labels]
 
     def write(self, labels, passes):
@@ -1309,6 +1314,12 @@ def world_withdraw(args):
     world.take()
     try:
         passes = world.read(labels)
+        if args.label in world.set_aside:
+            raise Refused(
+                f"{args.label} is no longer in `project_accounts.labels`, so its pass is set "
+                f"aside: the server revokes it at the next start (RFD 0025 Z17), and the next "
+                f"rewrite of {world.file} drops its declaration"
+            )
         if not any(p[0] == args.label for p in passes):
             raise Refused(f"no pass is declared for {args.label} in {world.file}")
         world.write(labels, [p for p in passes if p[0] != args.label])
