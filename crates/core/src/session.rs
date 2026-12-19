@@ -1619,13 +1619,35 @@ impl WorldLoop {
             .collect()
     }
 
+    /// Why no character is free to `account`, and whether trying again helps:
+    /// its own hold, other accounts' holds, or nothing it may play at all.
+    fn none_free(&self, account: &str) -> &'static str {
+        if self.held_by(account).is_some() {
+            return "No character is free to this account until its hold ends, a day of world \
+                    time after its character went away. Try again then.";
+        }
+        let played = &self.world.played_character().id;
+        let taken =
+            |c: &String| self.holder(c).is_some() || (!self.sessions.is_empty() && c == played);
+        // A held character is never one the check lets another account
+        // play (`free`, 0009 Y2), so holds are counted whatever it says.
+        if self.world.characters.keys().any(taken) {
+            "No character is free to this account now: every character is held by another account. \
+             A hold ends a day of world time after its session went away, so trying again later \
+             may help."
+        } else {
+            "No character is free to this account: it may play none of this world's characters, \
+             so trying again will not help."
+        }
+    }
+
     /// A refused `attach`, which always names what the account may attach to
     /// (W8), the same on every door (F1).
     fn refuse_attach(&mut self, session: SessionId, line: Event) -> Answer {
         let account = self.accounts[&session].account.clone();
         let names = self.attachable(&account);
         let mut line = if names.is_empty() {
-            line.text("No character is free now. Try again later.")
+            line.text(self.none_free(&account))
         } else {
             line.text("Give attach with one of these characters:")
         };

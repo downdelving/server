@@ -3094,11 +3094,19 @@ async fn a_post_is_kept_until_withdrawn_and_then_in_no_live_file() {
     let notice = a.call(3, "post", args.clone()).await;
     assert_eq!(outcome(&notice), "refused", "{notice}");
     let events = notice["structuredContent"]["events"].as_array().unwrap();
-    assert_eq!(events.len(), 1);
+    assert_eq!(events.len(), 2);
     assert_eq!(events[0]["voice"], "server");
     assert_eq!(
         events[0]["parts"][0]["text"],
         downdelving_core::boards::NOTICE
+    );
+    assert_eq!(events[1]["kind"], "refusal");
+    assert!(
+        events[1]["parts"][0]["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("Your post was not kept yet"),
+        "{notice}"
     );
     kept_nowhere(&f.dir, BOARD_SENTINEL);
 

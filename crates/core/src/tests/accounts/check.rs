@@ -178,6 +178,7 @@ async fn without_a_free_line_no_pooled_character_may_be_played() {
     let said = text(&refused);
     assert!(said.contains("The act play was refused"), "{said}");
     assert!(said.contains("No character is free"), "{said}");
+    assert!(said.contains("trying again will not help"), "{said}");
     assert!(!said.contains(&format!("{WALKER} (")), "{said}");
 
     // A bare attach passes the check, as some line allows play, and its
