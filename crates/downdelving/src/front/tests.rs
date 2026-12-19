@@ -1441,7 +1441,7 @@ async fn opening_events_arrive_with_the_first_call() {
     );
     assert!(
         text.ends_with(
-            "server out: The commands are look, go, attach, detach, say, chat, board,\n.. read, post, comment, vote, withdraw, wait and quit.\n"
+            "server out: The commands are look, go, attach, detach, say, chat, board,\n.. read, post, comment, vote, withdraw and wait; closing the connection is\n.. quit.\n"
         ),
         "{text}"
     );
