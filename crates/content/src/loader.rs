@@ -456,7 +456,10 @@ impl Loader {
                 let first = characters.keys().next().cloned().unwrap_or_default();
                 self.finding(
                     "characters",
-                    format!("{n} played characters; this server attaches every session to the first, `{first}`"),
+                    format!(
+                        "{n} played characters; the milestone door attaches every session to the \
+                         first, `{first}`, and the front door's sessions choose with `attach`"
+                    ),
                 );
             }
         }
@@ -934,6 +937,12 @@ mod tests {
         );
         assert!(has(&f, "areas/a/places/second.md: has no exits"), "{f:?}");
         assert!(has(&f, "2 played characters"), "{f:?}");
+        // The front door's sessions choose (issue #55): the finding must not
+        // say every session plays the first.
+        assert!(
+            has(&f, "the front door's sessions choose with `attach`"),
+            "{f:?}"
+        );
         assert!(has(&f, "notes.txt: not read by this server"), "{f:?}");
         assert!(!has(&f, "README"), "{f:?}");
     }
