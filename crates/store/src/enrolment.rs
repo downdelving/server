@@ -75,7 +75,8 @@
 //!   `project-sessions` and an identifier in its form, and appears once;
 //! - an account has exactly that anchor and purpose, an identifier, label
 //!   and terms in their forms, an identifier and a label not used before,
-//!   and there are at most two in all;
+//!   and there are at most two in all on a test instance, three on a
+//!   served world (RFD 0041);
 //! - a marked ledger holds no binding, so no DID, before the accounts,
 //!   after them or beside them (J2, J5, J6);
 //! - a pass record in a marked ledger names a project account created
@@ -296,6 +297,11 @@ pub fn new_project_pass() -> std::io::Result<Vec<u8>> {
 /// owner answered RFD 0023's O2, so that an attack can check that one cannot
 /// see or act for the other (U1). A third takes his recorded word.
 pub const MAX_PROJECT_ACCOUNTS: usize = 2;
+
+/// How many project accounts a served world's (unmarked) ledger may hold:
+/// three, by RFD 0025 K6.2 ("at most two on one world without his recorded
+/// word") and Z17 as RFD 0041 amends it, which records his word.
+pub const MAX_SERVED_PROJECT_ACCOUNTS: usize = 3;
 
 /// A new test instance identifier: `inst-` and 160 random bits from the
 /// operating system, in base32 (RFD 0023 U2).
@@ -894,9 +900,14 @@ impl Enrolment {
                             "a project account is created after a pass record naming its identifier",
                         );
                     }
-                    if project.len() >= MAX_PROJECT_ACCOUNTS {
+                    let max = if instance.is_some() {
+                        MAX_PROJECT_ACCOUNTS
+                    } else {
+                        MAX_SERVED_PROJECT_ACCOUNTS
+                    };
+                    if project.len() >= max {
                         return shut(
-                            "a ledger holds more than two project accounts (RFD 0023 U1, RFD 0025 K6)",
+                            "a ledger holds more project accounts than it may: two on a test instance (RFD 0023 U1), three on a served world (RFD 0025 K6, Z17 as RFD 0041 amends it)",
                         );
                     }
                     project.push(ProjectAccount {
@@ -1072,9 +1083,14 @@ impl Enrolment {
             .copied()
             .filter(|l| !self.project.iter().any(|p| p.label == *l))
             .collect();
-        if self.project.len() + new.len() > MAX_PROJECT_ACCOUNTS {
+        let max = if self.instance().is_some() {
+            MAX_PROJECT_ACCOUNTS
+        } else {
+            MAX_SERVED_PROJECT_ACCOUNTS
+        };
+        if self.project.len() + new.len() > max {
             return refuse(
-                "a ledger holds at most two project accounts (RFD 0023 U1, RFD 0025 K6)",
+                "a ledger holds at most two project accounts on a test instance (RFD 0023 U1) and three on a served world (RFD 0025 K6, Z17 as RFD 0041 amends it)",
             );
         }
         if new.is_empty() {
