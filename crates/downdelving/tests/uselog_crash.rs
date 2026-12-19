@@ -727,7 +727,7 @@ fn check(s: &Scratch, st: &mut State, sent: &[Sent], stats: &mut Stats) -> Resul
 /// Whether the log ends where a kill can tear a `write`: at a multiple of
 /// 4 KiB, which every page size is.
 fn at_page_boundary(log: &[u8]) -> bool {
-    log.len() % 4096 == 0
+    log.len().is_multiple_of(4096)
 }
 
 /// Appends a strict prefix of a record to `use.log`, synced, as a power cut
