@@ -1027,6 +1027,8 @@ class World:
     def __init__(self, data):
         self.data = os.path.abspath(data)
         self.file = os.path.join(self.data, WORLD_FILE)
+        # Labels whose declarations `read` set aside (RFD 0025 Z17).
+        self.set_aside = []
         self.lock = None
 
     def take(self):
@@ -1179,6 +1181,7 @@ class World:
         # checked in its form above, is set aside, as the server sets it
         # aside (its pass revoked at the next start), so `write` leaves it
         # out of the file it rewrites. One never declared is refused above.
+        self.set_aside = [p[0] for p in passes if p[0] not in labels]
         return [p for p in passes if p[0] in labels]
 
     def write(self, labels, passes):
@@ -1309,11 +1312,21 @@ def world_withdraw(args):
     world.take()
     try:
         passes = world.read(labels)
-        if not any(p[0] == args.label for p in passes):
+        removed = args.label in world.set_aside
+        if not removed and not any(p[0] == args.label for p in passes):
             raise Refused(f"no pass is declared for {args.label} in {world.file}")
         world.write(labels, [p for p in passes if p[0] != args.label])
     finally:
         world.release()
+    if removed:
+        # Issue #126: the label left K7's, so its pass is already set aside;
+        # the rewrite above drops its declaration.
+        print(
+            f"{args.label} is no longer in `project_accounts.labels`, so its pass was already "
+            f"set aside; its declaration is dropped and the server revokes it at the next start "
+            f"(RFD 0025 Z17); {RESTART_WITHDRAW}"
+        )
+        return 0
     print(
         f"the pass for {args.label} is withdrawn; at the next start the server revokes it "
         f"(RFD 0025 Z17); {RESTART_WITHDRAW}"
