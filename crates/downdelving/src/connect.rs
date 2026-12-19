@@ -19,8 +19,8 @@
 //!
 //! # `--pass-file`: the MCP front door (RFD 0012 W5; RFD 0008 I6, step 6)
 //!
-//! *This form lives on the branch `front-door/mcp` only*, as the door it
-//! reaches does (RFD 0012 W1; `crate::front`). Without `--pass-file`,
+//! This form reaches the front door (`crate::front`), which is off unless
+//! the configuration turns it on (RFD 0012 W2). Without `--pass-file`,
 //! `connect` is the milestone door's client (RFD 0011), unchanged.
 //!
 //! With `--pass-file <path>`, `connect` dials the front door's socket,
