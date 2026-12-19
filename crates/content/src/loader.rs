@@ -13,7 +13,7 @@ use crate::format::{
     AreaFile, CharacterFile, FORMAT_VERSION, IDENTIFIER_MAX, PlaceFile, WorldFile, is_exit_name,
     is_slug, split_front_matter,
 };
-use crate::nofollow;
+use crate::nofollow::{self, EntryKind};
 use crate::{Area, Character, Exit, Place, World};
 
 /// The largest file the loader reads, in bytes. A larger one is an error and
@@ -75,19 +75,19 @@ pub struct Report {
 /// looked at fails to open, and a FIFO swapped in does not block; what was
 /// opened is then judged by the handle's own metadata, not the path's. A link
 /// swapped in for a *directory above* the file is refused at the open on
-/// macOS (`O_NOFOLLOW_ANY`). On Linux std cannot refuse it at the open, so
-/// after the open every directory from the root down is looked at again
-/// (none may be a link) and the path must still name the very file opened
-/// (device and inode); only then is the file read and used. What remains on
-/// Linux: someone who can write the tree can have an outside file read if a
-/// directory above the file is a link at the open, a real directory while
-/// the directories are looked at again, and the same link again at the last
-/// check of the path: three transitions, each in the right instant (each
-/// can be one `renameat2(RENAME_EXCHANGE)`). Its text is then parsed as part
-/// of the world. Listing a directory (`read_dir`) follows a link above it in
-/// the same way; the same look after the listing refuses it, needing two
-/// transitions (a link at the listing, a directory at the look), and a
-/// listing reveals names, never contents.
+/// macOS (`O_NOFOLLOW_ANY`) and on Linux 5.6 and later
+/// (`openat2(RESOLVE_NO_SYMLINKS)`, #6). A directory is listed through a
+/// handle opened the same way, so a link above it, or in its place, is
+/// refused at that open too and no outside name is listed. As a second
+/// line, and the only one on a Linux kernel without `openat2`, every
+/// directory from the root down is looked at again after the open (none may
+/// be a link) and the path must still name the very file opened (device and
+/// inode); only then is the file read and used. On such an old kernel what
+/// remains is the window issue 6 described: three transitions in the right
+/// instants (each can be one `renameat2(RENAME_EXCHANGE)`) could have an
+/// outside file read, and two could have outside names listed (never
+/// reported: a listing's problems are recorded only once it is known to be
+/// the tree's).
 ///
 /// Errors: such an entry; a file that is missing, unreadable, too large or
 /// malformed (including an unknown field or a bad slug); an exit name with
@@ -206,44 +206,52 @@ impl Loader {
         let shown = if rel.is_empty() { "." } else { rel };
         #[cfg(test)]
         self.at(Moment::BeforeList, rel);
-        let read = match fs::read_dir(&dir) {
+        #[cfg(not(test))]
+        let refuse_links_above = true;
+        #[cfg(test)]
+        let refuse_links_above = self.refuse_links_above;
+        // Listed through a handle opened as a file is (see `check`), so a
+        // link above the directory, or the directory itself, is refused at
+        // the open where the system can.
+        let read = match nofollow::list_dir(&dir, refuse_links_above) {
             Ok(read) => read,
             Err(e) => {
-                self.error(shown, format!("cannot read directory: {e}"));
+                match self.linked_dir(rel) {
+                    Some((at, why)) if !rel.is_empty() => self.error(at, why),
+                    _ => self.error(shown, format!("cannot read directory: {e}")),
+                }
                 return Vec::new();
             }
         };
         let mut out = Vec::new();
-        for entry in read {
-            let entry = match entry {
-                Ok(entry) => entry,
-                Err(e) => {
-                    self.error(shown, format!("cannot read directory: {e}"));
-                    continue;
-                }
-            };
-            let name = entry.file_name().to_string_lossy().into_owned();
+        // Held back until the listing is known to be the tree's, so that a
+        // listing through a link never puts an outside name in the errors.
+        let mut problems = Vec::new();
+        for (name, kind) in read {
             let path = if rel.is_empty() {
                 name.clone()
             } else {
                 format!("{rel}/{name}")
             };
-            // `DirEntry::file_type` does not follow links.
-            match entry.file_type() {
-                Ok(t) if t.is_symlink() => self.error(path, LINK),
-                Ok(t) if t.is_dir() => out.push((name, Kind::Dir)),
-                Ok(t) if t.is_file() => out.push((name, Kind::File)),
-                Ok(_) => self.error(path, NOT_FILE),
-                Err(e) => self.error(path, format!("cannot be inspected: {e}")),
+            match kind {
+                Ok(EntryKind::Link) => problems.push((path, LINK.to_string())),
+                Ok(EntryKind::Dir) => out.push((name, Kind::Dir)),
+                Ok(EntryKind::File) => out.push((name, Kind::File)),
+                Ok(EntryKind::Other) => problems.push((path, NOT_FILE.to_string())),
+                Err(e) => problems.push((path, format!("cannot be inspected: {e}"))),
             }
         }
-        // The listing went through any link above it; refuse it if there
-        // was one (see `check`).
+        // Where the open could not refuse a link above (a Linux kernel
+        // without `openat2`), the listing went through it; refuse it if there
+        // was one.
         if !rel.is_empty()
             && let Some((at, why)) = self.linked_dir(rel)
         {
             self.error(at, why);
             return Vec::new();
+        }
+        for (path, why) in problems {
+            self.error(path, why);
         }
         out.sort();
         out
@@ -1172,6 +1180,34 @@ mod tests {
             !has(&e, "OUTSIDE-NAME") && !has(&f, "OUTSIDE-NAME"),
             "{e:?} {f:?}"
         );
+    }
+
+    /// #6, the look after a listing on its own: `areas` (above the listed
+    /// directory) is a link to an outside tree when `areas/a` is listed,
+    /// with the refusal at the open turned off, as on a kernel without
+    /// `openat2`. The listing is refused, and no outside name, not even an
+    /// outside link's, reaches the errors or findings.
+    #[test]
+    fn a_link_swapped_in_above_a_listing_reveals_no_name() {
+        let outside = Outside::new("OUTSIDE-TOP.txt", "x");
+        fs::create_dir(outside.0.join("a")).unwrap();
+        fs::write(outside.0.join("a/OUTSIDE-NAME.txt"), "x").unwrap();
+        std::os::unix::fs::symlink("/", outside.0.join("a/OUTSIDE-LINK")).unwrap();
+        let tree = Tree::valid_with(&[]);
+        let (target, dir) = (outside.0.clone(), tree.0.join("areas"));
+        let aside = tree.0.join("areas-aside");
+        let mut done = false;
+        let report = check_with_hook(&tree.0, false, move |moment, rel| {
+            if moment == Moment::BeforeList && rel == "areas/a" && !done {
+                done = true;
+                fs::rename(&dir, &aside).unwrap();
+                std::os::unix::fs::symlink(&target, &dir).unwrap();
+            }
+        });
+        let e = strings(&report.errors);
+        let f = strings(&report.findings);
+        assert!(has(&e, "areas: is a symbolic link"), "{e:?}");
+        assert!(!has(&e, "OUTSIDE") && !has(&f, "OUTSIDE"), "{e:?} {f:?}");
     }
 
     /// Issue 2, made deterministic: `world.toml` is a regular file when it is
