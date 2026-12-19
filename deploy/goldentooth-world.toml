@@ -68,11 +68,11 @@ door = true
 [project_accounts]
 # RFD 0025 K7's setting, on by his word above.
 on = true
-# Z17; his O6, as RFD 0041 amends it: up to three project accounts.
-# `c` (the resident on OpenAI) waits for the ledger's own limit
-# (store MAX_PROJECT_ACCOUNTS, still two) to be raised; naming it here
-# first kept the server shut on Dec 19.
-labels = ["a", "b"]
+# Z17; his O6, as RFD 0041 amends it: three project accounts, `a`,
+# `b` and `c` (c is the resident on OpenAI). Counts are a community
+# function from Dec 19 (RFD 0041 A2). The ledger's limit is the store's
+# MAX_SERVED_PROJECT_ACCOUNTS.
+labels = ["a", "b", "c"]
 # Z18; his O7: a pass lives at most 24 hours from its issue. Sessions
 # rotate them with `downdelving pass issue` and `downdelving stop`.
 lifetime_hours = 24

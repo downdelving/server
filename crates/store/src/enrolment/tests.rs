@@ -509,6 +509,7 @@ const INSTANCE: &str = "inst-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const ACCT_A: &str = "acct-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 const ACCT_B: &str = "acct-cccccccccccccccccccccccccccccccc";
 const ACCT_C: &str = "acct-dddddddddddddddddddddddddddddddd";
+const ACCT_D: &str = "acct-gggggggggggggggggggggggggggggggg";
 
 fn genesis() -> Record {
     Record::Genesis {
@@ -556,7 +557,7 @@ impl Dir {
         self.forge(entries);
         let err = self.replay().expect_err("the server must stay shut").0;
         assert!(err.contains("stays shut"), "{err}");
-        for value in [INSTANCE, ACCT_A, ACCT_B, ACCT_C, "did:plc:"] {
+        for value in [INSTANCE, ACCT_A, ACCT_B, ACCT_C, ACCT_D, "did:plc:"] {
             assert!(!err.contains(value), "{err}");
         }
         err
@@ -1829,26 +1830,33 @@ fn project_accounts_are_created_on_an_unmarked_ledger_beside_a_did() {
     e.admit(1_002, DID_B, Some("1"), "1", &hash(8)).unwrap();
     let other = e.account(DID_B).unwrap();
     assert!(e.project_account_of(other).is_none());
-    // A third project account is refused, and writes nothing.
+    // A third project account is made on a served world (RFD 0041); a
+    // fourth is refused, and writes nothing.
+    e.create_project_accounts(1_003, &["a", "b", "c"], "1")
+        .unwrap();
+    assert_eq!(e.project_accounts().len(), 3);
     let len = d.entries().len();
     let err = e
-        .create_project_accounts(1_003, &["a", "b", "c"], "1")
+        .create_project_accounts(1_004, &["a", "b", "c", "d"], "1")
         .unwrap_err();
-    assert!(err.0.contains("two"), "{err}");
+    assert!(err.0.contains("three on a served world"), "{err}");
     assert_eq!(d.entries().len(), len);
-    assert_eq!(e.project_accounts().len(), 2);
+    assert_eq!(e.project_accounts().len(), 3);
 }
 
 #[test]
-fn a_third_account_keeps_an_unmarked_ledger_shut() {
-    dir("served-third").shut(vec![
+fn a_fourth_account_keeps_an_unmarked_ledger_shut() {
+    // A served world holds three (RFD 0041); a fourth keeps it shut.
+    dir("served-fourth").shut(vec![
         vec![account(ACCT_A, "a"), account(ACCT_B, "b")],
         vec![account(ACCT_C, "c")],
+        vec![account(ACCT_D, "d")],
     ]);
-    dir("served-third-one").shut(vec![vec![
+    dir("served-fourth-one").shut(vec![vec![
         account(ACCT_A, "a"),
         account(ACCT_B, "b"),
         account(ACCT_C, "c"),
+        account(ACCT_D, "d"),
     ]]);
 }
 
@@ -2218,7 +2226,7 @@ impl Dir {
             .expect_err("the server must stay shut")
             .0;
         assert!(err.contains("stays shut"), "{err}");
-        for value in [INSTANCE, ACCT_A, ACCT_B, ACCT_C, "did:plc:"] {
+        for value in [INSTANCE, ACCT_A, ACCT_B, ACCT_C, ACCT_D, "did:plc:"] {
             assert!(!err.contains(value), "{err}");
         }
         holds_no_did_or_hash(&err);
