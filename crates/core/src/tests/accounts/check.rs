@@ -178,6 +178,11 @@ async fn without_a_free_line_no_pooled_character_may_be_played() {
     let said = text(&refused);
     assert!(said.contains("The act play was refused"), "{said}");
     assert!(said.contains("No character is free"), "{said}");
+    assert!(
+        said.replace("\n.. ", " ")
+            .contains("trying again will not help"),
+        "{said}"
+    );
     assert!(!said.contains(&format!("{WALKER} (")), "{said}");
 
     // A bare attach passes the check, as some line allows play, and its
@@ -317,4 +322,30 @@ async fn a_hold_that_ended_unseen_is_told_before_the_tag_test() {
     let took = ask(&w, a, attach(WALKER)).await;
     assert_eq!(took.status, Status::Done, "{}", text(&took));
     assert_eq!(hold(&store, WALKER).unwrap().account, "acct-a");
+}
+
+/// A character held by another account is said to be held only when this
+/// account could play it once free: with no `free` line, waiting never helps,
+/// and the refusal says so even while holds made before stand.
+#[tokio::test]
+async fn a_hold_is_named_only_when_waiting_could_help() {
+    let store = SharedStore::default();
+    let (w, t, _ticks) = begin(pool(1), &store, limits());
+    let a = opened(&w, "acct-a").await;
+    assert_eq!(ask(&w, a, attach(WREN)).await.status, Status::Done);
+    let c = opened(&w, "acct-c").await;
+    assert_eq!(ask(&w, c, attach(WALKER)).await.status, Status::Done);
+    let b = opened(&w, "acct-b").await;
+    let held = text(&ask(&w, b, Request::Attach { character: None }).await).replace("\n.. ", " ");
+    assert!(held.contains("held by other"), "{held}");
+    assert!(held.contains("may help"), "{held}");
+    drop(w);
+    t.join().unwrap();
+
+    let policy = Policy::parse(OWN_ONLY).unwrap();
+    let (w, _t, _ticks) = begin_with(pool(1), &store, limits(), Some(policy));
+    let b = opened(&w, "acct-b").await;
+    let barred = text(&ask(&w, b, Request::Attach { character: None }).await).replace("\n.. ", " ");
+    assert!(barred.contains("will not help"), "{barred}");
+    assert!(!barred.contains("held by"), "{barred}");
 }

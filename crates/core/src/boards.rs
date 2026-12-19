@@ -558,7 +558,17 @@ impl WorldLoop {
             }
             self.renew(session);
             let notice = Event::new(Kind::Notice, Tag::Out, Voice::Server, limits.notice);
-            return Ok(self.answer(session, Status::Refused, vec![notice]));
+            let what = if post.is_some() { "post" } else { "comment" };
+            let unkept = Event::new(
+                Kind::Refusal,
+                Tag::Out,
+                Voice::Server,
+                format!(
+                    "Your {what} was not kept yet: a session's first post or comment only shows \
+                     the notice above. Give it again to keep it."
+                ),
+            );
+            return Ok(self.answer(session, Status::Refused, vec![notice, unkept]));
         }
         let items = &self.live.boards.items;
         let mine = items.values().filter(|i| i.account == account);

@@ -220,7 +220,7 @@ async fn the_notice_comes_first_in_each_session_and_on_a_new_version() {
     ticks.advance(Duration::from_secs(7));
     let a = ask(&w, s, post("ic", "t", SENTINEL)).await;
     assert_eq!(a.status, Status::Refused);
-    assert_eq!(a.events.len(), 1);
+    assert_eq!(a.events.len(), 2);
     let n = &a.events[0];
     assert_eq!(
         (n.kind, n.tag, &n.voice),
@@ -231,6 +231,20 @@ async fn the_notice_comes_first_in_each_session_and_on_a_new_version() {
     assert!(!n.parts[0].quoted);
     assert!(NOTICE.starts_with("Board notice, version 1. What you post or comment is kept"));
     assert!(NOTICE.ends_with("Post or comment again to go ahead."));
+    // A line of its own after the notice says the post was not kept.
+    let kept = &a.events[1];
+    assert_eq!(
+        (kept.kind, kept.tag, &kept.voice),
+        (Kind::Refusal, Tag::Out, &Voice::Server)
+    );
+    assert_eq!(
+        kept.parts
+            .iter()
+            .map(|p| p.text.as_str())
+            .collect::<Vec<_>>()
+            .join(" "),
+        "Your post was not kept yet: a session's first post or comment only shows the notice above. Give it again to keep it."
+    );
     assert!(items(&store).is_empty());
     assert_eq!(store.state.lock().unwrap().boards.notices["acct-a"], (1, 7));
     // Once per session: the second asking is kept.
@@ -240,7 +254,12 @@ async fn the_notice_comes_first_in_each_session_and_on_a_new_version() {
     // A comment first, in a second session of the same account.
     let s2 = labelled(&w, "acct-a", "a").await;
     let a = ask(&w, s2, comment(1, "c")).await;
-    assert_eq!(words(&a), NOTICE);
+    assert_eq!(a.events[0].parts[0].text, NOTICE);
+    assert!(
+        words(&a).contains("Your comment was not kept yet"),
+        "{}",
+        words(&a)
+    );
     assert_eq!(items(&store).len(), 1);
     assert_eq!(ask(&w, s2, comment(1, "c")).await.status, Status::Done);
     // Reading, voting and withdrawing need no notice.
@@ -277,7 +296,10 @@ async fn the_notice_comes_first_in_each_session_and_on_a_new_version() {
     let (w, _t, _ticks) = begin(pool(1), &store, limits);
     let s = labelled(&w, "acct-a", "a").await;
     let a = ask(&w, s, post("ic", "t2", "x")).await;
-    assert_eq!(words(&a), "Board notice, version 2. A later text.");
+    assert_eq!(
+        a.events[0].parts[0].text,
+        "Board notice, version 2. A later text."
+    );
     assert_eq!(store.state.lock().unwrap().boards.notices["acct-a"].0, 2);
     assert_eq!(items(&store).len(), 2);
 }
