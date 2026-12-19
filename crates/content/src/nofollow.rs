@@ -18,7 +18,8 @@
 //!   combined with `O_NOFOLLOW` (`EINVAL`), so it is used instead of it.
 //! - On Linux the same refusal comes from `openat2(RESOLVE_NO_SYMLINKS)`
 //!   (Linux 5.6 and later), called through rustix, which needs no `unsafe`
-//!   here (#6). On an older kernel (`ENOSYS`) the open falls back to
+//!   here (#6). On an older kernel (`ENOSYS`), or under a seccomp filter
+//!   that refuses the call (`EPERM`), the open falls back to
 //!   `O_NOFOLLOW`, and a link above the file is caught only by the loader's
 //!   look after the open.
 //!
@@ -96,8 +97,10 @@ pub fn open_read(path: &Path, anywhere: bool) -> io::Result<File> {
         let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
         match openat2(CWD, path, flags, Mode::empty(), ResolveFlags::NO_SYMLINKS) {
             Ok(fd) => return Ok(File::from(fd)),
-            // Before Linux 5.6: fall back; the loader looks again after.
-            Err(e) if e == rustix::io::Errno::NOSYS => {}
+            // Before Linux 5.6 (`ENOSYS`), or a seccomp filter that does not
+            // know the call (`EPERM`; a read-only open has no other cause of
+            // it): fall back; the loader looks again after.
+            Err(e) if e == rustix::io::Errno::NOSYS || e == rustix::io::Errno::PERM => {}
             Err(e) => return Err(e.into()),
         }
     }

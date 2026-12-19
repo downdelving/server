@@ -84,7 +84,9 @@ pub struct Report {
 /// inode); only then is the file read and used. On such an old kernel what
 /// remains is the window issue 6 described: three transitions in the right
 /// instants (each can be one `renameat2(RENAME_EXCHANGE)`) could have an
-/// outside file read, and two could have outside names listed.
+/// outside file read, and two could have outside names listed (never
+/// reported: a listing's problems are recorded only once it is known to be
+/// the tree's).
 ///
 /// Errors: such an entry; a file that is missing, unreadable, too large or
 /// malformed (including an unknown field or a bad slug); an exit name with
@@ -220,6 +222,9 @@ impl Loader {
             }
         };
         let mut out = Vec::new();
+        // Held back until the listing is known to be the tree's, so that a
+        // listing through a link never puts an outside name in the errors.
+        let mut problems = Vec::new();
         for (name, kind) in read {
             let path = if rel.is_empty() {
                 name.clone()
@@ -227,20 +232,24 @@ impl Loader {
                 format!("{rel}/{name}")
             };
             match kind {
-                Ok(EntryKind::Link) => self.error(path, LINK),
+                Ok(EntryKind::Link) => problems.push((path, LINK.to_string())),
                 Ok(EntryKind::Dir) => out.push((name, Kind::Dir)),
                 Ok(EntryKind::File) => out.push((name, Kind::File)),
-                Ok(EntryKind::Other) => self.error(path, NOT_FILE),
-                Err(e) => self.error(path, format!("cannot be inspected: {e}")),
+                Ok(EntryKind::Other) => problems.push((path, NOT_FILE.to_string())),
+                Err(e) => problems.push((path, format!("cannot be inspected: {e}"))),
             }
         }
-        // Where the open could not refuse a link above (Linux before 5.6),
-        // the listing went through it; refuse it if there was one.
+        // Where the open could not refuse a link above (a Linux kernel
+        // without `openat2`), the listing went through it; refuse it if there
+        // was one.
         if !rel.is_empty()
             && let Some((at, why)) = self.linked_dir(rel)
         {
             self.error(at, why);
             return Vec::new();
+        }
+        for (path, why) in problems {
+            self.error(path, why);
         }
         out.sort();
         out
@@ -1153,6 +1162,34 @@ mod tests {
             !has(&e, "OUTSIDE-NAME") && !has(&f, "OUTSIDE-NAME"),
             "{e:?} {f:?}"
         );
+    }
+
+    /// #6, the look after a listing on its own: `areas` (above the listed
+    /// directory) is a link to an outside tree when `areas/a` is listed,
+    /// with the refusal at the open turned off, as on a kernel without
+    /// `openat2`. The listing is refused, and no outside name, not even an
+    /// outside link's, reaches the errors or findings.
+    #[test]
+    fn a_link_swapped_in_above_a_listing_reveals_no_name() {
+        let outside = Outside::new("OUTSIDE-TOP.txt", "x");
+        fs::create_dir(outside.0.join("a")).unwrap();
+        fs::write(outside.0.join("a/OUTSIDE-NAME.txt"), "x").unwrap();
+        std::os::unix::fs::symlink("/", outside.0.join("a/OUTSIDE-LINK")).unwrap();
+        let tree = Tree::valid_with(&[]);
+        let (target, dir) = (outside.0.clone(), tree.0.join("areas"));
+        let aside = tree.0.join("areas-aside");
+        let mut done = false;
+        let report = check_with_hook(&tree.0, false, move |moment, rel| {
+            if moment == Moment::BeforeList && rel == "areas/a" && !done {
+                done = true;
+                fs::rename(&dir, &aside).unwrap();
+                std::os::unix::fs::symlink(&target, &dir).unwrap();
+            }
+        });
+        let e = strings(&report.errors);
+        let f = strings(&report.findings);
+        assert!(has(&e, "areas: is a symbolic link"), "{e:?}");
+        assert!(!has(&e, "OUTSIDE") && !has(&f, "OUTSIDE"), "{e:?} {f:?}");
     }
 
     /// Issue 2, made deterministic: `world.toml` is a regular file when it is
