@@ -101,10 +101,11 @@ pub fn bind_interface(data: &Path, iface: &Interface) -> Result<UnixListener, St
 /// path names, and a FUSE file system served by libfuse's high-level API
 /// (LazyFS, under the `crash` check) gives a second name its own inode, so
 /// a linked name reaches no listener; a rename keeps the inode on native
-/// file systems and on FUSE alike. A plain `rename(2)` would replace a file at
-/// `path`, which `bind(2)` refuses, so `path` is checked above and the
-/// rename itself refuses a taken `path` ([`rename_noreplace`], #89). The working name is no longer than the socket's own,
-/// so no path that fits the socket-address limit is refused for its sake.
+/// file systems and on FUSE alike. A plain `rename(2)` would replace a file
+/// at `path`, which `bind(2)` refuses, so `path` is checked above and the
+/// rename itself refuses a taken `path` ([`rename_noreplace`], #89). The
+/// working name is no longer than the socket's own, so no path that fits
+/// the socket-address limit is refused for its sake.
 fn bind_socket(
     data: &Path,
     socket_dir: &str,
@@ -172,11 +173,12 @@ fn bind_socket(
 
 /// Renames `from` to `to` unless something is already at `to`, which is
 /// then left alone and reported as `AlreadyExists` (#89). On Linux this is
-/// one `renameat2(RENAME_NOREPLACE)`, on macOS one `renamex_np(RENAME_EXCL)`
+/// one `renameat2(RENAME_NOREPLACE)`, on macOS one `renameatx_np(RENAME_EXCL)`
 /// (both through rustix, so no `unsafe`): the check and the rename are a
 /// single step, as `bind(2)`'s refusal of a taken path was. Where the call
 /// or its flag is unsupported (another Unix, or a file system that refuses
-/// the flag with `EINVAL`, as a FUSE file system may), it falls back to
+/// the flag with `EINVAL` or `ENOTSUP`, as a FUSE file system may; LazyFS,
+/// under the `crash` check, refuses every flag with `EINVAL`), it falls back to
 /// checking `to` and then renaming; between those two only this user,
 /// inside a directory only it can write, could put anything at `to`.
 fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
@@ -186,7 +188,11 @@ fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
         use rustix::io::Errno;
         match renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE) {
             Ok(()) => return Ok(()),
-            Err(e) if e == Errno::INVAL || e == Errno::NOSYS || e == Errno::NOTSUP => {}
+            Err(e)
+                if e == Errno::INVAL
+                    || e == Errno::NOSYS
+                    || e == Errno::NOTSUP
+                    || e == Errno::OPNOTSUPP => {}
             Err(e) => return Err(e.into()),
         }
     }
@@ -1188,7 +1194,9 @@ pub(crate) mod tests {
     }
 
     /// #89: the rename into place refuses a taken name in the same step,
-    /// leaving both names as they were, and so does its fallback.
+    /// leaving both names as they were, and so does its fallback. That the
+    /// flagged call drops to the fallback on `EINVAL` is exercised by the
+    /// `crash` check, whose LazyFS refuses rename flags.
     #[test]
     fn the_rename_into_place_never_replaces() {
         let dir = scratch("noreplace");
