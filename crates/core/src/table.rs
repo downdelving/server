@@ -308,11 +308,9 @@ impl Row {
     }
 }
 
-/// The longest identifier an argument takes, in characters. An engine
-/// default, well inside W22's 4,096 bytes for a line, so a door's transport
-/// takes the longest command whole; nothing in the content format bounds an
-/// identifier's length.
-pub const IDENTIFIER_MAX: usize = 200;
+/// The longest identifier an argument takes, in characters; defined with the
+/// content format, whose `check` holds exit names to it (server #8).
+pub use downdelving_content::format::IDENTIFIER_MAX;
 
 /// The longest text `say` takes, in characters, counted after runs of spaces
 /// are folded to one (RFD 0012 W22; RFD 0027 S2).
