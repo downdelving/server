@@ -1233,6 +1233,17 @@ impl WorldLoop {
         })
     }
 
+    /// Whether the check would allow `account` to play `character` if no
+    /// other account held it. A held character is never `free` to another
+    /// account (0009 Y2), so `may_play` alone can't say whether waiting helps.
+    fn may_play_if_free(&self, account: &str, character: &str) -> bool {
+        let subject = Subject::Character(character.to_string());
+        check::allowed(self.policy.as_ref(), account, Act::Play, |c| match c {
+            Condition::Free => self.world.characters.contains_key(character),
+            other => self.condition_holds(account, &subject, other),
+        })
+    }
+
     /// A refusal for the wrong state, which names the state (W17) and says
     /// what may be given next (W14). `attached` is the character the
     /// session plays, if any.
@@ -1623,18 +1634,21 @@ impl WorldLoop {
     /// its own hold, other accounts' holds, or nothing it may play at all.
     fn none_free(&self, account: &str) -> &'static str {
         if self.held_by(account).is_some() {
-            return "No character is free to this account until its hold ends, a day of world \
-                    time after its character went away. Try again then.";
+            return "No other character is free to this account while it holds one.";
         }
         let played = &self.world.played_character().id;
         let taken =
-            |c: &String| self.holder(c).is_some() || (!self.sessions.is_empty() && c == played);
-        // A held character is never one the check lets another account
-        // play (`free`, 0009 Y2), so holds are counted whatever it says.
-        if self.world.characters.keys().any(taken) {
-            "No character is free to this account now: every character is held by another account. \
-             A hold ends a day of world time after its session went away, so trying again later \
-             may help."
+            |c: &&String| self.holder(c).is_some() || (!self.sessions.is_empty() && *c == played);
+        if self
+            .world
+            .characters
+            .keys()
+            .filter(taken)
+            .any(|c| self.may_play_if_free(account, c))
+        {
+            "No character is free to this account now: those it may play are held by other \
+             accounts. A hold ends a day of world time after its session went away, so trying \
+             again later may help."
         } else {
             "No character is free to this account: it may play none of this world's characters, \
              so trying again will not help."

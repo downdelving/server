@@ -222,10 +222,10 @@ async fn two_accounts_cannot_hold_one_character() {
         "{}",
         text(&none)
     );
-    // It says why, and that trying again later may help (the rendered
-    // text wraps, so short phrases are looked for).
-    assert!(text(&none).contains("is held by"), "{}", text(&none));
-    assert!(text(&none).contains("may help"), "{}", text(&none));
+    // It says why, and that trying again later may help.
+    let why = text(&none).replace("\n.. ", " ");
+    assert!(why.contains("held by other accounts"), "{why}");
+    assert!(why.contains("trying again later may help"), "{why}");
 
     // An unknown character is refused with the list.
     let unknown = ask(&w, b, Request::Detach).await;
@@ -599,8 +599,11 @@ async fn a_hold_on_a_removed_character_still_counts() {
     let said = text(&refused);
     assert!(said.contains("no longer in the world"), "{said}");
     assert!(said.contains(&format!("> {WREN}")), "{said}");
-    assert!(said.contains("No character is free"), "{said}");
-    assert!(said.contains("until its hold ends"), "{said}");
+    assert!(said.contains("No other character is free"), "{said}");
+    assert!(
+        said.replace("\n.. ", " ").contains("while it holds one"),
+        "{said}"
+    );
     assert!(!said.contains(&format!("{WALKER} (")), "{said}");
 
     // Another account may take Walker meanwhile.
