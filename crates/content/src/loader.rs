@@ -10,7 +10,8 @@ use std::path::{Path, PathBuf};
 use serde::de::DeserializeOwned;
 
 use crate::format::{
-    AreaFile, CharacterFile, FORMAT_VERSION, PlaceFile, WorldFile, is_slug, split_front_matter,
+    AreaFile, CharacterFile, FORMAT_VERSION, IDENTIFIER_MAX, PlaceFile, WorldFile, is_exit_name,
+    is_slug, split_front_matter,
 };
 use crate::nofollow;
 use crate::{Area, Character, Exit, Place, World};
@@ -90,7 +91,8 @@ pub struct Report {
 ///
 /// Errors: such an entry; a file that is missing, unreadable, too large or
 /// malformed (including an unknown field or a bad slug); an exit name with
-/// space at either end; an exit whose destination is not a place; two
+/// space at either end, or one `go` cannot take ([`is_exit_name`]); an exit
+/// whose destination is not a place; two
 /// exits of one place with the same name; a start place that is missing or not
 /// a place; a place that cannot be reached from any start place; no played
 /// character; a format version or clock scale this server cannot use.
@@ -621,6 +623,13 @@ impl Loader {
                     self.error(
                         &rel,
                         format!("exit name `{}` has space at either end", exit.name),
+                    );
+                } else if !is_exit_name(name) {
+                    self.error(
+                        &rel,
+                        format!(
+                            "exit name `{name}` is not one `go` can take: it must be ASCII letters, digits and single hyphens, such as `east` or `long-hall`, or such names joined by `/`, at most {IDENTIFIER_MAX} characters"
+                        ),
                     );
                 } else if !seen.insert(name.to_ascii_lowercase()) {
                     self.error(&rel, format!("two exits are named `{name}`"));
@@ -1246,6 +1255,16 @@ mod tests {
             has(&e, "areas/a/places/second.md: is neither a regular file"),
             "{e:?}"
         );
+    }
+
+    #[test]
+    fn an_exit_name_go_cannot_take_is_an_error() {
+        let bad = FIRST.replace("name = \"east\"", "name = \"North Gate\"");
+        let tree = Tree::valid_with(&[("areas/a/places/first.md", &bad)]);
+        assert!(has(
+            &errors(&tree),
+            "exit name `North Gate` is not one `go` can take"
+        ));
     }
 
     #[test]
