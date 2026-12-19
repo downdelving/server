@@ -209,6 +209,7 @@ dependencies = [
 name = "downdelving-content"
 version = "0.1.0"
 dependencies = [
+ "rustix",
  "serde",
  "toml",
 ]
