@@ -48,7 +48,7 @@
 //! # front door on plain `serve` needs it (RFD 0022 S5), and it refuses the
 //! # porter's interface (Q4).
 //! on = true                   # only `true`; removing the table is "off"
-//! labels = ["a", "b"]         # Z17, O6: one or two project accounts
+//! labels = ["a", "b", "c"]    # Z17 (O6, RFD 0041): one to three project accounts
 //! lifetime_hours = 24         # Z18, O7: 1 to 168 (K6.3's ceiling, in code)
 //!
 //! [boards]
@@ -184,7 +184,7 @@ pub struct Config {
 /// (`crate::project_passes`; RFD 0022 S6).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProjectAccounts {
-    /// One or two labels, in the file's order.
+    /// One to three labels, in the file's order (Z17, RFD 0041).
     pub labels: Vec<String>,
     /// The longest a pass issued at a start may live, in seconds.
     pub lifetime: u64,
@@ -354,10 +354,10 @@ fn project_accounts(t: &Table, config: &Config) -> Result<Option<ProjectAccounts
         );
     }
     let labels = match k7.get("labels") {
-        Some(Value::Array(a)) if (1..=2).contains(&a.len()) => a,
+        Some(Value::Array(a)) if (1..=3).contains(&a.len()) => a,
         _ => {
             return Err(
-                "`project_accounts.labels` must list one or two project accounts' labels (RFD 0025 Z17; O6)"
+                "`project_accounts.labels` must list one to three project accounts' labels (RFD 0025 Z17; O6; RFD 0041)"
                     .into(),
             );
         }
@@ -815,7 +815,12 @@ mod tests {
         assert!(c.project_accounts.is_some() && c.mcp.is_some());
         assert_eq!(c.porter, None);
         // One label; the lifetime's bounds, 1 hour and K6.3's 7 days.
-        for (labels, hours) in [("[\"a\"]", 1), ("[\"b\"]", 168), ("[\"a\", \"b\"]", 24)] {
+        for (labels, hours) in [
+            ("[\"a\"]", 1),
+            ("[\"b\"]", 168),
+            ("[\"a\", \"b\"]", 24),
+            ("[\"a\", \"b\", \"c\"]", 24),
+        ] {
             let text = format!(
                 "{SERVED}[project_accounts]\non = true\nlabels = {labels}\nlifetime_hours = {hours}\n"
             );
@@ -875,7 +880,7 @@ mod tests {
             ("on = true\nlifetime_hours = 24\n", "labels"),
             ("on = true\nlabels = []\nlifetime_hours = 24\n", "labels"),
             (
-                "on = true\nlabels = [\"a\", \"b\", \"c\"]\nlifetime_hours = 24\n",
+                "on = true\nlabels = [\"a\", \"b\", \"c\", \"d\"]\nlifetime_hours = 24\n",
                 "labels",
             ),
             (
@@ -1252,7 +1257,7 @@ mod tests {
     }
 
     /// His world on Goldentooth, `deploy/goldentooth-world.toml` (RFD 0040
-    /// C2): the front door, K7's setting (`a` and `b`, 24 hours), the boards
+    /// C2): the front door, K7's setting (`a`, `b` and `c`, RFD 0041; 24 hours), the boards
     /// and `[host] unattended` on; the porter's interface off by its
     /// absence; the second copy on the SD card's mount; the policy beside it
     /// and the same lines as the scratch profile's.
@@ -1265,7 +1270,7 @@ mod tests {
         assert_eq!(
             config.project_accounts,
             Some(ProjectAccounts {
-                labels: vec!["a".into(), "b".into()],
+                labels: vec!["a".into(), "b".into(), "c".into()],
                 lifetime: 24 * 3600,
             })
         );
