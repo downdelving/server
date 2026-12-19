@@ -506,11 +506,7 @@ fn opening(at_opening: &AtOpening, found: bool) -> Vec<Event> {
     )));
     // `quit` is no command a session gives (W10): on the front door closing
     // the connection is quit (W15), so the opening says so instead.
-    let names: Vec<&str> = table::TABLE
-        .iter()
-        .filter(|row| row.is_tool())
-        .map(|row| row.name)
-        .collect();
+    let names = table::tool_names();
     let (last, rest) = names.split_last().expect("the table has commands");
     events.push(notice(&format!(
         "The commands are {} and {last}; closing the connection is quit.",
