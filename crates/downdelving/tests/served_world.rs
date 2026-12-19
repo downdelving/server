@@ -428,22 +428,22 @@ fn k7_is_refused_with_scratch_configuration() {
     assert_eq!(tree(&s.data()), before);
 }
 
-/// A third label in K7's setting is refused by the configuration (Z17,
-/// O6).
+/// A fourth label in K7's setting is refused by the configuration (Z17,
+/// O6, as RFD 0041 amends it: one to three).
 #[test]
-fn a_third_label_in_k7_is_refused() {
-    let s = Scratch::new("sw-k7-third");
+fn a_fourth_label_in_k7_is_refused() {
+    let s = Scratch::new("sw-k7-fourth");
     let path = config_at(
         &s,
         &s.root.join("second/ledger"),
         &On {
             door: true,
-            k7: Some("[\"a\", \"b\", \"c\"]"),
+            k7: Some("[\"a\", \"b\", \"c\", \"d\"]"),
             interface: false,
             terms: "1",
         },
     );
-    refused(&s, &path, "one or two");
+    refused(&s, &path, "one to three");
     assert_eq!(tree(&s.data()), BTreeMap::new());
 }
 
