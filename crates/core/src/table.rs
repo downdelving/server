@@ -308,11 +308,9 @@ impl Row {
     }
 }
 
-/// The longest identifier an argument takes, in characters. An engine
-/// default, well inside W22's 4,096 bytes for a line, so a door's transport
-/// takes the longest command whole; nothing in the content format bounds an
-/// identifier's length.
-pub const IDENTIFIER_MAX: usize = 200;
+/// The longest identifier an argument takes, in characters; defined with the
+/// content format, whose `check` holds exit names to it (server #8).
+pub use downdelving_content::format::IDENTIFIER_MAX;
 
 /// The longest text `say` takes, in characters, counted after runs of spaces
 /// are folded to one (RFD 0012 W22; RFD 0027 S2).
@@ -606,10 +604,15 @@ pub fn find(word: &str) -> Option<&'static Row> {
     TABLE.iter().find(|row| row.name.eq_ignore_ascii_case(word))
 }
 
-/// The table's command names, in order, for the answer to a line that
-/// matches nothing (W10).
-pub fn names() -> Vec<&'static str> {
-    TABLE.iter().map(|row| row.name).collect()
+/// The names of the table's tools, in order: every row but `quit`, which on
+/// MCP is closing the connection (W15). The opening and the refusal of an
+/// unknown tool both list them.
+pub fn tool_names() -> Vec<&'static str> {
+    TABLE
+        .iter()
+        .filter(|row| row.is_tool())
+        .map(|row| row.name)
+        .collect()
 }
 
 #[cfg(test)]
@@ -722,10 +725,10 @@ mod tests {
             assert!(find(word).is_none(), "{word:?}");
         }
         assert_eq!(
-            names(),
+            tool_names(),
             [
                 "look", "go", "attach", "detach", "say", "chat", "board", "read", "post",
-                "comment", "vote", "withdraw", "wait", "quit"
+                "comment", "vote", "withdraw", "wait"
             ]
         );
     }

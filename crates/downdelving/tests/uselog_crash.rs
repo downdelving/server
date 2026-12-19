@@ -22,8 +22,9 @@
 //!   newline before writing anything.
 //! - *A torn line is named* (c): a run's `start` says `after_torn_line`
 //!   exactly when the log ended in a torn line as the run began, and the
-//!   newline that ends it is never on disk without that `start`, since the
-//!   two are one `write` (server #83).
+//!   newline that ends it is on disk without that `start` only when a kill
+//!   tore their one `write` at a page boundary just after the newline
+//!   (server #83, #125).
 //! - *The server reopens* (d): every run after a kill reaches an open door,
 //!   and a last run after the loop serves a call and stops cleanly, with a
 //!   `stop` that names no unanswered call and no open session.
@@ -55,10 +56,12 @@
 //! kill between the commit's write and the record's, which a wait at random
 //! rarely hits and a kill on the commit hits most times.
 //!
-//! *Torn lines are written, not caused.* A record is one `write`, which a
-//! kill cannot tear. So after one kill in four the parent appends a strict
-//! prefix of a record, synced, where a power cut part way through an append
-//! could leave one, and the next start must name it (c).
+//! *Torn lines are mostly written, not caused.* A record is one `write`,
+//! which a kill tears only on Linux and only where the record crosses a
+//! page boundary of the file (server #125), so a kill seldom leaves one. So
+//! after one kill in four the parent appends a strict prefix of a record,
+//! synced, where a power cut part way through an append could leave one,
+//! and the next start must name it (c), as it must name one a kill left.
 //!
 //! The store is read from a copy of its files after each kill, so its own
 //! recovery is left to the next server, which may be killed during it.
@@ -301,8 +304,13 @@ struct Stats {
     /// Kills that left an `outcome` not answered to the client.
     outcome_not_answered: u64,
     torn_written: u64,
+    /// Records a kill left in part (see `check`).
+    torn_by_kill: u64,
+    /// Torn lines ended by a newline that a kill left without its `start`.
+    torn_ended_unnamed: u64,
     /// Starts that named a torn line, the last run's included, so that
-    /// `torn_written` is `torn_named` at the loop's end.
+    /// `torn_written + torn_by_kill` is `torn_named + torn_ended_unnamed`
+    /// at the loop's end.
     torn_named: u64,
 }
 
@@ -552,17 +560,35 @@ fn check(s: &Scratch, st: &mut State, sent: &[Sent], stats: &mut Stats) -> Resul
         added = &added[1..];
         if added.is_empty() {
             // (c): the newline is written with the `start` that names the
-            // torn line, in one `write`, which a kill cannot split.
-            return Err("a torn line was ended and no `start` names it".into());
+            // torn line, in one `write`; only a kill that tears that write
+            // at a page boundary just after the newline leaves it alone
+            // (see below).
+            if !at_page_boundary(&now) {
+                return Err("a torn line was ended and no `start` names it".into());
+            }
         }
     }
     let keep = added.iter().rposition(|&b| b == b'\n').map_or(0, |p| p + 1);
     let (whole, tail) = added.split_at(keep);
+    // A torn line ended by a newline whose `start` is not whole (the newline
+    // alone, or a torn `start`) is ended, and no `start` names it.
+    if torn && now.len() > st.log.len() && whole.is_empty() {
+        stats.torn_ended_unnamed += 1;
+    }
+    // A kill can tear a record. On Linux a buffered `write` copies a page
+    // at a time and stops between pages once a fatal signal is pending, so
+    // a record that crosses a page boundary of the file can be left in part,
+    // ending at that boundary (server #125). The next start must then name
+    // it, as it names a line torn by a power cut (c); `tear` adds no second
+    // torn piece, as the log no longer ends in a newline.
     if !tail.is_empty() {
-        return Err(format!(
-            "a kill tore a record, which one `write` should not allow: {:?}",
-            String::from_utf8_lossy(tail)
-        ));
+        if !tail.starts_with(b"{") || !at_page_boundary(&now) {
+            return Err(format!(
+                "a kill tore a record other than at a page boundary, which one `write` should not allow: {:?}",
+                String::from_utf8_lossy(tail)
+            ));
+        }
+        stats.torn_by_kill += 1;
     }
     let mut records = Vec::new();
     for line in whole.split(|&b| b == b'\n').filter(|l| !l.is_empty()) {
@@ -700,6 +726,28 @@ fn check(s: &Scratch, st: &mut State, sent: &[Sent], stats: &mut Stats) -> Resul
     }
     st.log = now;
     Ok(())
+}
+
+/// (c): every torn line, written or left by a kill, was named by the start
+/// after it, unless a kill tore that start's `write` after the newline that
+/// ends the torn line.
+fn torn_lines_add_up(stats: &Stats) -> Result<(), String> {
+    let torn = stats.torn_written + stats.torn_by_kill;
+    if torn == stats.torn_named + stats.torn_ended_unnamed {
+        Ok(())
+    } else {
+        Err(format!(
+            "{torn} torn lines were written or left by kills, {} named and {} ended unnamed",
+            stats.torn_named, stats.torn_ended_unnamed
+        ))
+    }
+}
+
+/// Whether the log ends where a kill can tear a `write`: at a multiple of
+/// 4 KiB. Larger pages (16 or 64 KiB) are multiples of 4 KiB, so this holds
+/// for them too.
+fn at_page_boundary(log: &[u8]) -> bool {
+    log.len().is_multiple_of(4096)
 }
 
 /// Appends a strict prefix of a record to `use.log`, synced, as a power cut
@@ -840,17 +888,7 @@ fn kill_loop_of(
     }
     let outcome = outcome
         .and_then(|()| last_run(&s, &mut st, &mut stats).map_err(|w| format!("last run: {w}")));
-    // (c): every torn line written was named by the start after it.
-    let outcome = outcome.and_then(|()| {
-        if stats.torn_named == stats.torn_written {
-            Ok(())
-        } else {
-            Err(format!(
-                "{} torn lines were written and {} named",
-                stats.torn_written, stats.torn_named
-            ))
-        }
-    });
+    let outcome = outcome.and_then(|()| torn_lines_add_up(&stats));
     if let Err(why) = outcome {
         // Kept for a look: the scratch directory removes itself on drop.
         let kept = base.join(format!("dd-uselog-crash-{seed:x}"));
@@ -969,4 +1007,82 @@ fn lazyfs_clear_cache() {
     };
     let stats = kill_loop_of(Path::new(&dir), "ulz", iterations, &mut clear);
     assert_eq!(stats.iterations, iterations);
+}
+
+/// The torn ends `check` takes from a kill, on logs made by hand, since the
+/// loop meets them only by a rare kill on Linux (server #125): a record
+/// torn at a page boundary is counted and must be named by the next start;
+/// one torn elsewhere, or not the start of a record, is refused; and so is
+/// a torn line ended by a newline alone, unless the newline ends a page.
+#[test]
+fn check_takes_only_kill_tears_at_page_boundaries() {
+    let s = Scratch::new("ulc");
+    // A line that ends `pad` bytes short of a page, `\n` included.
+    let line = |pad: usize| {
+        let mut b = vec![b'x'; 4096 - pad - 1];
+        b.push(b'\n');
+        b
+    };
+    let run = |before: &[u8], added: &[u8]| {
+        let mut st = State {
+            log: before.to_vec(),
+            room: 0,
+            call_time: Duration::from_millis(10),
+        };
+        let mut stats = Stats::default();
+        let mut now = before.to_vec();
+        now.extend_from_slice(added);
+        fs::write(use_log(&s), &now).unwrap();
+        check(&s, &mut st, &[], &mut stats).map(|()| (stats, st.log == now))
+    };
+
+    let (stats, kept) = run(&line(7), br#"{"call""#).expect("a tear at a page boundary");
+    assert_eq!((stats.torn_by_kill, kept), (1, true));
+    let (stats, _) = run(&line(1), b"{").expect("a tear after the record's first byte");
+    assert_eq!(stats.torn_by_kill, 1);
+    assert!(
+        run(&line(8), br#"{"call""#).is_err(),
+        "a tear off a page boundary"
+    );
+    assert!(
+        run(&line(7), b"garbage").is_err(),
+        "a tail that is no record"
+    );
+
+    // A torn line, then a newline alone.
+    let mut torn = line(0);
+    torn.truncate(4095);
+    let (stats, _) = run(&torn, b"\n").expect("a newline that ends a page");
+    assert_eq!((stats.torn_ended_unnamed, stats.torn_by_kill), (1, 0));
+    torn.truncate(4094);
+    assert!(
+        run(&torn, b"\n").is_err(),
+        "a newline alone off a page boundary"
+    );
+    // The line torn before was named by nothing; the tally holds once it
+    // is counted as torn.
+    let tally = Stats {
+        torn_written: 1,
+        ..stats
+    };
+    assert_eq!(torn_lines_add_up(&tally), Ok(()));
+
+    // A torn line, then the newline and part of a `start`, torn at a page
+    // boundary: the old line is ended unnamed, and the new one is torn.
+    let mut torn = line(0);
+    torn.truncate(4096 - 8);
+    let (stats, _) = run(&torn, b"\n{\"call\"").expect("a `start` torn at a page boundary");
+    assert_eq!((stats.torn_ended_unnamed, stats.torn_by_kill), (1, 1));
+    // The next start names the second.
+    let tally = Stats {
+        torn_written: 1,
+        torn_named: 1,
+        ..stats
+    };
+    assert_eq!(torn_lines_add_up(&tally), Ok(()));
+    let unnamed_missed = Stats {
+        torn_ended_unnamed: 0,
+        ..tally
+    };
+    assert!(torn_lines_add_up(&unnamed_missed).is_err());
 }

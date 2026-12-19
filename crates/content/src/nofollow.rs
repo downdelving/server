@@ -1,8 +1,7 @@
-//! Opening a file without following a link, with std alone.
+//! Opening a file or listing a directory without following a link.
 //!
-//! std names no `O_NOFOLLOW`, and this workspace forbids `unsafe`, so neither
-//! the `libc` crate's calls (`openat`, `openat2`) nor its constants are used.
-//! The flags are passed through `OpenOptionsExt::custom_flags`, with their
+//! std names no `O_NOFOLLOW`, and this workspace forbids `unsafe`. The
+//! flags are passed through `OpenOptionsExt::custom_flags`, with their
 //! values for each supported target written out here (checked against `libc`
 //! 0.2.191). A target not listed does not build, rather than build without
 //! the guard; `tests` proves on every target the suite runs on that the
@@ -16,10 +15,16 @@
 //!   writer. It changes nothing for a regular file.
 //! - [`NOFOLLOW_ANY`] (macOS only; 0 elsewhere): the open fails if *any*
 //!   component of the path is a link, the last included. macOS refuses it
-//!   combined with `O_NOFOLLOW` (`EINVAL`), so it is used instead of it. Linux has this only through
-//!   `openat2(RESOLVE_NO_SYMLINKS)`, which std cannot reach, so there a link
-//!   in a directory above the file is caught only by looking again after the
-//!   open (see the loader).
+//!   combined with `O_NOFOLLOW` (`EINVAL`), so it is used instead of it.
+//! - On Linux the same refusal comes from `openat2(RESOLVE_NO_SYMLINKS)`
+//!   (Linux 5.6 and later), called through rustix, which needs no `unsafe`
+//!   here (#6). On an older kernel (`ENOSYS`), or under a seccomp filter
+//!   that refuses the call (`EPERM`), the open falls back to
+//!   `O_NOFOLLOW`, and a link above the file is caught only by the loader's
+//!   look after the open.
+//!
+//! [`list_dir`] lists a directory through a handle opened the same way, so
+//! a link swapped in above it is refused at the open rather than followed.
 
 use std::fs::{File, OpenOptions};
 use std::io;
@@ -86,6 +91,19 @@ pub const NOFOLLOW_ANY: i32 = 0;
 /// The caller must still check what it opened (`File::metadata`): this
 /// returns a FIFO, socket or device as readily as a regular file.
 pub fn open_read(path: &Path, anywhere: bool) -> io::Result<File> {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    if anywhere {
+        use rustix::fs::{CWD, Mode, OFlags, ResolveFlags, openat2};
+        let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+        match openat2(CWD, path, flags, Mode::empty(), ResolveFlags::NO_SYMLINKS) {
+            Ok(fd) => return Ok(File::from(fd)),
+            // Before Linux 5.6 (`ENOSYS`), or a seccomp filter that does not
+            // know the call (`EPERM`; a read-only open has no other cause of
+            // it): fall back; the loader looks again after.
+            Err(e) if e == rustix::io::Errno::NOSYS || e == rustix::io::Errno::PERM => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
     // macOS refuses the two together (EINVAL); the first covers the last
     // component as well.
     let nofollow = if anywhere && NOFOLLOW_ANY != 0 {
@@ -97,6 +115,51 @@ pub fn open_read(path: &Path, anywhere: bool) -> io::Result<File> {
         .read(true)
         .custom_flags(nofollow | NONBLOCK)
         .open(path)
+}
+
+/// What a directory entry is, judged without following a link.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EntryKind {
+    File,
+    Dir,
+    Link,
+    Other,
+}
+
+/// Lists the directory at `path`, opened as [`open_read`] opens a file (with
+/// `anywhere`, a link anywhere in the path is refused where the system can),
+/// so the names come from the directory that handle holds, not from
+/// wherever a path resolved later would lead. Each entry is classified
+/// without following a link. `.` and `..` are left out; order is the
+/// system's.
+pub fn list_dir(path: &Path, anywhere: bool) -> io::Result<Vec<(String, io::Result<EntryKind>)>> {
+    use rustix::fs::{AtFlags, Dir, FileType, statat};
+    let dir = open_read(path, anywhere)?;
+    if !dir.metadata()?.is_dir() {
+        return Err(io::Error::other("not a directory"));
+    }
+    let mut out = Vec::new();
+    for entry in Dir::read_from(&dir)? {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name == "." || name == ".." {
+            continue;
+        }
+        let kind = match entry.file_type() {
+            FileType::Unknown => statat(&dir, entry.file_name(), AtFlags::SYMLINK_NOFOLLOW)
+                .map(|st| FileType::from_raw_mode(st.st_mode as _))
+                .map_err(io::Error::from),
+            t => Ok(t),
+        }
+        .map(|t| match t {
+            FileType::RegularFile => EntryKind::File,
+            FileType::Directory => EntryKind::Dir,
+            FileType::Symlink => EntryKind::Link,
+            _ => EntryKind::Other,
+        });
+        out.push((name, kind));
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -157,15 +220,47 @@ mod tests {
         assert!(!opened.unwrap(), "a FIFO is not a regular file");
     }
 
-    /// Where the system offers it, a link above the file is refused too.
+    /// Where the system offers it (macOS; Linux 5.6 and later, #6), a link
+    /// above the file is refused too, and so is a listing through one.
     #[test]
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "linux",
+        target_os = "android"
+    ))]
     fn a_link_above_is_not_followed_where_the_system_can() {
         let d = dir("above");
-        fs::create_dir(d.0.join("real")).unwrap();
+        fs::create_dir_all(d.0.join("real/sub")).unwrap();
         fs::write(d.0.join("real/file"), "x").unwrap();
         std::os::unix::fs::symlink(d.0.join("real"), d.0.join("linked")).unwrap();
         assert!(open_read(&d.0.join("linked/file"), false).is_ok());
         assert!(open_read(&d.0.join("linked/file"), true).is_err());
+        assert!(list_dir(&d.0.join("linked/sub"), true).is_err());
+        assert!(list_dir(&d.0.join("linked"), true).is_err());
+        assert!(list_dir(&d.0.join("real/sub"), true).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_listing_names_and_kinds_without_following() {
+        let d = dir("list");
+        fs::create_dir(d.0.join("sub")).unwrap();
+        fs::write(d.0.join("file"), "x").unwrap();
+        std::os::unix::fs::symlink(d.0.join("sub"), d.0.join("link")).unwrap();
+        let mut got: Vec<_> = list_dir(&d.0, true)
+            .unwrap()
+            .into_iter()
+            .map(|(n, k)| (n, k.unwrap()))
+            .collect();
+        got.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(
+            got,
+            vec![
+                ("file".to_string(), EntryKind::File),
+                ("link".to_string(), EntryKind::Link),
+                ("sub".to_string(), EntryKind::Dir),
+            ]
+        );
+        assert!(list_dir(&d.0.join("file"), true).is_err());
     }
 }

@@ -101,11 +101,11 @@ pub fn bind_interface(data: &Path, iface: &Interface) -> Result<UnixListener, St
 /// path names, and a FUSE file system served by libfuse's high-level API
 /// (LazyFS, under the `crash` check) gives a second name its own inode, so
 /// a linked name reaches no listener; a rename keeps the inode on native
-/// file systems and on FUSE alike. `rename(2)` would replace a file at
-/// `path`, which `bind(2)` refuses, so `path` is checked to be empty above
-/// and again just before the rename; between the two only this user could
-/// put anything there. The working name is no longer than the socket's own,
-/// so no path that fits the socket-address limit is refused for its sake.
+/// file systems and on FUSE alike. A plain `rename(2)` would replace a file
+/// at `path`, which `bind(2)` refuses, so `path` is checked above and the
+/// rename itself refuses a taken `path` ([`rename_noreplace`], #89). The
+/// working name is no longer than the socket's own, so no path that fits
+/// the socket-address limit is refused for its sake.
 fn bind_socket(
     data: &Path,
     socket_dir: &str,
@@ -157,19 +157,59 @@ fn bind_socket(
         .map_err(|e| format!("cannot bind {}: {e}", working.display()))?;
     let published = fs::set_permissions(&working, fs::Permissions::from_mode(socket_mode))
         .map_err(|e| format!("cannot set the mode of {}: {e}", working.display()))
-        .and_then(|()| match fs::symlink_metadata(path) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => fs::rename(&working, path)
-                .map_err(|e| format!("cannot bind {}: {e}", path.display())),
-            Ok(_) => Err(format!(
+        .and_then(|()| match rename_noreplace(&working, path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Err(format!(
                 "{} appeared while its socket was bound; not replacing it",
                 path.display()
             )),
-            Err(e) => Err(format!("cannot inspect {}: {e}", path.display())),
+            Err(e) => Err(format!("cannot bind {}: {e}", path.display())),
         });
     if published.is_err() {
         let _ = fs::remove_file(&working);
     }
     published.map(|()| listener)
+}
+
+/// Renames `from` to `to` unless something is already at `to`, which is
+/// then left alone and reported as `AlreadyExists` (#89). On Linux this is
+/// one `renameat2(RENAME_NOREPLACE)`, on macOS one `renameatx_np(RENAME_EXCL)`
+/// (both through rustix, so no `unsafe`): the check and the rename are a
+/// single step, as `bind(2)`'s refusal of a taken path was. Where the call
+/// or its flag is unsupported (another Unix, or a file system that refuses
+/// the flag with `EINVAL` or `ENOTSUP`, as a FUSE file system may; LazyFS,
+/// under the `crash` check, refuses every flag with `EINVAL`), it falls back to
+/// checking `to` and then renaming; between those two only this user,
+/// inside a directory only it can write, could put anything at `to`.
+fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
+    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+    {
+        use rustix::fs::{CWD, RenameFlags, renameat_with};
+        use rustix::io::Errno;
+        match renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE) {
+            Ok(()) => return Ok(()),
+            Err(e)
+                if e == Errno::INVAL
+                    || e == Errno::NOSYS
+                    || e == Errno::NOTSUP
+                    || e == Errno::OPNOTSUPP => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    rename_checked(from, to)
+}
+
+/// The fallback of [`rename_noreplace`]: `to` is checked to be empty, then
+/// `from` renamed over it.
+fn rename_checked(from: &Path, to: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(to) {
+        Ok(_) => Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("{} exists", to.display()),
+        )),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => fs::rename(from, to),
+        Err(e) => Err(e),
+    }
 }
 
 /// The working name `path`'s socket is bound under before it is renamed
@@ -1150,6 +1190,32 @@ pub(crate) mod tests {
         fs::write(&path, "x").unwrap();
         assert!(bind(&dir, &D).unwrap_err().contains("is not a socket"));
         assert!(fs::symlink_metadata(&working).is_err());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// #89: the rename into place refuses a taken name in the same step,
+    /// leaving both names as they were, and so does its fallback. That the
+    /// flagged call drops to the fallback on `EINVAL` is exercised by the
+    /// `crash` check, whose LazyFS refuses rename flags.
+    #[test]
+    fn the_rename_into_place_never_replaces() {
+        let dir = scratch("noreplace");
+        fs::create_dir_all(&dir).unwrap();
+        let (from, to) = (dir.join("from"), dir.join("to"));
+        for rename in [rename_noreplace, rename_checked] {
+            fs::write(&from, "new").unwrap();
+            fs::write(&to, "old").unwrap();
+            let err = rename(&from, &to).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+            assert_eq!(fs::read_to_string(&to).unwrap(), "old");
+            assert_eq!(fs::read_to_string(&from).unwrap(), "new");
+
+            fs::remove_file(&to).unwrap();
+            rename(&from, &to).unwrap();
+            assert_eq!(fs::read_to_string(&to).unwrap(), "new");
+            assert!(fs::symlink_metadata(&from).is_err());
+            fs::remove_file(&to).unwrap();
+        }
         fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -69,7 +69,9 @@ pub struct PlaceFile {
 #[serde(deny_unknown_fields)]
 pub struct ExitFile {
     /// What a visitor types to `go` through it, such as `east` or `door`.
-    /// Unique within the place, ignoring case.
+    /// Unique within the place, ignoring case. A name `go` can take
+    /// ([`is_exit_name`]): letters, digits and single hyphens, such as
+    /// `long-hall`, so not `North Gate`.
     pub name: String,
     /// The identifier of the place it leads to: its path without `.md`, such
     /// as `areas/test/places/second` (RFD 0006, P6).
@@ -131,6 +133,19 @@ pub fn is_identifier(s: &str) -> bool {
     s.split('/').all(is_slug)
 }
 
+/// The longest identifier a door's argument takes, in characters. An engine
+/// default, well inside W22's 4,096 bytes for a line, so a door's transport
+/// takes the longest command whole. Of content, only an exit's name is held
+/// to it, since `go` takes that name as an argument (server #8).
+pub const IDENTIFIER_MAX: usize = 200;
+
+/// Whether `go` can take an exit with this name: `go` takes an identifier of
+/// at most [`IDENTIFIER_MAX`] characters ([`is_identifier`]) and finds the
+/// exit ignoring case, so the name in lowercase must be one (server #8).
+pub fn is_exit_name(name: &str) -> bool {
+    name.chars().count() <= IDENTIFIER_MAX && is_identifier(&name.to_ascii_lowercase())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -188,5 +203,18 @@ mod tests {
         ] {
             assert!(!is_identifier(bad), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn exit_names_are_what_go_can_take() {
+        for good in ["east", "East", "long-hall", "in", "a/b"] {
+            assert!(is_exit_name(good), "{good}");
+        }
+        let longest = "a".repeat(IDENTIFIER_MAX);
+        assert!(is_exit_name(&longest));
+        for bad in ["North Gate", "north_gate", "", "-east", "é", "a//b"] {
+            assert!(!is_exit_name(bad), "{bad:?}");
+        }
+        assert!(!is_exit_name(&format!("{longest}a")));
     }
 }
