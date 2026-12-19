@@ -1257,7 +1257,7 @@ mod tests {
     }
 
     /// His world on Goldentooth, `deploy/goldentooth-world.toml` (RFD 0040
-    /// C2): the front door, K7's setting (`a`, `b` and `c`, RFD 0041; 24 hours), the boards
+    /// C2): the front door, K7's setting (`a` and `b`; `c` waits on the ledger limit; 24 hours), the boards
     /// and `[host] unattended` on; the porter's interface off by its
     /// absence; the second copy on the SD card's mount; the policy beside it
     /// and the same lines as the scratch profile's.
@@ -1270,7 +1270,7 @@ mod tests {
         assert_eq!(
             config.project_accounts,
             Some(ProjectAccounts {
-                labels: vec!["a".into(), "b".into(), "c".into()],
+                labels: vec!["a".into(), "b".into()],
                 lifetime: 24 * 3600,
             })
         );
