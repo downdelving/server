@@ -1548,19 +1548,17 @@ fn world_modes_refuse_a_pass_file_the_server_would_refuse() {
     .unwrap();
     fs::set_permissions(&ledger, fs::Permissions::from_mode(0o600)).unwrap();
     rewrite(&good.replace("label = \"a\"", "label = \"c\""), 0o600);
-    // Withdrawing it says so, not "no pass is declared" (issue #126), and
-    // the rewrite drops it.
-    let out = w.withdraw("c");
-    ok(&out);
-    let said = String::from_utf8_lossy(&out.stdout);
-    assert!(
-        said.contains("c is no longer in `project_accounts.labels`"),
-        "{said}"
+    // Withdrawing it is refused with the reason, not "no pass is declared",
+    // and changes nothing (issue #126); a label never declared is still
+    // told there is no pass.
+    let before = tree(&w.s.root);
+    world_refused(
+        &w,
+        w.withdraw("c"),
+        "c is no longer in `project_accounts.labels`, so its pass is set aside: the server revokes it at the next start",
+        &before,
     );
-    assert!(said.contains("revokes it at the next start"), "{said}");
-    assert!(w.declared().iter().all(|d| d.0 != "c"));
-    refused(&w.withdraw("c"), "no pass is declared");
-    rewrite(&good.replace("label = \"a\"", "label = \"c\""), 0o600);
+    world_refused(&w, w.withdraw("d"), "no pass is declared for d", &before);
     ok(&w.issue("b", &[]));
     let labels: Vec<String> = w.declared().into_iter().map(|d| d.0).collect();
     assert_eq!(labels, ["b"]);
