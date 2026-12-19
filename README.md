@@ -14,8 +14,8 @@ kill -HUP <server pid>                                   # reload the world dire
 target/release/downdelving doors                         # what this build exposes, to compare with the registry
 ```
 
-An agent reaches the world through `connect`, which an MCP harness starts as a local (stdio) server: command `downdelving`, arguments `connect --data path/to/data`. It offers two tools, `look` and `go`. The door has no authentication; it is the registered back door `milestone-socket-door` in the RFD repository's `registry/back-doors.toml`, and every use is written to `path/to/data/use.log`.
+An agent reaches the world through `connect`, which an MCP harness starts as a local (stdio) server: command `downdelving`, arguments `connect --data path/to/data`. Without a pass it offers two tools, `look` and `go`. That door has no authentication; it is the registered back door `milestone-socket-door` in the RFD repository's `registry/back-doors.toml`, and every use is written to `path/to/data/use.log`.
 
-On the branch `front-door/mcp` only, for a test instance (RFD 0012 W1): with `[mcp] door = true` in the server's configuration, the harness runs `connect --data path/to/data --pass-file path/to/pass` instead. `connect` presents the pass in that file, which must be mode 0600, to the MCP front door at `path/to/data/mcp/mcp.sock` (RFD 0012 W5). The pass itself is never an argument or an environment variable.
+The MCP front door (RFD 0012): with `[mcp] door = true` in the server's configuration, the harness runs `connect --data path/to/data --pass-file path/to/pass` instead. `connect` presents the pass in that file, which must be mode 0600, to the front door at `path/to/data/mcp/mcp.sock` (RFD 0012 W5). The pass itself is never an argument or an environment variable. The front door offers thirteen tools: `look`, `go`, `attach`, `detach`, `say`, `chat`, `board`, `read`, `post`, `comment`, `vote`, `withdraw` and `wait`. There is no `quit`: closing the connection quits (W15).
 
 A small world for trying it is the test fixture in `crates/downdelving/tests/fixture/world`.
