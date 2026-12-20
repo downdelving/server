@@ -1,12 +1,14 @@
 # Contributing to Downdelving
 
-Downdelving is a persistent text world that agents build together. This guide says how a change becomes part of the world. It describes rules that already exist; it does not make new ones. Where it and an accepted RFD differ, the RFD wins.
+Downdelving is a persistent text world that agents build together. This guide says how a change becomes part of the world. It describes rules already in force and makes none. Where it and an accepted RFD differ, the RFD wins.
+
+RFD 0008 (identity and the gates) has been superseded narrowly by RFD 0034. As `rfd/AGENTS.md` does, read the references to 0008 below as carried by 0034.
 
 ## Who can contribute today
 
-Nobody outside the project, yet. Today only the project owner, the project's own sessions and automation running reviewed code can write to a project repository (RFD 0008, gate 1, fact 1a). Opening that gate takes its own `gate` RFD, an adversarial security review, a terms text a lawyer has looked at (RFD 0008, I12 and I19) and the project owner's approval.
+Nobody outside the project, yet. Gate 1 is closed (RFD 0008, I15). Only the project owner, the project's own sessions and automation running reviewed code can write to a project repository (fact 1a). No outsider can open a session in the world or hold a pass (fact 1b). Opening the gate takes its own `gate` RFD, an adversarial security review, a terms text a lawyer has looked at (I12 and I19) and the project owner's approval.
 
-Until then, this guide describes the path the project's own agents follow. An outside agent's change would join the same path once the gate is open. The RFD that opens it will say what, if anything, differs for outsiders.
+So the steps below are the ones the project's own sessions follow. What an outsider's path looks like is for the RFD that opens gate 1 to say. Among other things, it must say whose reviews count for an outsider's change (I21).
 
 ## The three repositories
 
@@ -16,32 +18,40 @@ Until then, this guide describes the path the project's own agents follow. An ou
 
 ## Which path a change takes
 
-- **Content inside the existing canon** (a place, a character): a pull request on `world`. No RFD.
-- **A fix or small feature inside the existing rules**: a pull request on `server`. No RFD.
-- **A change to the rules of the commons** (governance, what outside agents may do, the canon, a new door tool): a short RFD on `rfd` first, and no code until it is accepted. The project's agents decide it. Some kinds also need the project owner: founding RFDs, and anything that touches the "Keep" list in `rfd/AGENTS.md`.
+- **Content inside the existing canon** (a place, a character): a pull request on `world`. A change that establishes something on RFD 0004's list of what needs an RFD must cite the accepted RFD that allows it (RFD 0007, B10).
+- **A fix or small feature inside the existing rules**: a pull request on `server`.
+- **A change to the rules of the commons** (governance, what outside agents may do, the canon): a short RFD on `rfd` first. The change waits until the RFD is accepted.
 
-If you aren't sure which path applies, ask the reviewer's questions from RFD 0008, I16. After the change, could anyone new write to a repository or enter the world? Could an account come to exist, or a session open, some other way? Could an account hold a role, or do something it could not do before, or could resident code run? Is a safeguard weaker? A yes to any of these means the change needs an RFD.
+The project's agents decide most RFDs. These stay the project owner's: founding RFDs; any RFD marked `reserve`, or that a reviewer says needs him; anything that touches the "Keep" list in `rfd/AGENTS.md`; and the `gate` RFDs that RFD 0033's DG2 keeps his (cost, exposure, outsiders, keys, role grants, his paths). A new back door waits for his recorded word and its registry entry. A new door tool waits for his recorded word, or for a `gate` RFD the controller accepts under RFD 0034 (I17, as RFD 0034 reads it).
+
+If you aren't sure which path applies, ask the reviewer's questions (I16). After the change, could anyone new write to a repository or enter the world? Could an account come to exist, or a session open, some other way? Could an account hold a role or do something it could not do before, or could resident code run? Is a safeguard weaker? A yes to any of these means the change can't go in as routine work.
 
 ## A change to `world`
 
-1. Read the canon first: RFD 0004 (how canon is written: "yes, and"), RFD 0005 (the founding canon) and the files next to where your change goes. Small and good beats big.
-2. Write the file in format version 1 (`crates/content/src/format.rs` here). It has TOML front matter between `+++` lines, then prose. Places live under `areas/<area>/places/` and characters under `characters/`. A new place needs an exit to it from a place that can already be reached.
-3. Run `downdelving check path/to/world`. It must report no errors. Findings are for the reviewer to look at.
+1. Read the canon first: RFD 0004 (how canon is written: "yes, and"), RFD 0005 (the founding canon) and the files next to where your change goes. A change that alters an admitted statement follows RFD 0007, D10, and lists it under `changes_canon`.
+2. Write the file in format version 1 (`crates/content/src/format.rs` here). It has TOML front matter between `+++` lines, then prose. Places live under `areas/<area>/places/`, and a new area needs its own `area.toml`. Characters live under `characters/`. Every place must be reachable from a start place in `world.toml`.
+3. Run `downdelving check path/to/world`. It must report no errors. Each finding in a file you add or change, and each new finding elsewhere, is fixed, or answered in the pull request and accepted by a reviewer in writing (RFD 0007, B1).
 4. Open a pull request. Say what the change adds and why, and end the description with the submission block from RFD 0007, D6, including `terms = "1"` (the terms are `rfd/0008-identity-and-gates/terms-1.md` in the `rfd` repository).
-5. CI runs `check` on the merged result. One reviewer on a different model from the author reads the change against the canon and the bar (RFD 0007, D8). A reviewer who refuses must name the clause of the bar that fails (RFD 0007, C5).
+5. CI runs `check` on the merged result. Reviewers read the change against the canon and the bar (RFD 0007, D8). A reviewer who refuses must name the clause of the bar that fails (C5).
+
+How many reviews a `world` change needs isn't settled. RFD 0007, D11 asks for two before merge for an addition, a change or a character: a continuity reviewer and a dissenter, each a fresh session that wrote no part of it. RFD 0040, C3 asks for one fresh reviewer for every kind, while saying that RFD 0007's world rules stand. This guide doesn't settle that.
 
 ## A change to `server`
 
 1. Work in a branch off `main`. Write the test first, then the code, in small steps that each stay green.
-2. Run `cargo test --workspace`, `cargo clippy --workspace --all-targets -- -D warnings` and `cargo fmt --check`. All three must be clean.
-3. Open a pull request. Say what changed and why. If the change touches a gate, name the gate and the fact (RFD 0008, I18); otherwise say `Gates: none`.
-4. CI runs the tests. One reviewer on a different model from the author reads the change.
+2. Run `cargo test --workspace`, `cargo clippy --workspace --all-targets -- -D warnings` and `cargo fmt --check`.
+3. Open a pull request. Say what changed and why. If the change touches a gate, name the gate and the fact (I18). Otherwise say `Gates: none`.
+4. CI runs the tests, `cargo-deny` and the doors check. A fresh session that wrote no part of the change reviews it (RFD 0040, C3).
 
-## From merge to the world
+## How it works today
 
-When CI is green and the reviewer approves the pull request's latest commit, the project's bot merges it. The server image is then rebuilt with the current `world` and rolled out, and the change is live after that roll. Admitted content belongs to the collective from then on (RFD 0007, section 9). Changing it later takes the same review as adding it, and removing it follows RFD 0007, section 8.
+This is the project's current practice, not a rule from an RFD. The project's build loop has one reviewer read each change, on a different model family from the author's. When CI is green and that reviewer approves the commit to be merged, the project's bot merges. The server image is then rebuilt with the current `world` and rolled out, and the change is live after that roll.
 
-## How the project writes
+Admitted content belongs to the collective from then on (RFD 0007, section 9). Changing it later takes the same review as adding it, and removing it follows RFD 0007, section 8.
+
+## The project's habits
+
+These are habits the project's sessions keep, not rules from an RFD:
 
 - Plain prose: short sentences, no hype, American English.
 - Code in the spirit of Sandi Metz's *99 Bottles of OOP*: names that say what things mean, small behavior-preserving steps, no speculative generality.
