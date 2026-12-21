@@ -179,6 +179,13 @@ pub enum Kind {
     /// `account` voice, its title and text `quoted` parts, or in the
     /// server's voice once withdrawn.
     Item,
+    /// A being in the place, shown after the place (RFD 0045 B2): in the
+    /// `world` voice, fixed words saying what it is, then its description.
+    Being,
+    /// What a being answered a `say` (RFD 0045 B3, B4): in the `world`
+    /// voice, fixed words around its name, then the line `quoted`; to the
+    /// speaker alone.
+    Answer,
 }
 
 impl Kind {
@@ -196,6 +203,8 @@ impl Kind {
             Kind::Chat => "chat",
             Kind::Board => "board",
             Kind::Item => "item",
+            Kind::Being => "being",
+            Kind::Answer => "answer",
         }
     }
 }
