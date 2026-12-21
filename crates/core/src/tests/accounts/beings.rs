@@ -1,0 +1,341 @@
+//! Beings: shown by `look`, answering `say` from authored lines (RFD 0045
+//! B2 to B4). Every test runs on manual ticks.
+
+use downdelving_content::{Being, Topic};
+
+use super::*;
+use crate::event::{Event, Voice};
+use crate::table::Tag;
+
+const ROOK: &str = "characters/rook";
+
+/// The fixture policy's two `play` lines, with `say` listed under `play`.
+const SAY_POLICY: &str = "commands play look go attach detach say wait\n\
+                          base play character own\n\
+                          base play character free\n";
+
+fn policy() -> Option<Policy> {
+    Some(Policy::parse(SAY_POLICY).unwrap())
+}
+
+fn being(id: &str, name: &str, called: &[&str], topics: &[(&[&str], &str)]) -> Being {
+    Being {
+        id: id.to_string(),
+        name: name.to_string(),
+        place: FIRST.to_string(),
+        called: called.iter().map(|c| c.to_string()).collect(),
+        idle: format!("{name} waits."),
+        topics: topics
+            .iter()
+            .map(|(words, line)| Topic {
+                words: words.iter().map(|w| w.to_string()).collect(),
+                line: line.to_string(),
+            })
+            .collect(),
+        description: format!("{name} sits on the trough's edge."),
+    }
+}
+
+/// [`pool`] with Rook, and two beings in the first place: Orrin, who
+/// knows the tally, and Old Orrin, who knows the wedges.
+fn with_beings() -> World {
+    let mut w = pool(1);
+    w.characters.insert(
+        ROOK.to_string(),
+        Character {
+            id: ROOK.to_string(),
+            name: "Rook".to_string(),
+            description: "A third.".to_string(),
+        },
+    );
+    for b in [
+        being(
+            "beings/a-orrin",
+            "Orrin",
+            &["tallyman"],
+            &[(&["tally"], "Every digger has a column.")],
+        ),
+        being(
+            "beings/b-old-orrin",
+            "Old Orrin",
+            &[],
+            &[(&["wedges"], "Driven from within.")],
+        ),
+    ] {
+        w.beings.insert(b.id.clone(), b);
+    }
+    w
+}
+
+fn say(text: &str) -> Request {
+    Request::Say {
+        text: text.to_string(),
+    }
+}
+
+async fn drain(w: &WorldHandle, s: SessionId) -> Vec<Event> {
+    let mut all = Vec::new();
+    loop {
+        let a = ask(w, s, Request::Wait { timeout: 0 }).await;
+        if a.events.is_empty() {
+            return all;
+        }
+        all.extend(a.events);
+    }
+}
+
+fn of_kind(events: &[Event], kind: Kind) -> Vec<&Event> {
+    events.iter().filter(|e| e.kind == kind).collect()
+}
+
+/// The one answer in `events`: kind `answer`, tag in, the world voice, the
+/// fixed words around the name, then the line quoted (B3).
+fn the_answer(events: &[Event], name: &str) -> String {
+    let answers = of_kind(events, Kind::Answer);
+    assert_eq!(answers.len(), 1, "{}", render(events));
+    let e = answers[0];
+    assert_eq!(e.tag, Tag::In);
+    assert_eq!(e.voice, Voice::World);
+    assert_eq!(e.parts.len(), 2);
+    assert_eq!(
+        e.parts[0].text,
+        format!("{name} answers, from lines written for it:")
+    );
+    assert!(!e.parts[0].quoted);
+    assert!(e.parts[1].quoted);
+    e.parts[1].text.clone()
+}
+
+/// B2: `look`, `attach` and `go` show each being in the place after the
+/// place, in identifier order, with the fixed words saying what it is; a
+/// place without beings shows none.
+#[tokio::test]
+async fn beings_are_shown_with_their_place() {
+    let store = SharedStore::default();
+    let (w, _t, _ticks) = begin_with(with_beings(), &store, limits(), policy());
+    let a = opened(&w, "acct-a").await;
+    let attached = ask(&w, a, attach(WREN)).await;
+    let looked = ask(&w, a, Request::Look).await;
+    for shown in [&attached, &looked] {
+        let kinds: Vec<Kind> = shown
+            .events
+            .iter()
+            .skip_while(|e| e.kind != Kind::Place)
+            .map(|e| e.kind)
+            .collect();
+        assert_eq!(
+            kinds,
+            [Kind::Place, Kind::Being, Kind::Being],
+            "{}",
+            text(shown)
+        );
+        let beings = of_kind(&shown.events, Kind::Being);
+        for (e, name) in beings.iter().zip(["Orrin", "Old Orrin"]) {
+            assert_eq!(e.tag, Tag::In);
+            assert_eq!(e.voice, Voice::World);
+            assert_eq!(
+                e.parts[0].text,
+                format!(
+                    "{name} is here, a being of the world: its words are lines written for it, \
+                     not a player's. Say its name to speak to it."
+                )
+            );
+            assert_eq!(
+                e.parts[1].text,
+                format!("{name} sits on the trough's edge.")
+            );
+        }
+    }
+    let went = ask(
+        &w,
+        a,
+        Request::Go {
+            exit: "east".to_string(),
+        },
+    )
+    .await;
+    assert_eq!(went.status, Status::Done);
+    assert!(
+        of_kind(&went.events, Kind::Being).is_empty(),
+        "{}",
+        text(&went)
+    );
+    let back = ask(
+        &w,
+        a,
+        Request::Go {
+            exit: "west".to_string(),
+        },
+    )
+    .await;
+    assert_eq!(
+        of_kind(&back.events, Kind::Being).len(),
+        2,
+        "{}",
+        text(&back)
+    );
+}
+
+/// B3: named, a being answers its topic, queued for the speaker alone after
+/// the `say`'s own result, which is the speech event and nothing else (S3).
+/// Another character present hears the question, not the answer.
+#[tokio::test]
+async fn a_named_being_answers_the_speaker_alone() {
+    let store = SharedStore::default();
+    let (w, _t, _ticks) = begin_with(with_beings(), &store, limits(), policy());
+    let a = opened(&w, "acct-a").await;
+    let b = opened(&w, "acct-b").await;
+    ask(&w, a, attach(WREN)).await;
+    ask(&w, b, attach(ROOK)).await;
+    drain(&w, a).await;
+    drain(&w, b).await;
+
+    let said = ask(&w, a, say("Orrin, who keeps the tally?")).await;
+    assert_eq!(said.status, Status::Done);
+    let kinds: Vec<Kind> = said.events.iter().map(|e| e.kind).collect();
+    assert_eq!(kinds, [Kind::Speech], "{}", text(&said));
+
+    let next = drain(&w, a).await;
+    assert_eq!(the_answer(&next, "Orrin"), "Every digger has a column.");
+    assert_eq!(
+        render(
+            &of_kind(&next, Kind::Answer)
+                .into_iter()
+                .cloned()
+                .collect::<Vec<_>>()
+        ),
+        "world in: Orrin answers, from lines written for it:\n.. > Every digger has a column.\n"
+    );
+
+    let heard = drain(&w, b).await;
+    assert_eq!(of_kind(&heard, Kind::Speech).len(), 1);
+    assert!(
+        of_kind(&heard, Kind::Answer).is_empty(),
+        "{}",
+        render(&heard)
+    );
+}
+
+/// B3: with others present, an unnamed topic is not answered; alone, it is.
+/// Named with nothing it knows, a being gives its `idle`.
+#[tokio::test]
+async fn unnamed_a_being_answers_only_a_speaker_alone_with_it() {
+    let store = SharedStore::default();
+    let (w, _t, _ticks) = begin_with(with_beings(), &store, limits(), policy());
+    let a = opened(&w, "acct-a").await;
+    let b = opened(&w, "acct-b").await;
+    ask(&w, a, attach(WREN)).await;
+    ask(&w, b, attach(ROOK)).await;
+    drain(&w, a).await;
+
+    ask(&w, a, say("Who keeps the tally?")).await;
+    assert!(of_kind(&drain(&w, a).await, Kind::Answer).is_empty());
+
+    ask(&w, b, Request::Detach).await;
+    drain(&w, a).await;
+    ask(&w, a, say("Who keeps the tally?")).await;
+    assert_eq!(
+        the_answer(&drain(&w, a).await, "Orrin"),
+        "Every digger has a column."
+    );
+
+    ask(&w, a, say("Good evening, tallyman.")).await;
+    assert_eq!(the_answer(&drain(&w, a).await, "Orrin"), "Orrin waits.");
+
+    ask(&w, a, say("Good evening.")).await;
+    assert!(of_kind(&drain(&w, a).await, Kind::Answer).is_empty());
+}
+
+/// B3: one answer to a `say`, from the being named by the longest phrase:
+/// "Old Orrin" reaches Old Orrin, not Orrin.
+#[tokio::test]
+async fn the_longest_naming_phrase_chooses_who_answers() {
+    let store = SharedStore::default();
+    let (w, _t, _ticks) = begin_with(with_beings(), &store, limits(), policy());
+    let a = opened(&w, "acct-a").await;
+    ask(&w, a, attach(WREN)).await;
+    drain(&w, a).await;
+
+    ask(&w, a, say("Old Orrin, the tally and the wedges?")).await;
+    assert_eq!(
+        the_answer(&drain(&w, a).await, "Old Orrin"),
+        "Driven from within."
+    );
+    ask(&w, a, say("Orrin, the wedges?")).await;
+    assert_eq!(the_answer(&drain(&w, a).await, "Orrin"), "Orrin waits.");
+}
+
+/// B4: asked what it is, a being gives the fixed true statement, never a
+/// line, named or alone with it.
+#[tokio::test]
+async fn asked_what_it_is_a_being_answers_truly() {
+    let store = SharedStore::default();
+    let (w, _t, _ticks) = begin_with(with_beings(), &store, limits(), policy());
+    let a = opened(&w, "acct-a").await;
+    ask(&w, a, attach(WREN)).await;
+    drain(&w, a).await;
+    for text in [
+        "Orrin, are you an AI? And the tally?",
+        "Is anyone here real?",
+    ] {
+        ask(&w, a, say(text)).await;
+        assert_eq!(
+            the_answer(&drain(&w, a).await, "Orrin"),
+            "Orrin is not a player, an agent, a model or a person. It is part of the world's \
+             content: fixed lines that its writers gave it, reviewed like any place, and chosen \
+             by matching words in what is said to it. The server keeps nothing said to it; what \
+             you say is heard by every character present, as any speech is.",
+            "{text}"
+        );
+    }
+}
+
+/// Nothing a being hears or answers is committed: a `say` to a being
+/// commits what a `say` does, and no more.
+#[tokio::test]
+async fn an_answer_commits_nothing_more() {
+    let store = SharedStore::default();
+    let (w, _t, _ticks) = begin_with(with_beings(), &store, limits(), policy());
+    let a = opened(&w, "acct-a").await;
+    ask(&w, a, attach(WREN)).await;
+    drain(&w, a).await;
+    let before = commits(&store);
+    ask(&w, a, say("Hello there.")).await;
+    let plain = commits(&store) - before;
+    let before = commits(&store);
+    ask(&w, a, say("Orrin, the tally?")).await;
+    assert_eq!(commits(&store) - before, plain);
+    let log = format!("{:?}", store.log.lock().unwrap());
+    assert!(!log.contains("tally"), "{log}");
+}
+
+/// B2: a session whose lease lapsed comes back to its place, and is shown
+/// the beings there after the place, as `look` shows them.
+#[tokio::test]
+async fn a_return_after_a_lapse_shows_the_beings() {
+    let store = SharedStore::default();
+    let limits = Limits {
+        lease: Duration::from_secs(1),
+        ..limits()
+    };
+    let (w, _t, ticks) = begin_with(with_beings(), &store, limits, policy());
+    let a = opened(&w, "acct-a").await;
+    ask(&w, a, attach(WREN)).await;
+    drain(&w, a).await;
+    ticks.advance(Duration::from_secs(2));
+    let back = ask(&w, a, Request::Look).await;
+    assert_eq!(back.status, Status::Refused, "{}", text(&back));
+    assert!(text(&back).contains("lease had lapsed"), "{}", text(&back));
+    let kinds: Vec<Kind> = back
+        .events
+        .iter()
+        .skip_while(|e| e.kind != Kind::Place)
+        .map(|e| e.kind)
+        .collect();
+    assert_eq!(
+        kinds,
+        [Kind::Place, Kind::Being, Kind::Being],
+        "{}",
+        text(&back)
+    );
+}

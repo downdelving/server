@@ -10,11 +10,12 @@ use std::path::{Path, PathBuf};
 use serde::de::DeserializeOwned;
 
 use crate::format::{
-    AreaFile, CharacterFile, FEATURE_TEXT_MAX, FEATURES_MAX, FORMAT_VERSION, IDENTIFIER_MAX,
-    PlaceFile, WorldFile, is_exit_name, is_slug, split_front_matter,
+    AreaFile, BEING_WORD_MAX, BEINGS_PER_PLACE, BeingFile, CharacterFile, FEATURE_TEXT_MAX,
+    FEATURES_MAX, FORMAT_VERSION, IDENTIFIER_MAX, LINE_MAX, PlaceFile, WorldFile, is_being_word,
+    is_exit_name, is_slug, speech_words, split_front_matter, what_it_is_in,
 };
 use crate::nofollow::{self, EntryKind};
-use crate::{Area, Character, Exit, Feature, Place, World};
+use crate::{Area, Being, Character, Exit, Feature, Place, Topic, World};
 
 /// The largest file the loader reads, in bytes. A larger one is an error and
 /// is not read past this size.
@@ -98,11 +99,19 @@ pub struct Report {
 /// a feature with empty text or text over `FEATURE_TEXT_MAX` characters, or
 /// more than `FEATURES_MAX` features in a place; a start place that is missing or not
 /// a place; a place that cannot be reached from any start place; no played
-/// character; a format version or clock scale this server cannot use.
+/// character; a format version or clock scale this server cannot use; a
+/// being (RFD 0045 B5) whose `name` or `idle` is blank, whose name holds a
+/// control character, line break or edge space, gives no ASCII word or
+/// more than 40 characters, or holds a phrase of [`crate::format::WHAT_IT_IS`]; whose
+/// `place` is not a place; with a phrase not of B1's shape or holding a
+/// phrase of [`crate::format::WHAT_IT_IS`]; with a topic with no words or a blank line; a
+/// line over [`LINE_MAX`] characters; more than three beings in a place.
 ///
-/// Findings: a place or character with an empty description; a place with no
-/// exits; more than one played character (the milestone plays the first);
-/// files and directories this server does not read.
+/// Findings: a place, character or being with an empty description; a place
+/// with no exits; more than one played character (the milestone plays the
+/// first); a being with no topics, a phrase two of its topics share, two
+/// beings in one place answering to one phrase, or a being with a
+/// character's name; files and directories this server does not read.
 pub fn check(root: &Path) -> Report {
     run(Loader::new(root))
 }
@@ -407,8 +416,10 @@ impl Loader {
 
         let top = self.entries("");
         for (name, _) in &top {
-            if !matches!(name.as_str(), "world.toml" | "areas" | "characters")
-                && !quietly_ignored(name)
+            if !matches!(
+                name.as_str(),
+                "world.toml" | "areas" | "characters" | "beings"
+            ) && !quietly_ignored(name)
             {
                 self.finding(name.clone(), "not read by this server");
             }
@@ -477,8 +488,23 @@ impl Loader {
             }
         }
 
+        let mut beings = BTreeMap::new();
+        if self.is_dir_in(&top, "", "beings") {
+            for (file, kind) in self.entries("beings") {
+                let rel = format!("beings/{file}");
+                let Some(slug) = self.entity_slug(&rel, &file, kind) else {
+                    continue;
+                };
+                if let Some((b, body)) = self.read_entity::<BeingFile>(&rel) {
+                    let id = format!("beings/{slug}");
+                    beings.insert(id.clone(), self.being(&rel, id, b, body));
+                }
+            }
+        }
+
         self.check_exits(&places);
         self.check_features(&places);
+        self.check_beings(&beings, &places, &characters);
 
         let wf = world_file?;
         if wf.format != FORMAT_VERSION {
@@ -510,7 +536,166 @@ impl Loader {
             areas,
             places,
             characters,
+            beings,
         })
+    }
+
+    /// A being from its file, with B5's checks of the file alone (RFD 0045).
+    fn being(&mut self, rel: &str, id: String, b: BeingFile, body: String) -> Being {
+        if body.is_empty() {
+            self.finding(rel, "the description is empty");
+        }
+        let name_blank = b.name.trim().is_empty();
+        if name_blank {
+            self.error(rel, "`name` is empty");
+        } else if b.name.trim() != b.name
+            || b.name
+                .chars()
+                .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+        {
+            self.error(
+                rel,
+                "`name` has space at either end, or a control character or line break",
+            );
+        }
+        self.check_line(rel, "`idle`", &b.idle);
+        for word in &b.called {
+            self.check_word(rel, word);
+        }
+        if b.topics.is_empty() {
+            self.finding(rel, "has no topics, so it only ever gives its `idle`");
+        }
+        let mut seen = BTreeSet::new();
+        for topic in &b.topics {
+            if topic.words.is_empty() {
+                self.error(rel, "a topic has no `words`");
+            }
+            for word in &topic.words {
+                self.check_word(rel, word);
+                if !seen.insert(word.clone()) {
+                    self.finding(
+                        rel,
+                        format!("`{word}` is a word of two topics; the later never answers to it"),
+                    );
+                }
+            }
+            self.check_line(rel, "a topic's `line`", &topic.line);
+        }
+        let being = Being {
+            id,
+            name: b.name,
+            place: b.place,
+            called: b.called,
+            idle: b.idle,
+            topics: b
+                .topics
+                .into_iter()
+                .map(|t| Topic {
+                    words: t.words,
+                    line: t.line,
+                })
+                .collect(),
+            description: body,
+        };
+        if !name_blank && being.name_phrase().is_none() {
+            self.error(
+                rel,
+                format!(
+                    "cannot be named in `say` by the name `look` shows: lowercased and split into ASCII words, its name gives no word or more than {BEING_WORD_MAX} characters"
+                ),
+            );
+        }
+        if let Some(w) = what_it_is_in(&speech_words(&being.name)) {
+            self.error(
+                rel,
+                format!(
+                    "its name holds `{w}`, which asks what a being is (RFD 0045 B4), so named it could only ever give the server's statement"
+                ),
+            );
+        }
+        being
+    }
+
+    /// A being's line: not blank, and no longer than a `say` (B5).
+    fn check_line(&mut self, rel: &str, what: &str, line: &str) {
+        if line.trim().is_empty() {
+            self.error(rel, format!("{what} is empty"));
+        } else if line.chars().count() > LINE_MAX {
+            self.error(rel, format!("{what} is longer than {LINE_MAX} characters"));
+        }
+    }
+
+    /// A word a being answers to: B1's shape, and none of B4's.
+    fn check_word(&mut self, rel: &str, word: &str) {
+        if !is_being_word(word) {
+            self.error(
+                rel,
+                format!(
+                    "word `{word}` is not lowercase ASCII letters and digits, as words joined by single spaces, at most {BEING_WORD_MAX} characters"
+                ),
+            );
+        } else if what_it_is_in(&speech_words(word)).is_some() {
+            self.error(
+                rel,
+                format!(
+                    "word `{word}` asks what a being is, which the server answers itself (RFD 0045 B4), so no being may answer to it"
+                ),
+            );
+        }
+    }
+
+    /// B5's checks across files: each being's place is a place; findings
+    /// for two beings in one place answering to one word, and a being with
+    /// a character's name.
+    fn check_beings(
+        &mut self,
+        beings: &BTreeMap<String, Being>,
+        places: &BTreeMap<String, Place>,
+        characters: &BTreeMap<String, Character>,
+    ) {
+        let mut answered: BTreeMap<(&str, Vec<String>), &str> = BTreeMap::new();
+        let mut per_place: BTreeMap<&str, usize> = BTreeMap::new();
+        for being in beings.values() {
+            let rel = format!("{}.md", being.id);
+            let n = per_place.entry(being.place.as_str()).or_default();
+            *n += 1;
+            if *n == BEINGS_PER_PLACE + 1 {
+                self.error(
+                    &rel,
+                    format!(
+                        "is a being past the {} that may stand in `{}`",
+                        BEINGS_PER_PLACE, being.place
+                    ),
+                );
+            }
+            if !places.contains_key(&being.place) {
+                self.error(
+                    &rel,
+                    format!(
+                        "`place` is `{}`, which is not a place{}",
+                        being.place,
+                        hint(&being.place)
+                    ),
+                );
+            }
+            for name in being.names() {
+                let shown = name.join(" ");
+                match answered.get(&(being.place.as_str(), name.clone())) {
+                    Some(other) if *other != being.id => self.finding(
+                        &rel,
+                        format!("answers to `{shown}`, as `{other}` in the same place does"),
+                    ),
+                    _ => {
+                        answered.insert((being.place.as_str(), name), &being.id);
+                    }
+                }
+            }
+            for c in characters.values() {
+                if c.name.trim().eq_ignore_ascii_case(being.name.trim()) {
+                    self.finding(&rel, format!("has the name of the character `{}`", c.id));
+                }
+            }
+        }
     }
 
     /// The slug of an entity file named `file`, or `None` (with a finding or
@@ -1491,5 +1676,308 @@ mod tests {
             &errors(&tree),
             "exit name ` east ` has space at either end"
         ));
+    }
+
+    const ORRIN: &str = "+++\nname = \"Orrin\"\nplace = \"areas/a/places/first\"\ncalled = [\"tallyman\"]\nidle = \"Orrin waits.\"\n\n[[topics]]\nwords = [\"tally\", \"first water\"]\nline = \"Every digger has a column.\"\n+++\nAn old digger on the trough's edge.\n";
+
+    fn findings(tree: &Tree) -> Vec<String> {
+        let report = check(&tree.0);
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert!(report.world.is_some());
+        report.findings.iter().map(|p| p.to_string()).collect()
+    }
+
+    /// RFD 0045 B1: a being loads with every field, and `beings/` is read.
+    #[test]
+    fn a_being_loads() {
+        let tree = Tree::valid_with(&[("beings/orrin.md", ORRIN)]);
+        let f = findings(&tree);
+        assert!(!has(&f, "beings"), "{f:?}");
+        let (world, _) = World::load(&tree.0).unwrap();
+        let b = &world.beings["beings/orrin"];
+        assert_eq!(b.id, "beings/orrin");
+        assert_eq!(b.name, "Orrin");
+        assert_eq!(b.place, "areas/a/places/first");
+        assert_eq!(b.called, ["tallyman"]);
+        assert_eq!(b.idle, "Orrin waits.");
+        assert_eq!(b.topics.len(), 1);
+        assert_eq!(b.topics[0].words, ["tally", "first water"]);
+        assert_eq!(b.topics[0].line, "Every digger has a column.");
+        assert_eq!(b.description, "An old digger on the trough's edge.");
+        let here: Vec<&str> = world
+            .beings_in("areas/a/places/first")
+            .map(|b| b.id.as_str())
+            .collect();
+        assert_eq!(here, ["beings/orrin"]);
+        assert_eq!(world.beings_in("areas/a/places/second").count(), 0);
+    }
+
+    #[test]
+    fn a_world_without_beings_loads_with_none() {
+        let (world, _) = World::load(&Tree::valid_with(&[]).0).unwrap();
+        assert!(world.beings.is_empty());
+    }
+
+    /// B5's errors.
+    #[test]
+    fn a_being_in_no_place_is_an_error() {
+        let bad = ORRIN.replace("areas/a/places/first", "areas/a/places/nowhere");
+        let e = errors(&Tree::valid_with(&[("beings/orrin.md", &bad)]));
+        assert!(
+            has(
+                &e,
+                "beings/orrin.md: `place` is `areas/a/places/nowhere`, which is not a place"
+            ),
+            "{e:?}"
+        );
+        let bad = ORRIN.replace("areas/a/places/first\"", "areas/a/places/first.md\"");
+        let e = errors(&Tree::valid_with(&[("beings/orrin.md", &bad)]));
+        assert!(
+            has(&e, "(an identifier is the path without `.md`)"),
+            "{e:?}"
+        );
+    }
+
+    #[test]
+    fn blank_fields_of_a_being_are_errors() {
+        for (from, to, needle) in [
+            ("name = \"Orrin\"", "name = \" \"", "`name` is empty"),
+            ("idle = \"Orrin waits.\"", "idle = \"\"", "`idle` is empty"),
+            (
+                "line = \"Every digger has a column.\"",
+                "line = \"  \"",
+                "a topic's `line` is empty",
+            ),
+            (
+                "words = [\"tally\", \"first water\"]",
+                "words = []",
+                "a topic has no `words`",
+            ),
+        ] {
+            let bad = ORRIN.replace(from, to);
+            let e = errors(&Tree::valid_with(&[("beings/orrin.md", &bad)]));
+            assert!(
+                has(&e, &format!("beings/orrin.md: {needle}")),
+                "{needle}: {e:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_being_missing_a_field_or_with_an_unknown_one_is_an_error() {
+        let bad = ORRIN.replace("idle = \"Orrin waits.\"\n", "");
+        assert!(has(
+            &errors(&Tree::valid_with(&[("beings/orrin.md", &bad)])),
+            "missing field `idle`"
+        ));
+        let bad = ORRIN.replace("idle =", "mood = \"glum\"\nidle =");
+        assert!(has(
+            &errors(&Tree::valid_with(&[("beings/orrin.md", &bad)])),
+            "unknown field `mood`"
+        ));
+    }
+
+    #[test]
+    fn a_word_of_the_wrong_shape_is_an_error() {
+        for word in ["Tally", "first  water", "it's", "", "tally-post"] {
+            let bad = ORRIN.replace("\"first water\"", &format!("{word:?}"));
+            let e = errors(&Tree::valid_with(&[("beings/orrin.md", &bad)]));
+            assert!(
+                has(&e, &format!("word `{word}` is not lowercase ASCII")),
+                "{word:?}: {e:?}"
+            );
+            let bad = ORRIN.replace("\"tallyman\"", &format!("{word:?}"));
+            let e = errors(&Tree::valid_with(&[("beings/orrin.md", &bad)]));
+            assert!(
+                has(&e, &format!("word `{word}` is not lowercase ASCII")),
+                "{word:?}: {e:?}"
+            );
+        }
+        let long = "a".repeat(crate::format::BEING_WORD_MAX + 1);
+        let bad = ORRIN.replace("\"tally\"", &format!("{long:?}"));
+        assert!(has(
+            &errors(&Tree::valid_with(&[("beings/orrin.md", &bad)])),
+            "is not lowercase ASCII"
+        ));
+    }
+
+    /// B4: no authored line can stand in for the server's true answer.
+    #[test]
+    fn a_word_that_asks_what_it_is_is_an_error() {
+        for word in crate::format::WHAT_IT_IS {
+            let bad = ORRIN.replace("\"tally\"", &format!("{word:?}"));
+            let e = errors(&Tree::valid_with(&[("beings/orrin.md", &bad)]));
+            assert!(
+                has(&e, &format!("word `{word}` asks what a being is")),
+                "{word}: {e:?}"
+            );
+            let bad = ORRIN.replace("\"tallyman\"", &format!("\"old {word}\""));
+            let e = errors(&Tree::valid_with(&[("beings/orrin.md", &bad)]));
+            assert!(
+                has(&e, &format!("word `old {word}` asks what a being is")),
+                "{word}: {e:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_name_holding_a_what_it_is_phrase_is_an_error() {
+        let bad = ORRIN.replace("name = \"Orrin\"", "name = \"The Machine\"");
+        let e = errors(&Tree::valid_with(&[("beings/orrin.md", &bad)]));
+        assert!(has(&e, "its name holds `machine`"), "{e:?}");
+        let bad = ORRIN.replace("name = \"Orrin\"", "name = \"A.I. Orrin\"");
+        assert!(has(
+            &errors(&Tree::valid_with(&[("beings/orrin.md", &bad)])),
+            "its name holds `a i`"
+        ));
+    }
+
+    #[test]
+    fn a_being_that_cannot_be_named_is_an_error() {
+        let bad = ORRIN
+            .replace("name = \"Orrin\"", "name = \"\u{d8}\u{f0}\"")
+            .replace("called = [\"tallyman\"]\n", "");
+        let e = errors(&Tree::valid_with(&[("beings/orrin.md", &bad)]));
+        assert!(
+            has(&e, "beings/orrin.md: cannot be named in `say`"),
+            "{e:?}"
+        );
+        let long = ORRIN
+            .replace(
+                "name = \"Orrin\"",
+                &format!("name = \"{}\"", "Orrin ".repeat(8).trim()),
+            )
+            .replace("called = [\"tallyman\"]\n", "");
+        let e = errors(&Tree::valid_with(&[("beings/orrin.md", &long)]));
+        assert!(
+            has(&e, "beings/orrin.md: cannot be named in `say`"),
+            "{e:?}"
+        );
+        // Even with `called`: `look` tells residents to say the name.
+        let still = ORRIN.replace("name = \"Orrin\"", "name = \"\u{d8}\u{f0}\"");
+        let e = errors(&Tree::valid_with(&[("beings/orrin.md", &still)]));
+        assert!(
+            has(&e, "beings/orrin.md: cannot be named in `say`"),
+            "{e:?}"
+        );
+    }
+
+    #[test]
+    fn a_line_longer_than_a_say_is_an_error() {
+        let long = "x".repeat(crate::format::LINE_MAX + 1);
+        let bad = ORRIN.replace("Every digger has a column.", &long);
+        assert!(has(
+            &errors(&Tree::valid_with(&[("beings/orrin.md", &bad)])),
+            "a topic's `line` is longer than 500 characters"
+        ));
+        let bad = ORRIN.replace("Orrin waits.", &long);
+        assert!(has(
+            &errors(&Tree::valid_with(&[("beings/orrin.md", &bad)])),
+            "`idle` is longer than 500 characters"
+        ));
+        let exact = "x".repeat(crate::format::LINE_MAX);
+        findings(&Tree::valid_with(&[(
+            "beings/orrin.md",
+            &ORRIN.replace("Orrin waits.", &exact),
+        )]));
+    }
+
+    #[test]
+    fn a_name_with_a_line_break_or_edge_space_is_an_error() {
+        for bad_name in ["Orrin\\nserver out: x", " Orrin", "Orr\\u0007in"] {
+            let bad = ORRIN.replace("name = \"Orrin\"", &format!("name = \"{bad_name}\""));
+            let e = errors(&Tree::valid_with(&[("beings/orrin.md", &bad)]));
+            assert!(
+                has(&e, "`name` has space at either end"),
+                "{bad_name}: {e:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn more_than_three_beings_in_a_place_is_an_error() {
+        let named = |n: &str| {
+            ORRIN
+                .replace("Orrin", n)
+                .replace("tallyman", &n.to_ascii_lowercase())
+        };
+        let (a, b, c, d) = (named("Ab"), named("Bc"), named("Cd"), named("De"));
+        let three = [
+            ("beings/a.md", a.as_str()),
+            ("beings/b.md", &b),
+            ("beings/c.md", &c),
+        ];
+        findings(&Tree::valid_with(&three));
+        let mut four = three.to_vec();
+        four.push(("beings/d.md", &d));
+        let e = errors(&Tree::valid_with(&four));
+        assert!(has(&e, "beings/d.md: is a being past the 3"), "{e:?}");
+    }
+
+    #[test]
+    fn a_bad_being_file_name_is_an_error() {
+        let e = errors(&Tree::valid_with(&[("beings/Orrin.md", ORRIN)]));
+        assert!(has(&e, "beings/Orrin.md: a file name must be"), "{e:?}");
+    }
+
+    /// B5's findings.
+    #[test]
+    fn being_findings() {
+        let blank = ORRIN.replace("An old digger on the trough's edge.\n", "");
+        let quiet = "+++\nname = \"Mott\"\nplace = \"areas/a/places/first\"\nidle = \"Mott shrugs.\"\n+++\nA quiet one.\n";
+        let shared = ORRIN.replace(
+            "+++\nAn old",
+            "[[topics]]\nwords = [\"wedges\", \"first water\"]\nline = \"Again.\"\n+++\nAn old",
+        );
+        let twin = ORRIN.replace("called = [\"tallyman\"]\n", "called = [\"mott\"]\n");
+        let walker = "+++\nname = \"Walker\"\nplace = \"areas/a/places/second\"\nidle = \"Hm.\"\n+++\nNot the character.\n";
+        let tree = Tree::valid_with(&[
+            ("beings/orrin.md", &shared),
+            (
+                "beings/blank.md",
+                &blank
+                    .replace("Orrin", "Blank")
+                    .replace("places/first", "places/second"),
+            ),
+            ("beings/mott.md", quiet),
+            (
+                "beings/twin.md",
+                &twin.replace("name = \"Orrin\"", "name = \"Twin\""),
+            ),
+            ("beings/walker.md", walker),
+        ]);
+        let f = findings(&tree);
+        assert!(
+            has(&f, "beings/blank.md: the description is empty"),
+            "{f:?}"
+        );
+        assert!(
+            has(
+                &f,
+                "beings/mott.md: has no topics, so it only ever gives its `idle`"
+            ),
+            "{f:?}"
+        );
+        assert!(
+            has(
+                &f,
+                "beings/orrin.md: `first water` is a word of two topics; the later never answers to it"
+            ),
+            "{f:?}"
+        );
+        assert!(
+            has(
+                &f,
+                "beings/twin.md: answers to `mott`, as `beings/mott` in the same place does"
+            ),
+            "{f:?}"
+        );
+        assert!(
+            has(
+                &f,
+                "beings/walker.md: has the name of the character `characters/walker`"
+            ),
+            "{f:?}"
+        );
     }
 }

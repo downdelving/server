@@ -868,6 +868,72 @@ impl WorldLoop {
             .map_or_else(|| character.to_string(), |c| c.name.clone())
     }
 
+    /// The place event, then one `being` event for each being in the place,
+    /// in identifier order (RFD 0045 B2): what `character` is shown of
+    /// where it is, by `look` and wherever a command shows that.
+    fn place_events(&self, character: &str) -> Vec<Event> {
+        let mut events = vec![self.place_event(character)];
+        for b in self.world.beings_in(&self.place_of(character)) {
+            events.push(
+                Event::new(
+                    Kind::Being,
+                    Tag::In,
+                    Voice::World,
+                    format!(
+                        "{} is here, a being of the world: its words are lines written for \
+                         it, not a player's. Say its name to speak to it.",
+                        b.name
+                    ),
+                )
+                .text(b.description.clone()),
+            );
+        }
+        events
+    }
+
+    /// What a being in `character`'s place answers `text`, if one does
+    /// (RFD 0045 B3, B4): of those that would answer, the one named by the
+    /// longest naming phrase, ties to the first by identifier; if none is
+    /// named, the first by identifier. One answer at most.
+    fn being_answer(&self, character: &str, text: &str) -> Option<Event> {
+        let alone = self.present(character).is_empty();
+        let place = self.place_of(character);
+        let mut chosen: Option<(&downdelving_content::Being, downdelving_content::Answer<'_>)> =
+            None;
+        let mut strongest = 0;
+        for b in self.world.beings_in(&place) {
+            let Some(answer) = b.answer(text, alone) else {
+                continue;
+            };
+            let named = b.named_by(text).unwrap_or(0);
+            if chosen.is_none() || named > strongest {
+                strongest = named;
+                chosen = Some((b, answer));
+            }
+        }
+        let (b, answer) = chosen?;
+        let line = match answer {
+            downdelving_content::Answer::Line(line) => line.to_string(),
+            downdelving_content::Answer::WhatItIs => format!(
+                "{} is not a player, an agent, a model or a person. It is part of the \
+                 world's content: fixed lines that its writers gave it, reviewed like any \
+                 place, and chosen by matching words in what is said to it. The server \
+                 keeps nothing said to it; what you say is heard by every character \
+                 present, as any speech is.",
+                b.name
+            ),
+        };
+        Some(
+            Event::new(
+                Kind::Answer,
+                Tag::In,
+                Voice::World,
+                format!("{} answers, from lines written for it:", b.name),
+            )
+            .quoted(line),
+        )
+    }
+
     /// What `character` is shown of its place, by `look` and wherever a
     /// command shows where it now is: the place as the milestone's `look`
     /// renders it, then one line naming the other characters present there,
@@ -1363,15 +1429,15 @@ impl WorldLoop {
         }
         self.renew(session);
         self.tell_arrival(&character);
-        let events = vec![
+        let mut events = vec![
             notice("This session's lease had lapsed, and")
                 .quoted(self.name_of(&character))
                 .text(
                     "was away. Nothing was carried out. It is back, and this is where it \
                      is now.",
                 ),
-            self.place_event(&character),
         ];
+        events.extend(self.place_events(&character));
         Ok(self.answer(session, Status::Refused, events))
     }
 
@@ -1427,6 +1493,7 @@ impl WorldLoop {
         let name = Name::new(&self.name_of(character))
             .or_else(|| Name::new(character))
             .expect("an identifier is never blank");
+        let heard = self.being_answer(character, &text);
         let speech = Event {
             kind: Kind::Speech,
             tag: Tag::In,
@@ -1434,7 +1501,16 @@ impl WorldLoop {
             parts: vec![Part { text, quoted: true }],
         };
         self.tell_place(&here, character, &speech);
-        Ok(self.answer(session, Status::Done, vec![speech]))
+        let result = self.answer(session, Status::Done, vec![speech]);
+        // A being's answer is its own event, queued for the speaker alone
+        // after the `say`'s result, which stays the one speech event (RFD
+        // 0045 B3; RFD 0027 S3). Nothing of it is kept.
+        if let Some(answer) = heard
+            && let Some(s) = self.accounts.get_mut(&session)
+        {
+            s.queue.push(queue::Scope::Session, answer);
+        }
+        Ok(result)
     }
 
     /// Whether `account` may chat once more now (RFD 0032 CH4): fewer than
@@ -1523,7 +1599,7 @@ impl WorldLoop {
         let here = self.place_of(character);
         self.settle(Scope::Places(vec![here]))?;
         self.commit(Vec::new())?;
-        let events = vec![self.place_event(character)];
+        let events = self.place_events(character);
         Ok(self.answer(session, Status::Done, events))
     }
 
@@ -1556,10 +1632,13 @@ impl WorldLoop {
         let (left, came) = (self.leaving(character), self.arrival(character));
         self.tell_place(&from, character, &left);
         self.tell_place(&to, character, &came);
-        let events = vec![
-            Event::new(Kind::Went, Tag::In, Voice::World, format!("You go {name}.")),
-            self.place_event(character),
-        ];
+        let mut events = vec![Event::new(
+            Kind::Went,
+            Tag::In,
+            Voice::World,
+            format!("You go {name}."),
+        )];
+        events.extend(self.place_events(character));
         Ok(self.answer(session, Status::Done, events))
     }
 
@@ -1769,12 +1848,11 @@ impl WorldLoop {
         if !takeover {
             self.tell_arrival(character);
         }
-        let events = vec![
-            notice("This session is attached to").quoted(&name).text(
+        let mut events =
+            vec![notice("This session is attached to").quoted(&name).text(
                 "In character, give look or go. Out of character, give board, read or detach.",
-            ),
-            self.place_event(character),
-        ];
+            )];
+        events.extend(self.place_events(character));
         Ok(self.answer(session, Status::Done, events))
     }
 

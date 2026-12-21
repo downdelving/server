@@ -69,6 +69,7 @@ fn two_present() -> (WorldLoop, Ticks, SessionId) {
         characters: [character(LOOKER, "Looker"), character(OTHER, "Other")]
             .into_iter()
             .collect(),
+        beings: BTreeMap::new(),
     };
     let ticks = Ticks::Manual(Arc::default());
     let mut wl = WorldLoop {

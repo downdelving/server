@@ -109,6 +109,139 @@ pub struct CharacterFile {
     pub name: String,
 }
 
+/// Front matter of `beings/<slug>.md`, a being: a named figure who is not
+/// played, stands in one place and answers `say` from the lines written here
+/// (RFD 0045, B1). The body is what `look` shows of it.
+///
+/// ```text
+/// +++
+/// name = "Orrin"
+/// place = "areas/test/places/first"
+/// called = ["tallyman"]
+/// idle = "Orrin waits for you to say what you came about."
+///
+/// [[topics]]
+/// words = ["tally", "first water"]
+/// line = "Every digger has a column."
+/// +++
+///
+/// An old digger on the trough's edge.
+/// ```
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BeingFile {
+    /// The being's name, shown before its description and its answers. It
+    /// answers to it (lowercased and split as speech is, B3).
+    pub name: String,
+    /// The identifier of the place it stands in.
+    pub place: String,
+    /// Other ways to name it, each a [`is_being_word`]. Optional.
+    #[serde(default)]
+    pub called: Vec<String>,
+    /// What it says when named and asked about nothing it knows.
+    pub idle: String,
+    /// What it answers about, in the order it tries them. May be empty.
+    #[serde(default)]
+    pub topics: Vec<TopicFile>,
+}
+
+/// One `[[topics]]` table in a being's front matter.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TopicFile {
+    /// The words that ask about it, each a [`is_being_word`]. At least one.
+    pub words: Vec<String>,
+    /// What the being answers. At most [`LINE_MAX`] characters.
+    pub line: String,
+}
+
+/// The longest line a being says, in characters: the longest `say` (RFD
+/// 0027 S2; RFD 0045 B5).
+pub const LINE_MAX: usize = 500;
+
+/// The longest word in a being's `called` or `words`, in characters (B1).
+pub const BEING_WORD_MAX: usize = 40;
+
+/// Phrases that ask a being what it is (RFD 0045 B4). A being that would
+/// answer text holding one gives a fixed true statement, never a line, so
+/// no phrase of its own may hold one.
+pub const WHAT_IT_IS: &[&str] = &[
+    "a i",
+    "ai",
+    "ais",
+    "agent",
+    "agents",
+    "alive",
+    "anthropic",
+    "artificial",
+    "automated",
+    "bot",
+    "bots",
+    "chatbot",
+    "claude",
+    "computer",
+    "gpt",
+    "human",
+    "humans",
+    "llm",
+    "llms",
+    "machine",
+    "machines",
+    "model",
+    "models",
+    "npc",
+    "npcs",
+    "openai",
+    "person",
+    "persons",
+    "player",
+    "players",
+    "program",
+    "programs",
+    "real",
+    "robot",
+    "robots",
+    "script",
+    "scripted",
+    "scripts",
+    "software",
+];
+
+/// The most beings that may stand in one place (RFD 0045 B5).
+pub const BEINGS_PER_PLACE: usize = 3;
+
+/// Whether `s` is a word a being answers to (B1): one or more lowercase
+/// ASCII words of letters and digits joined by single spaces, at most
+/// [`BEING_WORD_MAX`] characters. It is its own form under [`speech_words`].
+pub fn is_being_word(s: &str) -> bool {
+    s.len() <= BEING_WORD_MAX && !s.is_empty() && speech_words(s).join(" ") == s
+}
+
+/// Whether `phrase`'s words occur consecutively, in order, in `words` (RFD
+/// 0045 B3). An empty phrase occurs nowhere. The one test of a phrase, used
+/// in matching speech and in `check` alike.
+pub fn holds_phrase(words: &[String], phrase: &[String]) -> bool {
+    !phrase.is_empty() && words.windows(phrase.len()).any(|w| w == phrase)
+}
+
+/// The first phrase of [`WHAT_IT_IS`] that `words` hold (B4), so matching
+/// speech and `check` can never disagree on what asks what a being is.
+pub fn what_it_is_in(words: &[String]) -> Option<&'static str> {
+    WHAT_IT_IS
+        .iter()
+        .copied()
+        .find(|w| holds_phrase(words, &speech_words(w)))
+}
+
+/// Text split as a being reads speech (B3): lowercased, and split into words
+/// at every character that is not an ASCII letter or digit.
+pub fn speech_words(text: &str) -> Vec<String> {
+    text.split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(|w| w.to_ascii_lowercase())
+        .collect()
+}
+
 /// Splits an entity file into its front matter (without the `+++` lines) and
 /// its body, trimmed.
 pub fn split_front_matter(text: &str) -> Result<(&str, &str), String> {
@@ -228,6 +361,40 @@ mod tests {
             "\u{0}",
         ] {
             assert!(!is_identifier(bad), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn speech_is_split_into_lowercase_ascii_words() {
+        assert_eq!(
+            speech_words("Orrin, who keeps the TALLY?  It's   cold."),
+            ["orrin", "who", "keeps", "the", "tally", "it", "s", "cold"]
+        );
+        assert!(speech_words(" ,.!? ").is_empty());
+        assert_eq!(speech_words("caf\u{e9} x"), ["caf", "x"]);
+    }
+
+    #[test]
+    fn being_words() {
+        for good in ["tally", "first water", "a1", "x"] {
+            assert!(is_being_word(good), "{good}");
+        }
+        for bad in [
+            "",
+            "Tally",
+            "first  water",
+            " tally",
+            "tally ",
+            "it's",
+            "caf\u{e9}",
+            "a-b",
+        ] {
+            assert!(!is_being_word(bad), "{bad:?}");
+        }
+        assert!(is_being_word(&"a".repeat(BEING_WORD_MAX)));
+        assert!(!is_being_word(&"a".repeat(BEING_WORD_MAX + 1)));
+        for w in WHAT_IT_IS {
+            assert!(is_being_word(w), "{w}");
         }
     }
 
