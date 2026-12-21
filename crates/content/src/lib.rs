@@ -133,6 +133,11 @@ impl Place {
             .find(|e| e.name.eq_ignore_ascii_case(name))
     }
 
+    /// The names of the features here, in the file's order (RFD 0044 FE3).
+    pub fn feature_names(&self) -> Vec<&str> {
+        self.features.iter().map(|f| f.name.as_str()).collect()
+    }
+
     /// The feature with this name, ignoring case and surrounding space, as
     /// [`exit`](Self::exit) finds an exit (RFD 0044 FE4).
     pub fn feature(&self, name: &str) -> Option<&Feature> {

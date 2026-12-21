@@ -885,7 +885,7 @@ impl WorldLoop {
         // RFD 0044 FE3: the features, by name, after the exits. Not in the
         // milestone's render, whose door has no `examine`.
         if !place.features.is_empty() {
-            let names: Vec<&str> = place.features.iter().map(|f| f.name.as_str()).collect();
+            let names = place.feature_names();
             text.push_str(&format!("\n\nTo examine: {}.", names.join(", ")));
         }
         let others = self.present(character);
@@ -1554,7 +1554,7 @@ impl WorldLoop {
         self.commit(Vec::new())?;
         let place = self.here(character);
         let Some(feature) = place.feature(feature_name) else {
-            let names: Vec<&str> = place.features.iter().map(|f| f.name.as_str()).collect();
+            let names = place.feature_names();
             let line = if names.is_empty() {
                 refusal(Tag::In, "There is nothing here to examine.")
             } else {

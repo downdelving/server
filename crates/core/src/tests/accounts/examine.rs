@@ -66,7 +66,7 @@ async fn examine_finds_a_feature_ignoring_case_and_space() {
     let (w, _t, _ticks) = begin(featured(), &store, limits());
     let a = opened(&w, "acct-a").await;
     ask(&w, a, attach(WALKER)).await;
-    let seen = ask(&w, a, examine("iron-eye")).await;
+    let seen = ask(&w, a, examine(" iron-eye ")).await;
     assert_eq!(seen.status, Status::Done, "{}", text(&seen));
     assert!(text(&seen).contains("Iron-Eye"), "{}", text(&seen));
     assert!(text(&seen).contains("Empty."), "{}", text(&seen));
@@ -160,6 +160,30 @@ async fn look_names_the_features_after_the_exits() {
     )
     .await;
     assert!(!text(&ask(&w, a, Request::Look).await).contains("To examine"));
+}
+
+/// An arrival through an exit shows the line too: it is the same place event.
+#[tokio::test]
+async fn arriving_names_the_features() {
+    let store = SharedStore::default();
+    let (w, _t, _ticks) = begin(featured(), &store, limits());
+    let a = opened(&w, "acct-a").await;
+    ask(&w, a, attach(WALKER)).await;
+    let go = |exit: &str| Request::Go {
+        exit: exit.to_string(),
+    };
+    assert_eq!(ask(&w, a, go("east")).await.status, Status::Done);
+    let back = ask(&w, a, go("west")).await;
+    assert_eq!(back.status, Status::Done);
+    let shown: String = of_kind(&back, Kind::Place)[0]
+        .parts
+        .iter()
+        .map(|p| p.text.as_str())
+        .collect();
+    assert!(
+        shown.ends_with("To examine: kerbstone, Iron-Eye."),
+        "{shown}"
+    );
 }
 
 #[tokio::test]
