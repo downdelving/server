@@ -308,3 +308,34 @@ async fn an_answer_commits_nothing_more() {
     let log = format!("{:?}", store.log.lock().unwrap());
     assert!(!log.contains("tally"), "{log}");
 }
+
+/// B2: a session whose lease lapsed comes back to its place, and is shown
+/// the beings there after the place, as `look` shows them.
+#[tokio::test]
+async fn a_return_after_a_lapse_shows_the_beings() {
+    let store = SharedStore::default();
+    let limits = Limits {
+        lease: Duration::from_secs(1),
+        ..limits()
+    };
+    let (w, _t, ticks) = begin_with(with_beings(), &store, limits, policy());
+    let a = opened(&w, "acct-a").await;
+    ask(&w, a, attach(WREN)).await;
+    drain(&w, a).await;
+    ticks.advance(Duration::from_secs(2));
+    let back = ask(&w, a, Request::Look).await;
+    assert_eq!(back.status, Status::Refused, "{}", text(&back));
+    assert!(text(&back).contains("lease had lapsed"), "{}", text(&back));
+    let kinds: Vec<Kind> = back
+        .events
+        .iter()
+        .skip_while(|e| e.kind != Kind::Place)
+        .map(|e| e.kind)
+        .collect();
+    assert_eq!(
+        kinds,
+        [Kind::Place, Kind::Being, Kind::Being],
+        "{}",
+        text(&back)
+    );
+}

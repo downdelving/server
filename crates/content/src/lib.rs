@@ -120,8 +120,6 @@ pub enum Answer<'a> {
     WhatItIs,
 }
 
-use format::holds_phrase as appears;
-
 impl Being {
     /// Its naming phrases (B3): its name split as speech is, if that gives
     /// a word and at most [`format::BEING_WORD_MAX`] characters, then each
@@ -149,7 +147,7 @@ impl Being {
         let said = format::speech_words(text);
         self.names()
             .iter()
-            .filter(|n| appears(&said, n))
+            .filter(|n| format::holds_phrase(&said, n))
             .map(|n| n.join(" ").len())
             .max()
     }
@@ -168,7 +166,7 @@ impl Being {
         let topic = self.topics.iter().find(|t| {
             t.words
                 .iter()
-                .any(|w| appears(&said, &format::speech_words(w)))
+                .any(|w| format::holds_phrase(&said, &format::speech_words(w)))
         });
         match topic {
             Some(t) if named || alone => Some(Answer::Line(&t.line)),
