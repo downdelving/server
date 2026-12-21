@@ -8,9 +8,11 @@
 //! those are is the table's ([`Row::command`]), so the exception is written
 //! once and cannot grow unseen (0009 Y17).
 //!
-//! *RFD 0043.* An attached session may give, of the out-of-character
-//! commands, only `detach` and the two board tools that only look, `board`
-//! and `read` (BA1). The four that write stay refused it for its state.
+//! *Boards while attached.* An attached session may give, of the
+//! out-of-character commands, only `detach` and the six board tools. The
+//! boards are the account's own record, told to nobody in the character's
+//! place, so playing a character is no reason to refuse them; refusing them
+//! made a resident detach, and hold its character for a day, to post.
 //!
 //! *RFD 0032 O-a.* Under W17's strict default an attached session may give
 //! no out-of-character command but those, so `chat` is refused it for its
@@ -25,9 +27,11 @@
 use crate::policy::{Condition, Line, Policy, Target};
 use crate::table::{Act, Row, Tag};
 
-/// The out-of-character commands an attached session may give (W17, as
-/// RFD 0043 BA1 has it): `detach`, and the board tools that only look.
-const WHILE_ATTACHED: [&str; 3] = ["detach", "board", "read"];
+/// The out-of-character commands an attached session may give (W17):
+/// `detach`, and the six board tools.
+const WHILE_ATTACHED: [&str; 7] = [
+    "detach", "board", "read", "post", "comment", "vote", "withdraw",
+];
 
 /// The out-of-character command an attached session may also give under
 /// RFD 0032 O-a's opt-in, and only then.
@@ -39,8 +43,8 @@ const CHAT: &str = "chat";
 pub enum State {
     /// Where every session opens: out-of-character commands only.
     Unattached,
-    /// In-character commands, and of the others only `detach`, `board` and
-    /// `read` (RFD 0043 BA1).
+    /// In-character commands, and of the others only `detach` and the six
+    /// board tools.
     Attached,
 }
 
@@ -61,7 +65,7 @@ pub fn tag_permits(state: State, tag: Tag, row: &Row) -> bool {
 }
 
 /// [`tag_permits`], with RFD 0032 O-a's opt-in on or off: on, an attached
-/// session may give `chat` as well as `detach`, `board` and `read`.
+/// session may give `chat` as well as `detach` and the board tools.
 pub fn tag_permits_with(state: State, tag: Tag, row: &Row, chat_while_playing: bool) -> bool {
     match (state, tag) {
         (State::Unattached, Tag::Out) | (State::Attached, Tag::In) => true,
@@ -186,7 +190,7 @@ mod tests {
     }
 
     /// W17: unattached, out-of-character commands only; attached,
-    /// in-character commands, `detach`, `board` and `read` (RFD 0043 BA1).
+    /// in-character commands, `detach` and the six board tools.
     #[test]
     fn the_state_decides_which_commands_a_session_may_give() {
         let permitted = |state: State| -> Vec<&str> {
@@ -208,7 +212,8 @@ mod tests {
         assert_eq!(
             permitted(State::Attached),
             [
-                "look", "go", "detach", "say", "board", "read", "examine", "wait"
+                "look", "go", "detach", "say", "board", "read", "post", "comment", "vote",
+                "withdraw", "examine", "wait"
             ]
         );
         // RFD 0032 O-a: opt-in lets an attached session give `chat` too, and
@@ -232,7 +237,8 @@ mod tests {
         assert_eq!(
             opt_in(State::Attached),
             [
-                "look", "go", "detach", "say", "chat", "board", "read", "examine", "wait"
+                "look", "go", "detach", "say", "chat", "board", "read", "post", "comment", "vote",
+                "withdraw", "examine", "wait"
             ]
         );
     }
