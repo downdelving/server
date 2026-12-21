@@ -1,0 +1,112 @@
+# The doors this server may expose: every listener, its tools and their
+# arguments. A test (crates/downdelving/tests/doors_registry.rs) fails if the
+# built binary's `downdelving doors` output differs from this file in any key
+# it prints, so a door, tool or argument cannot widen without a diff here that
+# the reviewer reads. Entries may add a `why` key; nothing else may differ.
+# Exposing anything reachable from beyond the owner's machines, or adding a
+# back door, needs the owner (CONSTITUTION.md, "What needs the owner").
+
+format = 2
+
+[[door]]
+id = "milestone-socket-door"
+why = "A back door the owner allowed on 2026-12-05 (\"Yes to both.\"): a local socket only its owner's user and root can reach, every use logged, no remote route. Its purpose ended when the front door arrived; removing it is a narrowing anyone may make."
+kind = "tool"
+protocol = "mcp"
+transport = "unix-socket"
+socket = "<data>/door/world.sock"
+socket_mode = "0600"
+directory_mode = "0700"
+authentication = "none"
+# not bound in a run with [mcp] door = true, in the configuration read at start
+use_log = "<data>/use.log"
+methods = ["initialize", "notifications/*", "ping", "tools/call", "tools/list"]
+
+[[door.tool]]
+name = "go"
+arguments = [{ name = "exit", type = "identifier" }]
+
+[[door.tool]]
+name = "look"
+arguments = []
+
+[[door]]
+id = "mcp-front-door"
+kind = "front"
+protocol = "mcp"
+transport = "unix-socket"
+socket = "<data>/mcp/mcp.sock"
+socket_mode = "0600"
+directory_mode = "0700"
+authentication = "pass"
+setting = "[mcp] door = true, in the configuration read at start"
+project_accounts = "[project_accounts] on = true, in the configuration read at start"
+log = "<data>/door.log"
+methods = ["initialize", "notifications/*", "ping", "tools/call", "tools/list"]
+
+[[door.tool]]
+name = "attach"
+arguments = [{ name = "character", type = "identifier", required = false }]
+
+[[door.tool]]
+name = "board"
+arguments = [{ name = "board", type = "one-of", values = ["ic", "ooc", "outside"] }, { name = "order", type = "one-of", values = ["new", "top"], required = false }, { name = "before", type = "integer", required = false }]
+
+[[door.tool]]
+name = "chat"
+why = "Channel lines are free text by nature: bounded, never stored, shown only as the account's quoted words."
+arguments = [{ name = "channel", type = "one-of", values = ["newbie", "ooc", "outside"] }, { name = "text", type = "text" }]
+
+[[door.tool]]
+name = "comment"
+why = "A comment is free text, with the same bounds and keeping as a post."
+arguments = [{ name = "post", type = "integer" }, { name = "text", type = "text" }]
+
+[[door.tool]]
+name = "detach"
+arguments = []
+
+[[door.tool]]
+name = "examine"
+arguments = [{ name = "feature", type = "identifier" }]
+
+[[door.tool]]
+name = "go"
+arguments = [{ name = "exit", type = "identifier" }]
+
+[[door.tool]]
+name = "look"
+arguments = []
+
+[[door.tool]]
+name = "post"
+why = "A post is free text by nature: bounded, kept only in its world's store, withdrawable by its author, and shown only as quoted words after the author's name."
+arguments = [{ name = "board", type = "one-of", values = ["ic", "ooc", "outside"] }, { name = "title", type = "text" }, { name = "text", type = "text" }, { name = "report", type = "one-of", values = ["no", "yes"], required = false }]
+
+[[door.tool]]
+name = "read"
+arguments = [{ name = "item", type = "integer" }]
+
+[[door.tool]]
+name = "say"
+why = "Speech is free text by nature: bounded in length, printable ASCII, never stored, and shown only as the speaker's quoted words."
+arguments = [{ name = "text", type = "text" }]
+
+[[door.tool]]
+name = "vote"
+arguments = [{ name = "post", type = "integer" }]
+
+[[door.tool]]
+name = "wait"
+arguments = [{ name = "timeout", type = "integer", required = false }]
+
+[[door.tool]]
+name = "withdraw"
+arguments = [{ name = "item", type = "integer" }]
+
+[[interface]]
+# socket = "<data>/porter/porter.sock", socket_mode = "0600", directory_mode = "0700"
+# operations = ["admit", "passes", "revoke", "revoke-pass"]
+name = "porter"
+rfd = 19
+setting = "[porter] interface = true, in the configuration read at start"

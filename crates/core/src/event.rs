@@ -183,6 +183,13 @@ pub enum Kind {
     /// character, in the world's voice, its name and then its text, to the
     /// session that asked alone.
     Feature,
+    /// A being in the place, shown after the place (RFD 0045 B2): in the
+    /// `world` voice, fixed words saying what it is, then its description.
+    Being,
+    /// What a being answered a `say` (RFD 0045 B3, B4): in the `world`
+    /// voice, fixed words around its name, then the line `quoted`; to the
+    /// speaker alone.
+    Answer,
 }
 
 impl Kind {
@@ -201,6 +208,8 @@ impl Kind {
             Kind::Board => "board",
             Kind::Item => "item",
             Kind::Feature => "feature",
+            Kind::Being => "being",
+            Kind::Answer => "answer",
         }
     }
 }

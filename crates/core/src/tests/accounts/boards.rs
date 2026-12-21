@@ -116,6 +116,16 @@ fn six() -> Vec<Request> {
     ]
 }
 
+/// The four tools that write (RFD 0043 BA3), as one request each.
+fn writing() -> Vec<Request> {
+    vec![
+        post("ic", "t", "x"),
+        comment(1, "x"),
+        Request::Vote { post: 1 },
+        Request::Withdraw { item: 1 },
+    ]
+}
+
 /// BD2 (RFD 0027 S2): text outside its rules, a word not of its set and a
 /// number out of range are refused whole, before anything, saying what may
 /// be sent and repeating none of it; nothing is kept or committed, and the
@@ -166,24 +176,105 @@ async fn text_and_arguments_outside_bd2_are_refused_and_nothing_kept() {
     assert!(store.state.lock().unwrap().boards.notices.is_empty());
 }
 
-/// W17 strict, BD1: an attached session is refused every board tool, for
-/// its state, which the refusal names; nothing changes.
+/// RFD 0043 BA1, BA2: an attached session may give `board` and `read`,
+/// with the same results as unattached, tagged out; it stays attached and
+/// present, and nothing is told to anyone else or committed.
 #[tokio::test]
-async fn an_attached_session_is_refused_naming_its_state() {
+async fn an_attached_session_may_list_and_read() {
+    let store = SharedStore::default();
+    let (w, _t, _ticks) = begin(pool(1), &store, on());
+    let b = labelled(&w, "acct-b", "b").await;
+    let kept = past_notice(&w, b, post("ic", "The empty eye", "Something was taken.")).await;
+    assert_eq!(kept.status, Status::Done);
+    assert_eq!(ask(&w, b, attach(WALKER)).await.status, Status::Done);
+    let a = labelled(&w, "acct-a", "a").await;
+    let attached = ask(&w, a, attach(WREN)).await;
+    assert_eq!(attached.status, Status::Done);
+    // BA3: the state notice says what an attached session may give.
+    let told = words(&attached);
+    assert!(
+        told.contains("Out of character, give board, read or detach."),
+        "{told}"
+    );
+    // b is told Wren's arrival, and nothing after.
+    ask(&w, b, Request::Wait { timeout: 0 }).await;
+    let before = commits(&store);
+
+    let l = ask(&w, a, list("ic", None, None)).await;
+    assert_eq!(l.status, Status::Done, "{}", words(&l));
+    assert!(words(&l).contains("The empty eye"), "{}", words(&l));
+    assert!(l.events.iter().all(|e| e.tag == Tag::Out));
+    let r = ask(&w, a, Request::Read { item: 1 }).await;
+    assert_eq!(r.status, Status::Done, "{}", words(&r));
+    assert!(words(&r).contains("Something was taken."), "{}", words(&r));
+    assert!(r.events.iter().all(|e| e.tag == Tag::Out));
+
+    assert_eq!(commits(&store), before);
+    assert!(
+        ask(&w, b, Request::Wait { timeout: 0 })
+            .await
+            .events
+            .is_empty()
+    );
+    // Still attached and present: look is carried out, and b sees Wren.
+    let look = ask(&w, a, Request::Look).await;
+    assert_eq!(look.status, Status::Done, "{}", words(&look));
+    let seen = words(&ask(&w, b, Request::Look).await);
+    assert!(seen.contains("Wren"), "{seen}");
+}
+
+/// RFD 0043 BA3 (W17 strict, BD1): an attached session is refused the
+/// four board tools that write, for its state, which the refusal names
+/// with what it may give; nothing changes.
+#[tokio::test]
+async fn an_attached_session_is_refused_writing_naming_its_state() {
     let store = SharedStore::default();
     let (w, _t, _ticks) = begin(pool(1), &store, on());
     let s = labelled(&w, "acct-a", "a").await;
     assert_eq!(ask(&w, s, attach(WREN)).await.status, Status::Done);
     let before = commits(&store);
-    for r in six() {
+    for r in writing() {
         let a = ask(&w, s, r).await;
         assert_eq!(a.status, Status::Refused);
         let said = text(&a);
         assert!(said.contains("This session is attached to"), "{said}");
+        assert!(said.contains("only board, read"), "{said}");
         assert!(said.contains("Give detach first"), "{said}");
         assert_eq!(a.events[0].tag, Tag::Out);
     }
     assert_eq!(commits(&store), before);
+    assert!(items(&store).is_empty());
+}
+
+/// RFD 0043 BA2 (W9): a read renews the lease, so the character stays
+/// present; a lapsed session's read is answered with where its character
+/// is, not with the board.
+#[tokio::test]
+async fn an_attached_read_renews_the_lease_and_a_lapsed_one_returns() {
+    let store = SharedStore::default();
+    let limits = Limits {
+        lease: Duration::from_secs(1),
+        ..on()
+    };
+    let (w, _t, ticks) = begin(pool(1), &store, limits);
+    let a = labelled(&w, "acct-a", "a").await;
+    assert_eq!(ask(&w, a, attach(WREN)).await.status, Status::Done);
+    ticks.advance(Duration::from_millis(900));
+    assert_eq!(
+        ask(&w, a, list("ic", None, None)).await.status,
+        Status::Done
+    );
+    ticks.advance(Duration::from_millis(900));
+    let look = ask(&w, a, Request::Look).await;
+    assert_eq!(look.status, Status::Done);
+    assert!(!words(&look).contains("lease had lapsed"));
+
+    ticks.advance(Duration::from_millis(2500));
+    let back = ask(&w, a, list("ic", None, None)).await;
+    assert_eq!(back.status, Status::Refused);
+    let said = text(&back);
+    assert!(said.contains("lease had lapsed"), "{said}");
+    assert!(!said.contains("Board ic"), "{said}");
 }
 
 /// BD1: an account with no label is refused every tool but `withdraw`,

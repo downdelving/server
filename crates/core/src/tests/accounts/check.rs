@@ -101,8 +101,8 @@ async fn in_character_while_unattached_is_refused_naming_the_state() {
         );
     }
 
-    // Attached, an out-of-character command but `detach` is refused, naming
-    // the state and the character it plays.
+    // Attached, an out-of-character command but `detach`, `board` and `read`
+    // (RFD 0043) is refused, naming the state and the character it plays.
     assert_eq!(ask(&w, a, attach(WREN)).await.status, Status::Done);
     let refused = ask(&w, a, attach(WALKER)).await;
     assert_eq!(refused.status, Status::Refused);
@@ -112,8 +112,8 @@ async fn in_character_while_unattached_is_refused_naming_the_state() {
         render(&refused.events),
         "server out: This session is attached to\n\
          .. > Wren\n\
-         .. so it may give in-character commands only, and detach; attach is out of\n\
-         .. character. Give detach first, then attach.\n"
+         .. so it may give in-character commands, and of the others only board, read\n\
+         .. and detach; attach is out of character. Give detach first, then attach.\n"
     );
     assert_eq!(hold(&store, WALKER), None);
     assert_eq!(ask(&w, a, Request::Detach).await.status, Status::Done);
