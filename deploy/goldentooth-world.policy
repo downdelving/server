@@ -6,7 +6,7 @@
 # The commands under each act (Y1, Y2): every command of the front door's
 # table, under the act RFD 0012 W11 lists it under. `quit`, and `wait`
 # while unattached, are not commands (W10) and pass no check.
-commands play look go attach detach say wait
+commands play look go attach detach say examine wait
 # RFD 0032 CH1: `chat`, under `talk` (RFD 0009 Y4 as CH1 replaces it); and
 # RFD 0036 BD1's six board tools, under `talk` too. They are refused
 # whatever this file says unless the profile turns `[boards]` on (BD8).

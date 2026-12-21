@@ -667,7 +667,7 @@ async fn an_opening_is_told_its_terms_its_state_and_the_commands() {
     );
     assert!(
         shown.ends_with(
-            "server out: The commands are look, go, attach, detach, say, chat, board,\n.. read, post, comment, vote, withdraw and wait; closing the connection is\n.. quit.\n"
+            "server out: The commands are look, go, attach, detach, say, chat, board,\n.. read, post, comment, vote, withdraw, examine and wait; closing the\n.. connection is quit.\n"
         ),
         "{shown}"
     );
@@ -800,6 +800,7 @@ async fn a_found_pass_is_told_at_the_accounts_next_opening() {
 mod boards;
 mod chat;
 mod check;
+mod examine;
 mod look;
 mod say;
 mod wait;
