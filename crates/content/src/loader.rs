@@ -92,13 +92,13 @@ pub struct Report {
 /// Errors: such an entry; a file that is missing, unreadable, too large or
 /// malformed (including an unknown field or a bad slug); an exit name with
 /// space at either end, or one `go` cannot take ([`is_exit_name`]); an exit
-/// whose destination is not a place; two
-/// exits of one place with the same name; a feature (RFD 0044) whose name
-/// `examine` cannot take, two features of one place with the same name, or
-/// a feature with empty text or text over `FEATURE_TEXT_MAX` characters, or
-/// more than `FEATURES_MAX` features in a place; a start place that is missing or not
-/// a place; a place that cannot be reached from any start place; no played
-/// character; a format version or clock scale this server cannot use.
+/// whose destination is not a place; two exits of one place with the same
+/// name; a feature (RFD 0044) whose name `examine` cannot take, two features
+/// of one place with the same name, a feature with empty text or text over
+/// `FEATURE_TEXT_MAX` characters, or more than `FEATURES_MAX` features in a
+/// place; a start place that is missing or not a place; a place that cannot
+/// be reached from any start place; no played character; a format version or
+/// clock scale this server cannot use.
 ///
 /// Findings: a place or character with an empty description; a place with no
 /// exits; more than one played character (the milestone plays the first);
@@ -706,8 +706,10 @@ impl Loader {
                 } else if !seen.insert(name.to_ascii_lowercase()) {
                     self.error(&rel, format!("two features are named `{name}`"));
                 }
-                if feature.text.is_empty() {
+                if feature.text.is_empty() && !name.is_empty() {
                     self.error(&rel, format!("feature `{name}` has empty `text`"));
+                } else if feature.text.is_empty() {
+                    self.error(&rel, "a feature has empty `text`");
                 } else if feature.text.chars().count() > FEATURE_TEXT_MAX {
                     self.error(
                         &rel,
@@ -1054,6 +1056,10 @@ mod tests {
             (
                 "[[features]]\nname = \"post\"\ntext = \"  \"\n",
                 "feature `post` has empty `text`",
+            ),
+            (
+                "[[features]]\nname = \"\"\ntext = \"\"\n",
+                "a feature has empty `text`",
             ),
             ("[[features]]\nname = \"post\"\n", "missing field `text`"),
             (

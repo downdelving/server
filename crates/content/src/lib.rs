@@ -69,6 +69,7 @@ pub struct Place {
 /// A thing in a place that `examine` shows (RFD 0044 FE1).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Feature {
+    /// What `examine` takes, as the file gives it; found ignoring case.
     pub name: String,
     /// Trimmed, and never empty.
     pub text: String,
