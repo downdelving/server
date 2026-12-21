@@ -111,7 +111,10 @@
 //!
 //! *Boards* (RFD 0036 BD1 to BD8). `board`, `read`, `post`, `comment`,
 //! `vote` and `withdraw` are out of character, under `talk` on the account
-//! itself, and refused to an attached session for its state (W17, strict).
+//! itself. An attached session may give `board` and `read` (RFD 0043 BA1),
+//! which tell nobody else anything and renew its lease as any request
+//! carried out does; the four that write are refused it for its state
+//! (W17, strict; BA3).
 //! Their built-in parts are [`crate::boards`]'s; their record is the
 //! store's ([`downdelving_store::boards`]), the one speech the server keeps.
 //!
@@ -1333,8 +1336,8 @@ impl WorldLoop {
             )
             .quoted(self.name_of(character))
             .text(format!(
-                "so it may give in-character commands only, and detach; {name} is out of \
-                 character. Give detach first, then {name}."
+                "so it may give in-character commands, and of the others only board, read \
+                 and detach; {name} is out of character. Give detach first, then {name}."
             )),
         }
     }
@@ -1845,11 +1848,10 @@ impl WorldLoop {
         if !takeover {
             self.tell_arrival(character);
         }
-        let mut events = vec![
-            notice("This session is attached to")
-                .quoted(&name)
-                .text("In character, give look or go. Out of character, give detach."),
-        ];
+        let mut events =
+            vec![notice("This session is attached to").quoted(&name).text(
+                "In character, give look or go. Out of character, give board, read or detach.",
+            )];
         events.extend(self.place_events(character));
         Ok(self.answer(session, Status::Done, events))
     }
