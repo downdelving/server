@@ -14,10 +14,12 @@ fn featured() -> World {
         Feature {
             name: "kerbstone".to_string(),
             text: "Worn smooth on top.".to_string(),
+            mark: None,
         },
         Feature {
             name: "Iron-Eye".to_string(),
             text: "Empty.".to_string(),
+            mark: None,
         },
     ];
     w

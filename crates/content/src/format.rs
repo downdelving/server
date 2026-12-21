@@ -98,6 +98,13 @@ pub struct FeatureFile {
     /// What `examine` shows: plain prose, trimmed. Must not be empty, nor
     /// longer than [`FEATURE_TEXT_MAX`] characters.
     pub text: String,
+    /// What making a mark here is, for `mark`, in the second person, such
+    /// as "You cut a short stroke under the last digger's column." Only a
+    /// feature with one can be marked. One line of plain prose, trimmed:
+    /// not empty, no longer than [`FEATURE_TEXT_MAX`] characters, and with
+    /// no control character or line break. Optional.
+    #[serde(default)]
+    pub mark: Option<String>,
 }
 
 /// Front matter of `characters/<slug>.md`, a played character. The body is
