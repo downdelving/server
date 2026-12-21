@@ -2,12 +2,13 @@
 //! W5, W7 steps 1 to 3, W21, W22); the tools, their results and `wait` (W7
 //! step 4, W10, W12, W15, W16).
 //!
-//! *This module lives on the branch `front-door/mcp` only.* RFD 0011 Z6's
-//! `doors` job fails any build that prints a door with no registry entry,
-//! "so it fails any build of `main` that carries a front door ... Until then
-//! a front door is built only on a branch and run only in a test instance"
-//! (RFD 0012 W1). Nothing here may reach `main` until a `gate` RFD naming
-//! Z6 changes that.
+//! *On `main` since RFD 0022.* RFD 0012 W1 kept a front door on a branch,
+//! run only in a test instance, because RFD 0011 Z6's `doors` job failed any
+//! build of `main` that printed a door with no registry entry. RFD 0022
+//! admitted this door by its `id`, `mcp-front-door`, in
+//! `registry/front-doors.toml` (S1 to S3), so `rfd-check doors` passes its
+//! row only while that entry stands and nothing printed is wider than it.
+//! RFD 0040 C2 lets the owner's world on the owner's machines serve it.
 //!
 //! # The switch (W2)
 //!
