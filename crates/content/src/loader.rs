@@ -153,10 +153,12 @@ struct Loader {
 }
 
 /// Top-level names a world repository may hold that this server does not
-/// read and need not mention.
+/// read and need not mention: hidden files, the readme, the notes for agents
+/// (`AGENTS.md`) and the license files.
 fn quietly_ignored(name: &str) -> bool {
     name.starts_with('.')
         || name.starts_with("README")
+        || name == "AGENTS.md"
         || name.starts_with("LICENSE")
         || name.starts_with("UNLICENSE")
 }
@@ -1101,6 +1103,7 @@ mod tests {
             ),
             ("notes.txt", "scribbles"),
             ("README.md", "a readme is not mentioned"),
+            ("AGENTS.md", "notes for agents are not mentioned"),
         ]);
         let report = check(&tree.0);
         assert!(report.errors.is_empty(), "{:?}", report.errors);
@@ -1120,6 +1123,7 @@ mod tests {
         );
         assert!(has(&f, "notes.txt: not read by this server"), "{f:?}");
         assert!(!has(&f, "README"), "{f:?}");
+        assert!(!has(&f, "AGENTS"), "{f:?}");
     }
 
     #[test]
