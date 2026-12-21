@@ -1250,7 +1250,7 @@ async fn the_tool_list_is_the_tables_and_the_same_for_every_session() {
         names,
         [
             "look", "go", "attach", "detach", "say", "chat", "board", "read", "post", "comment",
-            "vote", "withdraw", "examine", "wait"
+            "vote", "withdraw", "examine", "mark", "wait"
         ]
     );
     for t in tools {
@@ -1311,7 +1311,16 @@ async fn the_tool_list_is_the_tables_and_the_same_for_every_session() {
         examine["properties"]["feature"]["maxLength"],
         tools[1]["inputSchema"]["properties"]["exit"]["maxLength"]
     );
-    let wait = &tools[13]["inputSchema"]["properties"]["timeout"];
+    // `mark` takes its feature as `examine` does.
+    let mark = &tools[13]["inputSchema"];
+    assert_eq!(mark["required"], json!(["feature"]));
+    for k in ["type", "pattern", "maxLength"] {
+        assert_eq!(
+            mark["properties"]["feature"][k], examine["properties"]["feature"][k],
+            "{k}"
+        );
+    }
+    let wait = &tools[14]["inputSchema"]["properties"]["timeout"];
     assert_eq!(
         (
             &wait["type"],
@@ -1452,7 +1461,7 @@ async fn opening_events_arrive_with_the_first_call() {
     );
     assert!(
         text.ends_with(
-            "server out: The commands are look, go, attach, detach, say, chat, board,\n.. read, post, comment, vote, withdraw, examine and wait; closing the\n.. connection is quit.\n"
+            "server out: The commands are look, go, attach, detach, say, chat, board,\n.. read, post, comment, vote, withdraw, examine, mark and wait; closing the\n.. connection is quit.\n"
         ),
         "{text}"
     );
