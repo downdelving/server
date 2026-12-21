@@ -61,6 +61,7 @@ fn two_present() -> (WorldLoop, Ticks, SessionId) {
                 name: "Here".to_string(),
                 description: "A place.".to_string(),
                 exits: Vec::<Exit>::new(),
+                features: Vec::new(),
             },
         )]
         .into_iter()
