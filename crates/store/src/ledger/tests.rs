@@ -903,12 +903,12 @@ fn debug_of_a_genesis_or_account_shows_the_kind_only() {
 
 // --- A marked ledger as `main`'s tests write it (#46, adapted) --------------
 //
-// On `main` these tests pin that a build without RFD 0023's code refuses
-// `genesis` and `account` as unknown kinds. On this branch both are kinds,
-// so a marked ledger opens and replays, and it is `serve` that refuses it
+// Before RFD 0023's code reached `main`, these tests pinned that a build
+// without it refuses `genesis` and `account` as unknown kinds. Now both are
+// kinds, so a marked ledger opens and replays, and it is `serve` that refuses it
 // by name without `--test-instance` (`crates/downdelving/tests/marked.rs`).
-// What stays pinned here: the wire form `main` refuses is the one this
-// branch writes, a marked ledger is shown as marked before anything is
+// What stays pinned here: the wire form an older build refuses is the one
+// this build writes, a marked ledger is shown as marked before anything is
 // changed, and a torn genesis is never cut away.
 
 /// The genesis record a scratch test instance's ledger begins with (RFD
@@ -969,8 +969,8 @@ fn chaining_by_hand_matches_what_the_ledger_writes() {
 
 #[test]
 fn a_marked_ledger_opens_unchanged_and_shows_its_mark() {
-    // The bytes `main` refuses as unknown kinds are this branch's records,
-    // byte for byte.
+    // The bytes an older build refuses as unknown kinds are this build's
+    // records, byte for byte.
     for record in [GENESIS_RECORD, ACCOUNT_RECORD, ACCOUNT_RECORD_B] {
         let parsed: Record = serde_json::from_str(record).unwrap();
         assert_eq!(to_json(&parsed), record.as_bytes());

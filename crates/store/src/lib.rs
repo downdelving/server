@@ -167,19 +167,17 @@ const MIGRATIONS: &[&str] = &[
      );",
     // 2 -> 3: notices of a pass found in the clear and revoked, for the
     // account's next opening (RFD 0008 G4; RFD 0012 W7 step 4, W12; RFD
-    // 0019 M14). On the branch `front-door/mcp` only, with the front door:
-    // if `main` takes another migration 3 first, this one is renumbered
-    // after it, and a test instance's store at this version is discarded.
+    // 0019 M14). Written on the branch `front-door/mcp` with the front door,
+    // and on `main` since that door was admitted (RFD 0022); its number is
+    // fixed now that served stores hold it.
     "CREATE TABLE found (
          account TEXT PRIMARY KEY,
          generation INTEGER NOT NULL
      );",
     // 3 -> 4: a scratch test instance's mark, its ledger's genesis
-    // identifier (RFD 0023 U2). One row at most, set once. On the branch
-    // `front-door/agent-passes` only: if `main` takes another migration 3
-    // or 4 first, this one is renumbered after it by the rule above, and a
-    // test instance's store at this version is discarded with its
-    // instance.
+    // identifier (RFD 0023 U2). One row at most, set once. Written on the
+    // branch `front-door/agent-passes`, and on `main` since; its number is
+    // fixed now that served stores hold it.
     "CREATE TABLE instance (
          id INTEGER PRIMARY KEY CHECK (id = 1),
          genesis TEXT NOT NULL
@@ -1331,7 +1329,7 @@ mod tests {
 
     #[test]
     fn a_look_at_an_older_store_migrates_nothing() {
-        // `main`'s version 2, and this branch's version 3 (its snapshot):
+        // The old version 2, and version 3 (the front door's snapshot):
         // unmarked, and neither migrated nor copied by the look.
         for version in [1usize, 2, 3] {
             let dir = TempDir::new("look-old");
@@ -1426,8 +1424,8 @@ mod tests {
 
     #[test]
     fn a_version_2_store_migrates_through_3_and_4_with_no_mark() {
-        // `main`'s store, at its version 2, opened by this branch: both of
-        // the branch's migrations in one open, one copy kept, no mark; and
+        // A store at version 2, from before the front door, opened by this
+        // build: migrations 3 and 4 in one open, one copy kept, no mark; and
         // the boards' migration after them (RFD 0036 BD5).
         let dir = TempDir::new("migrate-2");
         let path = dir.0.join("live.sqlite");
