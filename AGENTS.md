@@ -17,4 +17,4 @@ cargo fmt --check
 - Work in a git worktree off `origin/main`, never the primary checkout. Test first, then code.
 - The description says `Terms: 1`, and `Gates: none` or the gate and fact the change touches (RFD 0008, I18).
 - One fresh reviewer who wrote no part of the change, on a different model, approves the head that merges (RFD 0040, C3). Update the branch by merging `main` in, never by rebasing.
-- Don't change `.github/`, `CODEOWNERS` or the licence files; they stay the owner's.
+- Don't change `.github/`, `CODEOWNERS` or the license files; they stay the owner's.
