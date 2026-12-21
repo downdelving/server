@@ -1426,7 +1426,7 @@ impl WorldLoop {
         }
         self.renew(session);
         self.tell_arrival(&character);
-        let events = vec![
+        let mut events = vec![
             notice("This session's lease had lapsed, and")
                 .quoted(self.name_of(&character))
                 .text(
@@ -1434,7 +1434,6 @@ impl WorldLoop {
                      is now.",
                 ),
         ];
-        let mut events = events;
         events.extend(self.place_events(&character));
         Ok(self.answer(session, Status::Refused, events))
     }

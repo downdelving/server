@@ -10,8 +10,9 @@ use std::path::{Path, PathBuf};
 use serde::de::DeserializeOwned;
 
 use crate::format::{
-    AreaFile, BeingFile, CharacterFile, FORMAT_VERSION, IDENTIFIER_MAX, LINE_MAX, PlaceFile,
-    WHAT_IT_IS, WorldFile, is_being_word, is_exit_name, is_slug, split_front_matter,
+    AreaFile, BEING_WORD_MAX, BEINGS_PER_PLACE, BeingFile, CharacterFile, FORMAT_VERSION,
+    IDENTIFIER_MAX, LINE_MAX, PlaceFile, WorldFile, is_being_word, is_exit_name, is_slug,
+    speech_words, split_front_matter, what_it_is_in,
 };
 use crate::nofollow::{self, EntryKind};
 use crate::{Area, Being, Character, Exit, Place, Topic, World};
@@ -98,9 +99,9 @@ pub struct Report {
 /// character; a format version or clock scale this server cannot use; a
 /// being (RFD 0045 B5) whose `name` or `idle` is blank, whose name holds a
 /// control character, line break or edge space, gives no ASCII word or
-/// more than 40 characters, or holds a phrase of [`WHAT_IT_IS`]; whose
+/// more than 40 characters, or holds a phrase of [`crate::format::WHAT_IT_IS`]; whose
 /// `place` is not a place; with a phrase not of B1's shape or holding a
-/// phrase of [`WHAT_IT_IS`]; with a topic with no words or a blank line; a
+/// phrase of [`crate::format::WHAT_IT_IS`]; with a topic with no words or a blank line; a
 /// line over [`LINE_MAX`] characters; more than three beings in a place.
 ///
 /// Findings: a place, character or being with an empty description; a place
@@ -538,7 +539,8 @@ impl Loader {
         if body.is_empty() {
             self.finding(rel, "the description is empty");
         }
-        if b.name.trim().is_empty() {
+        let name_blank = b.name.trim().is_empty();
+        if name_blank {
             self.error(rel, "`name` is empty");
         } else if b.name.trim() != b.name
             || b.name
@@ -589,23 +591,15 @@ impl Loader {
                 .collect(),
             description: body,
         };
-        let name_words = crate::format::speech_words(&being.name);
-        if !b_name_blank(&being)
-            && (name_words.is_empty() || name_words.join(" ").len() > crate::format::BEING_WORD_MAX)
-        {
+        if !name_blank && being.name_phrase().is_none() {
             self.error(
                 rel,
                 format!(
-                    "cannot be named in `say` by the name `look` shows: lowercased and split into ASCII words, its name gives no word or more than {} characters",
-                    crate::format::BEING_WORD_MAX
+                    "cannot be named in `say` by the name `look` shows: lowercased and split into ASCII words, its name gives no word or more than {BEING_WORD_MAX} characters"
                 ),
             );
         }
-        let name = crate::format::speech_words(&being.name);
-        if let Some(w) = WHAT_IT_IS.iter().find(|w| {
-            let ask = crate::format::speech_words(w);
-            name.windows(ask.len()).any(|x| x == ask.as_slice())
-        }) {
+        if let Some(w) = what_it_is_in(&speech_words(&being.name)) {
             self.error(
                 rel,
                 format!(
@@ -631,15 +625,10 @@ impl Loader {
             self.error(
                 rel,
                 format!(
-                    "word `{word}` is not lowercase ASCII letters and digits, as words joined by single spaces, at most {} characters",
-                    crate::format::BEING_WORD_MAX
+                    "word `{word}` is not lowercase ASCII letters and digits, as words joined by single spaces, at most {BEING_WORD_MAX} characters"
                 ),
             );
-        } else if WHAT_IT_IS.iter().any(|w| {
-            let (have, ask): (Vec<&str>, Vec<&str>) =
-                (word.split(' ').collect(), w.split(' ').collect());
-            have.windows(ask.len()).any(|x| x == ask.as_slice())
-        }) {
+        } else if what_it_is_in(&speech_words(word)).is_some() {
             self.error(
                 rel,
                 format!(
@@ -664,13 +653,12 @@ impl Loader {
             let rel = format!("{}.md", being.id);
             let n = per_place.entry(being.place.as_str()).or_default();
             *n += 1;
-            if *n == crate::format::BEINGS_PER_PLACE + 1 {
+            if *n == BEINGS_PER_PLACE + 1 {
                 self.error(
                     &rel,
                     format!(
                         "is a being past the {} that may stand in `{}`",
-                        crate::format::BEINGS_PER_PLACE,
-                        being.place
+                        BEINGS_PER_PLACE, being.place
                     ),
                 );
             }
@@ -877,12 +865,6 @@ impl Loader {
             }
         }
     }
-}
-
-/// Whether a being's name is blank, already an error of its own, so not
-/// reported again as one that cannot be named.
-fn b_name_blank(b: &Being) -> bool {
-    b.name.trim().is_empty()
 }
 
 /// A hint for a reference that is a path to a file rather than an identifier.

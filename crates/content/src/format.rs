@@ -199,6 +199,22 @@ pub fn is_being_word(s: &str) -> bool {
     s.len() <= BEING_WORD_MAX && !s.is_empty() && speech_words(s).join(" ") == s
 }
 
+/// Whether `phrase`'s words occur consecutively, in order, in `words` (RFD
+/// 0045 B3). An empty phrase occurs nowhere. The one test of a phrase, used
+/// in matching speech and in `check` alike.
+pub fn holds_phrase(words: &[String], phrase: &[String]) -> bool {
+    !phrase.is_empty() && words.windows(phrase.len()).any(|w| w == phrase)
+}
+
+/// The first phrase of [`WHAT_IT_IS`] that `words` hold (B4), so matching
+/// speech and `check` can never disagree on what asks what a being is.
+pub fn what_it_is_in(words: &[String]) -> Option<&'static str> {
+    WHAT_IT_IS
+        .iter()
+        .copied()
+        .find(|w| holds_phrase(words, &speech_words(w)))
+}
+
 /// Text split as a being reads speech (B3): lowercased, and split into words
 /// at every character that is not an ASCII letter or digit.
 pub fn speech_words(text: &str) -> Vec<String> {

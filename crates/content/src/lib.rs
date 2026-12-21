@@ -120,23 +120,26 @@ pub enum Answer<'a> {
     WhatItIs,
 }
 
-/// Whether `word` (a [`format::is_being_word`], or a name split the same
-/// way) appears in `said`: its words together, in order (B3).
-fn appears(said: &[String], word: &[String]) -> bool {
-    !word.is_empty() && said.windows(word.len()).any(|w| w == word)
-}
+use format::holds_phrase as appears;
 
 impl Being {
     /// Its naming phrases (B3): its name split as speech is, if that gives
     /// a word and at most [`format::BEING_WORD_MAX`] characters, then each
     /// of `called`. `check` sees that there is at least one.
     pub fn names(&self) -> Vec<Vec<String>> {
-        let name = format::speech_words(&self.name);
-        let name = (name.join(" ").len() <= format::BEING_WORD_MAX).then_some(name);
-        name.into_iter()
+        self.name_phrase()
+            .into_iter()
             .chain(self.called.iter().map(|c| format::speech_words(c)))
             .filter(|n| !n.is_empty())
             .collect()
+    }
+
+    /// Its name as a naming phrase (B3): split as speech is, if that gives
+    /// at least one word and at most [`format::BEING_WORD_MAX`] characters.
+    /// `check` refuses a being whose name gives `None`.
+    pub fn name_phrase(&self) -> Option<Vec<String>> {
+        let name = format::speech_words(&self.name);
+        (!name.is_empty() && name.join(" ").len() <= format::BEING_WORD_MAX).then_some(name)
     }
 
     /// How strongly `text` names it (B3): the length, in characters, of the
@@ -159,11 +162,7 @@ impl Being {
     pub fn answer(&self, text: &str, alone: bool) -> Option<Answer<'_>> {
         let said = format::speech_words(text);
         let named = self.named_by(text).is_some();
-        if (named || alone)
-            && format::WHAT_IT_IS
-                .iter()
-                .any(|w| appears(&said, &format::speech_words(w)))
-        {
+        if (named || alone) && format::what_it_is_in(&said).is_some() {
             return Some(Answer::WhatItIs);
         }
         let topic = self.topics.iter().find(|t| {
