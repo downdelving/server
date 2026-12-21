@@ -50,6 +50,7 @@ fn world(second_description: &str) -> World {
         )]
         .into_iter()
         .collect(),
+        beings: BTreeMap::new(),
     }
 }
 

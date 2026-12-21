@@ -797,6 +797,7 @@ async fn a_found_pass_is_told_at_the_accounts_next_opening() {
     assert!(kept.positions.is_empty() && kept.holds.is_empty());
 }
 
+mod beings;
 mod boards;
 mod chat;
 mod check;

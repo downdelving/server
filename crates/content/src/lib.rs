@@ -8,6 +8,7 @@
 //! areas/<area>/area.toml             the area's name
 //! areas/<area>/places/<slug>.md      a place; its exits are listed in it
 //! characters/<slug>.md               a played character
+//! beings/<slug>.md                   a being, who answers speech (RFD 0045)
 //! ```
 //!
 //! The fields of each file are documented in [`format`](mod@format). An entity's
@@ -42,6 +43,9 @@ pub struct World {
     pub places: BTreeMap<String, Place>,
     /// Played characters by identifier. Never empty.
     pub characters: BTreeMap<String, Character>,
+    /// Beings by identifier (RFD 0045). Each stands in a place of this
+    /// snapshot.
+    pub beings: BTreeMap<String, Being>,
 }
 
 /// An area: a directory, the unit of authorship and review.
@@ -81,6 +85,100 @@ pub struct Character {
     pub description: String,
 }
 
+/// A being: a named figure who is not played, stands in one place and
+/// answers `say` from authored lines (RFD 0045; RFD 0006 P16's "Being"). It
+/// has no live state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Being {
+    pub id: String,
+    pub name: String,
+    /// The identifier of a place that exists in the same snapshot.
+    pub place: String,
+    /// Other ways to name it, each a [`format::is_being_word`].
+    pub called: Vec<String>,
+    pub idle: String,
+    /// In the order the file lists them, the order they are tried.
+    pub topics: Vec<Topic>,
+    pub description: String,
+}
+
+/// One thing a being answers about.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Topic {
+    /// Each a [`format::is_being_word`].
+    pub words: Vec<String>,
+    pub line: String,
+}
+
+/// What a being gives back to one `say` (RFD 0045 B3, B4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Answer<'a> {
+    /// One of its lines: a topic's, or its `idle`.
+    Line(&'a str),
+    /// It was named and asked what it is: the server answers, not the being
+    /// (B4).
+    WhatItIs,
+}
+
+/// Whether `word` (a [`format::is_being_word`], or a name split the same
+/// way) appears in `said`: its words together, in order (B3).
+fn appears(said: &[String], word: &[String]) -> bool {
+    !word.is_empty() && said.windows(word.len()).any(|w| w == word)
+}
+
+impl Being {
+    /// Its naming phrases (B3): its name split as speech is, if that gives
+    /// a word and at most [`format::BEING_WORD_MAX`] characters, then each
+    /// of `called`. `check` sees that there is at least one.
+    pub fn names(&self) -> Vec<Vec<String>> {
+        let name = format::speech_words(&self.name);
+        let name = (name.join(" ").len() <= format::BEING_WORD_MAX).then_some(name);
+        name.into_iter()
+            .chain(self.called.iter().map(|c| format::speech_words(c)))
+            .filter(|n| !n.is_empty())
+            .collect()
+    }
+
+    /// How strongly `text` names it (B3): the length, in characters, of the
+    /// longest of its naming phrases that appears, or `None` if none does.
+    /// Of several beings named, the one named most strongly answers.
+    pub fn named_by(&self, text: &str) -> Option<usize> {
+        let said = format::speech_words(text);
+        self.names()
+            .iter()
+            .filter(|n| appears(&said, n))
+            .map(|n| n.join(" ").len())
+            .max()
+    }
+
+    /// What it answers to `text`, said in its place (B3, B4). `alone` is
+    /// whether the speaker's character is the only character present. It
+    /// answers when named, or when asked about a topic by a speaker alone
+    /// with it; otherwise `None`. Named, or spoken to alone, by text with a
+    /// word of [`format::WHAT_IT_IS`], it gives [`Answer::WhatItIs`].
+    pub fn answer(&self, text: &str, alone: bool) -> Option<Answer<'_>> {
+        let said = format::speech_words(text);
+        let named = self.named_by(text).is_some();
+        if (named || alone)
+            && format::WHAT_IT_IS
+                .iter()
+                .any(|w| appears(&said, &format::speech_words(w)))
+        {
+            return Some(Answer::WhatItIs);
+        }
+        let topic = self.topics.iter().find(|t| {
+            t.words
+                .iter()
+                .any(|w| appears(&said, &format::speech_words(w)))
+        });
+        match topic {
+            Some(t) if named || alone => Some(Answer::Line(&t.line)),
+            _ if named => Some(Answer::Line(&self.idle)),
+            _ => None,
+        }
+    }
+}
+
 impl World {
     /// Reads and validates the tree at `dir`, returning the snapshot and its
     /// findings, or every error if there is any.
@@ -94,6 +192,11 @@ impl World {
 
     pub fn place(&self, id: &str) -> Option<&Place> {
         self.places.get(id)
+    }
+
+    /// The beings standing in `place`, by identifier.
+    pub fn beings_in<'a>(&'a self, place: &'a str) -> impl Iterator<Item = &'a Being> + 'a {
+        self.beings.values().filter(move |b| b.place == place)
     }
 
     /// The place a new character begins in, or one displaced from a place
@@ -119,5 +222,130 @@ impl Place {
         self.exits
             .iter()
             .find(|e| e.name.eq_ignore_ascii_case(name))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn orrin() -> Being {
+        Being {
+            id: "beings/orrin".to_string(),
+            name: "Orrin".to_string(),
+            place: "areas/a/places/first".to_string(),
+            called: vec![
+                "tallyman".to_string(),
+                "orrin ashlow".to_string(),
+                "ashlow".to_string(),
+            ],
+            idle: "Idle.".to_string(),
+            topics: vec![
+                Topic {
+                    words: vec!["tally".to_string(), "first water".to_string()],
+                    line: "Tally line.".to_string(),
+                },
+                Topic {
+                    words: vec!["wedges".to_string(), "tally post".to_string()],
+                    line: "Wedges line.".to_string(),
+                },
+            ],
+            description: "An old digger.".to_string(),
+        }
+    }
+
+    #[test]
+    fn named_it_answers_its_first_matching_topic() {
+        let o = orrin();
+        let line = Some(Answer::Line("Tally line."));
+        assert_eq!(o.answer("Orrin, what of the tally post?", false), line);
+        assert_eq!(o.answer("ASHLOW: the TALLY?", false), line);
+        assert_eq!(o.answer("Tallyman, why the first   water?", false), line);
+        assert_eq!(
+            o.answer("Orrin, who drove the wedges?", false),
+            Some(Answer::Line("Wedges line."))
+        );
+    }
+
+    #[test]
+    fn named_with_no_topic_it_gives_its_idle() {
+        let o = orrin();
+        assert_eq!(
+            o.answer("Good evening, Orrin.", false),
+            Some(Answer::Line("Idle."))
+        );
+        assert_eq!(o.answer("Orrin Ashlow!", true), Some(Answer::Line("Idle.")));
+    }
+
+    #[test]
+    fn a_long_name_names_nothing_but_called_does() {
+        let mut o = orrin();
+        o.name = format!("Orrin {}", "of-the-well ".repeat(5));
+        o.called = vec!["orrin".to_string()];
+        assert_eq!(o.names(), [vec!["orrin".to_string()]]);
+        o.called.clear();
+        assert!(o.names().is_empty());
+        assert_eq!(
+            o.answer("Orrin of the well of the well, hello", false),
+            None
+        );
+    }
+
+    #[test]
+    fn the_longest_naming_phrase_is_how_strongly_it_is_named() {
+        let o = orrin();
+        assert_eq!(
+            o.named_by("Orrin Ashlow, hello"),
+            Some("orrin ashlow".len())
+        );
+        assert_eq!(o.named_by("Orrin, hello"), Some("orrin".len()));
+        assert_eq!(o.named_by("hello"), None);
+    }
+
+    #[test]
+    fn unnamed_it_answers_a_topic_only_to_a_speaker_alone_with_it() {
+        let o = orrin();
+        assert_eq!(o.answer("Who keeps the tally?", false), None);
+        assert_eq!(
+            o.answer("Who keeps the tally?", true),
+            Some(Answer::Line("Tally line."))
+        );
+        assert_eq!(o.answer("Hello?", true), None);
+        assert_eq!(o.answer("Hello?", false), None);
+    }
+
+    #[test]
+    fn words_match_whole_words_in_order() {
+        let o = orrin();
+        // Not "tally" inside another word, nor "first water" out of order.
+        assert_eq!(
+            o.answer("Orrin, tallying?", false),
+            Some(Answer::Line("Idle."))
+        );
+        assert_eq!(
+            o.answer("Orrin: water, first.", false),
+            Some(Answer::Line("Idle."))
+        );
+        assert_eq!(o.answer("Orrinson, the tally?", false), None);
+    }
+
+    #[test]
+    fn named_and_asked_what_it_is_the_server_answers() {
+        let o = orrin();
+        for text in [
+            "Orrin, are you an AI?",
+            "Orrin, are you a real person?",
+            "orrin is this a bot or a player",
+            "Orrin, the tally: what model are you?",
+            "Orrin, are you A.I.?",
+            "Orrin, are there bots here?",
+        ] {
+            assert_eq!(o.answer(text, false), Some(Answer::WhatItIs), "{text}");
+        }
+        // Spoken to alone, unnamed, it is answered truly too; among others,
+        // unnamed, it says nothing.
+        assert_eq!(o.answer("Are you an AI?", true), Some(Answer::WhatItIs));
+        assert_eq!(o.answer("Is the tally real?", true), Some(Answer::WhatItIs));
+        assert_eq!(o.answer("Are you an AI?", false), None);
     }
 }
