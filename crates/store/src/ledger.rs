@@ -25,11 +25,11 @@
 //! owner-only, and neither is ever written to a repository or a log; no
 //! error this module returns quotes a record's contents.
 //!
-//! *RFD 0023's kinds.* On `main`, `genesis` (U2) and `account` (U1) are
-//! not [`Record`] kinds, so a build without RFD 0023's code finds a ledger
-//! holding either not whole and stays shut (A6), changing neither copy. On
-//! this branch they are kinds, so a marked ledger opens and replays, and
-//! `serve` decides from what it finds: [`is_marked`] tells it, before
+//! *RFD 0023's kinds.* In a build from before RFD 0023's code reached
+//! `main`, `genesis` (U2) and `account` (U1) are not [`Record`] kinds, so it
+//! finds a ledger holding either not whole and stays shut (A6), changing
+//! neither copy. In this build they are kinds, so a marked ledger opens and
+//! replays, and `serve` decides from what it finds: [`is_marked`] tells it, before
 //! anything is changed, and plain `serve` refuses a marked ledger by name
 //! (J1), whether its configuration names the second copy or not (it calls
 //! [`check_unopened`], which changes nothing). A torn last line showing a `genesis`

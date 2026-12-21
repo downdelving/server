@@ -5,8 +5,9 @@
 //! played character ([`WorldHandle::open`](crate::WorldHandle::open)). The
 //! front doors of RFD 0012 open a session *for an account*
 //! ([`WorldHandle::open_for`](crate::WorldHandle::open_for)), and it opens
-//! unattached (W7, step 4). The one door that does, MCP's, is built on the
-//! branch `front-door/mcp` only and run only in a test instance (W1).
+//! unattached (W7, step 4). The one door that does is MCP's, on `main` since
+//! RFD 0022 admitted it, and served in a scratch test instance or, on the
+//! owner's machines, in the owner's world (RFD 0040 C2).
 //!
 //! *One character, one session* (W8). A session is attached to at most one
 //! character and a character has at most one session. A session of the
