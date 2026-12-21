@@ -247,7 +247,9 @@ async fn examine_names_at_most_twelve_markers() {
     let a = opened(&w, "acct-a").await;
     ask(&w, a, attach(WALKER)).await;
     assert!(
-        examined(&w, a).await.ends_with("Marked by C03, C02 and C01."),
+        examined(&w, a)
+            .await
+            .ends_with("Marked by C03, C02 and C01."),
         "three names"
     );
     drop(w);
