@@ -10,11 +10,11 @@ use std::path::{Path, PathBuf};
 use serde::de::DeserializeOwned;
 
 use crate::format::{
-    AreaFile, CharacterFile, FORMAT_VERSION, IDENTIFIER_MAX, PlaceFile, WorldFile, is_exit_name,
-    is_slug, split_front_matter,
+    AreaFile, CharacterFile, FEATURE_TEXT_MAX, FEATURES_MAX, FORMAT_VERSION, IDENTIFIER_MAX,
+    PlaceFile, WorldFile, is_exit_name, is_slug, split_front_matter,
 };
 use crate::nofollow::{self, EntryKind};
-use crate::{Area, Character, Exit, Place, World};
+use crate::{Area, Character, Exit, Feature, Place, World};
 
 /// The largest file the loader reads, in bytes. A larger one is an error and
 /// is not read past this size.
@@ -93,7 +93,10 @@ pub struct Report {
 /// malformed (including an unknown field or a bad slug); an exit name with
 /// space at either end, or one `go` cannot take ([`is_exit_name`]); an exit
 /// whose destination is not a place; two
-/// exits of one place with the same name; a start place that is missing or not
+/// exits of one place with the same name; a feature (RFD 0044) whose name
+/// `examine` cannot take, two features of one place with the same name, or
+/// a feature with empty text or text over `FEATURE_TEXT_MAX` characters, or
+/// more than `FEATURES_MAX` features in a place; a start place that is missing or not
 /// a place; a place that cannot be reached from any start place; no played
 /// character; a format version or clock scale this server cannot use.
 ///
@@ -473,6 +476,7 @@ impl Loader {
         }
 
         self.check_exits(&places);
+        self.check_features(&places);
 
         let wf = world_file?;
         if wf.format != FORMAT_VERSION {
@@ -614,6 +618,14 @@ impl Loader {
                             description: e.description,
                         })
                         .collect(),
+                    features: pf
+                        .features
+                        .into_iter()
+                        .map(|f| Feature {
+                            name: f.name,
+                            text: f.text.trim().to_string(),
+                        })
+                        .collect(),
                 },
             );
         }
@@ -653,6 +665,53 @@ impl Loader {
                             exit.to,
                             hint(&exit.to)
                         ),
+                    );
+                }
+            }
+        }
+    }
+
+    /// RFD 0044 FE2: at most [`FEATURES_MAX`] in a place; each feature's
+    /// name is one `examine` can take, no two in a place share one, and its
+    /// text is neither empty nor over [`FEATURE_TEXT_MAX`] characters.
+    fn check_features(&mut self, places: &BTreeMap<String, Place>) {
+        for place in places.values() {
+            let rel = format!("{}.md", place.id);
+            if place.features.len() > FEATURES_MAX {
+                self.error(
+                    &rel,
+                    format!(
+                        "has {} features; a place may have at most {FEATURES_MAX}",
+                        place.features.len()
+                    ),
+                );
+            }
+            let mut seen = BTreeSet::new();
+            for feature in &place.features {
+                let name = feature.name.trim();
+                if name.is_empty() {
+                    self.error(&rel, "a feature has an empty `name`");
+                } else if name != feature.name {
+                    self.error(
+                        &rel,
+                        format!("feature name `{}` has space at either end", feature.name),
+                    );
+                } else if !is_exit_name(name) {
+                    self.error(
+                        &rel,
+                        format!(
+                            "feature name `{name}` is not one `examine` can take: it must be ASCII letters, digits and single hyphens, such as `kerbstone` or `iron-eye`, or such names joined by `/`, at most {IDENTIFIER_MAX} characters"
+                        ),
+                    );
+                } else if !seen.insert(name.to_ascii_lowercase()) {
+                    self.error(&rel, format!("two features are named `{name}`"));
+                }
+                if feature.text.is_empty() {
+                    self.error(&rel, format!("feature `{name}` has empty `text`"));
+                } else if feature.text.chars().count() > FEATURE_TEXT_MAX {
+                    self.error(
+                        &rel,
+                        format!("feature `{name}` has `text` over {FEATURE_TEXT_MAX} characters"),
                     );
                 }
             }
@@ -900,6 +959,114 @@ mod tests {
         );
         let tree = Tree::valid_with(&[("areas/a/places/first.md", &bad)]);
         assert!(has(&errors(&tree), "two exits are named `East`"));
+    }
+
+    /// FIRST with `features` added before its closing `+++` (RFD 0044 FE1).
+    fn first_with(features: &str) -> String {
+        FIRST.replace("+++\nThe first", &format!("{features}+++\nThe first"))
+    }
+
+    #[test]
+    fn features_load_in_file_order() {
+        let first = first_with(
+            "[[features]]\nname = \"Kerbstone\"\ntext = \"  Worn smooth.  \"\n\
+             [[features]]\nname = \"iron-eye\"\ntext = \"Empty.\"\n",
+        );
+        let tree = Tree::valid_with(&[("areas/a/places/first.md", &first)]);
+        let (world, findings) = World::load(&tree.0).unwrap();
+        assert!(findings.is_empty(), "{findings:?}");
+        let place = world.first_start();
+        let names: Vec<&str> = place.features.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, ["Kerbstone", "iron-eye"]);
+        assert_eq!(place.features[0].text, "Worn smooth.");
+        assert_eq!(place.feature(" kerbstone ").unwrap().name, "Kerbstone");
+        assert_eq!(place.feature("IRON-EYE").unwrap().text, "Empty.");
+        assert!(place.feature("east").is_none());
+        // A place without the field has none.
+        assert!(world.places["areas/a/places/second"].features.is_empty());
+    }
+
+    #[test]
+    fn a_feature_may_share_an_exit_name() {
+        let first = first_with("[[features]]\nname = \"east\"\ntext = \"A way east.\"\n");
+        let tree = Tree::valid_with(&[("areas/a/places/first.md", &first)]);
+        assert!(World::load(&tree.0).is_ok());
+    }
+
+    fn numbered_features(n: usize) -> String {
+        (0..n)
+            .map(|i| format!("[[features]]\nname = \"f{i}\"\ntext = \"x\"\n"))
+            .collect()
+    }
+
+    #[test]
+    fn features_at_the_caps_load() {
+        let mut features = numbered_features(FEATURES_MAX - 1);
+        // Counted in characters, not bytes.
+        features.push_str(&format!(
+            "[[features]]\nname = \"long\"\ntext = \"{}\"\n",
+            "\u{e9}".repeat(FEATURE_TEXT_MAX)
+        ));
+        let first = first_with(&features);
+        let tree = Tree::valid_with(&[("areas/a/places/first.md", &first)]);
+        let (world, _) = World::load(&tree.0).unwrap();
+        assert_eq!(world.first_start().features.len(), FEATURES_MAX);
+    }
+
+    #[test]
+    fn features_past_the_caps_are_errors() {
+        let long = format!(
+            "[[features]]\nname = \"post\"\ntext = \"{}\"\n",
+            "a".repeat(FEATURE_TEXT_MAX + 1)
+        );
+        let tree = Tree::valid_with(&[("areas/a/places/first.md", &first_with(&long))]);
+        assert!(has(
+            &errors(&tree),
+            "feature `post` has `text` over 2000 characters"
+        ));
+        let many = numbered_features(FEATURES_MAX + 1);
+        let tree = Tree::valid_with(&[("areas/a/places/first.md", &first_with(&many))]);
+        assert!(has(
+            &errors(&tree),
+            "first.md: has 21 features; a place may have at most 20"
+        ));
+    }
+
+    #[test]
+    fn bad_features_are_errors() {
+        for (features, needle) in [
+            (
+                "[[features]]\nname = \"\"\ntext = \"x\"\n",
+                "a feature has an empty `name`",
+            ),
+            (
+                "[[features]]\nname = \" well\"\ntext = \"x\"\n",
+                "feature name ` well` has space at either end",
+            ),
+            (
+                "[[features]]\nname = \"tally post\"\ntext = \"x\"\n",
+                "feature name `tally post` is not one `examine` can take",
+            ),
+            (
+                "[[features]]\nname = \"post\"\ntext = \"x\"\n[[features]]\nname = \"Post\"\ntext = \"y\"\n",
+                "two features are named `Post`",
+            ),
+            (
+                "[[features]]\nname = \"post\"\ntext = \"  \"\n",
+                "feature `post` has empty `text`",
+            ),
+            ("[[features]]\nname = \"post\"\n", "missing field `text`"),
+            (
+                "[[features]]\nname = \"post\"\ntext = \"x\"\nhidden = true\n",
+                "unknown field `hidden`",
+            ),
+        ] {
+            let first = first_with(features);
+            let tree = Tree::valid_with(&[("areas/a/places/first.md", &first)]);
+            let errors = errors(&tree);
+            assert!(has(&errors, needle), "{needle}: {errors:?}");
+            assert!(has(&errors, "areas/a/places/first.md"), "{errors:?}");
+        }
     }
 
     #[test]

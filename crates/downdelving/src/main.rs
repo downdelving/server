@@ -3,13 +3,13 @@
 //! ```text
 //! downdelving serve --world <dir> --data <dir> [--config <file>] [--test-instance]
 //!                                                run the world; with --test-instance, a
-//!                                                scratch test instance (branch only, RFD 0023)
+//!                                                scratch test instance (RFD 0023)
 //! downdelving check <world-dir>                  validate a world tree
 //! downdelving doors                              print every door this build exposes
 //! downdelving connect --data <dir>               MCP on stdin/stdout, relayed to the door
 //! downdelving connect --data <dir> --pass-file <file>
 //!                                                the same, to the MCP front door, the pass
-//!                                                read from the file (branch only, RFD 0012 W5)
+//!                                                read from the file (RFD 0012 W5)
 //! downdelving pass issue --config <f> --data <d> --pass-dir <p> --label <l> [--hours N]
 //! downdelving pass withdraw --config <f> --data <d> --label <l>
 //!                                                a served world's project passes (`host`)
