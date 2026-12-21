@@ -62,6 +62,11 @@ pub struct PlaceFile {
     /// ways is two exits, one in each place (RFD 0006, P16). May be empty.
     #[serde(default)]
     pub exits: Vec<ExitFile>,
+    /// Things in this place a visitor may look at closely with `examine`
+    /// (RFD 0044 FE1), in the order `look` names them. May be empty, and is
+    /// when not given.
+    #[serde(default)]
+    pub features: Vec<FeatureFile>,
 }
 
 /// One `[[exits]]` table in a place's front matter.
@@ -80,6 +85,19 @@ pub struct ExitFile {
     /// names the place the exit leads to.
     #[serde(default)]
     pub description: Option<String>,
+}
+
+/// One `[[features]]` table in a place's front matter (RFD 0044 FE1).
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FeatureFile {
+    /// What a visitor gives `examine`, such as `kerbstone` or `iron-eye`.
+    /// Held to the rule for an exit's name ([`is_exit_name`]), and unique
+    /// within the place, ignoring case. A feature may share an exit's name.
+    pub name: String,
+    /// What `examine` shows: plain prose, trimmed. Must not be empty, nor
+    /// longer than [`FEATURE_TEXT_MAX`] characters.
+    pub text: String,
 }
 
 /// Front matter of `characters/<slug>.md`, a played character. The body is
@@ -271,6 +289,14 @@ pub fn is_identifier(s: &str) -> bool {
 /// takes the longest command whole. Of content, only an exit's name is held
 /// to it, since `go` takes that name as an argument (server #8).
 pub const IDENTIFIER_MAX: usize = 200;
+
+/// The most features a place may have (RFD 0044 FE1): an engine default, so
+/// that one place hands a resident a bounded amount to read.
+pub const FEATURES_MAX: usize = 20;
+
+/// The longest text a feature may have, in characters, after trimming (RFD
+/// 0044 FE1): an engine default, as [`FEATURES_MAX`] is.
+pub const FEATURE_TEXT_MAX: usize = 2000;
 
 /// Whether `go` can take an exit with this name: `go` takes an identifier of
 /// at most [`IDENTIFIER_MAX`] characters ([`is_identifier`]) and finds the

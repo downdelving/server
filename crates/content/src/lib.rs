@@ -6,7 +6,7 @@
 //! ```text
 //! world.toml                         format version, start places, clock scale
 //! areas/<area>/area.toml             the area's name
-//! areas/<area>/places/<slug>.md      a place; its exits are listed in it
+//! areas/<area>/places/<slug>.md      a place; its exits and features are listed in it
 //! characters/<slug>.md               a played character
 //! beings/<slug>.md                   a being, who answers speech (RFD 0045)
 //! ```
@@ -65,6 +65,17 @@ pub struct Place {
     pub description: String,
     /// In the order the file lists them.
     pub exits: Vec<Exit>,
+    /// What `examine` can show here (RFD 0044), in the order the file lists
+    /// them.
+    pub features: Vec<Feature>,
+}
+
+/// A thing in a place that `examine` shows (RFD 0044 FE1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Feature {
+    pub name: String,
+    /// Trimmed, and never empty.
+    pub text: String,
 }
 
 /// A one-way exit, stored in the place it leaves.
@@ -219,6 +230,15 @@ impl Place {
         self.exits
             .iter()
             .find(|e| e.name.eq_ignore_ascii_case(name))
+    }
+
+    /// The feature with this name, ignoring case and surrounding space, as
+    /// [`exit`](Self::exit) finds an exit (RFD 0044 FE4).
+    pub fn feature(&self, name: &str) -> Option<&Feature> {
+        let name = name.trim();
+        self.features
+            .iter()
+            .find(|f| f.name.eq_ignore_ascii_case(name))
     }
 }
 
