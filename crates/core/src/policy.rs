@@ -3,11 +3,13 @@
 //!
 //! Y1 puts the policy in `server`'s reviewed deployment files (0008 I18). The
 //! configuration names one (`[policy] file`, read by the `downdelving`
-//! binary) on the branch that carries the front door (RFD 0012 W1). The one
-//! deployment policy is the scratch-instance profile's,
-//! `deploy/scratch-agent.policy` (RFD 0023 U6, U8); the test fixture,
-//! `tests/fixture/policy`, holds the same: 0009 Y4's two `play` lines and
-//! RFD 0032's `talk` line.
+//! binary) for the front door, which is on `main` since RFD 0022 admitted
+//! it (`registry/front-doors.toml` in `downdelving/rfd`). There are two
+//! deployment policies with the same lines: the scratch-instance profile's,
+//! `deploy/scratch-agent.policy` (RFD 0023 U6, U8), and the owner's world on
+//! Goldentooth's, `deploy/goldentooth-world.policy` (RFD 0040 C2). The test
+//! fixture, `tests/fixture/policy`, holds the same: 0009 Y4's two `play`
+//! lines and RFD 0032's `talk` line.
 //!
 //! # The file
 //!
