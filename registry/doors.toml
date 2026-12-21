@@ -67,6 +67,10 @@ name = "detach"
 arguments = []
 
 [[door.tool]]
+name = "examine"
+arguments = [{ name = "feature", type = "identifier" }]
+
+[[door.tool]]
 name = "go"
 arguments = [{ name = "exit", type = "identifier" }]
 

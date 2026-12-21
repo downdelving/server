@@ -314,6 +314,11 @@ pub enum Request {
     Withdraw {
         item: u64,
     },
+    /// Show the feature named `feature` of the character's place (RFD 0044
+    /// FE4).
+    Examine {
+        feature: String,
+    },
     /// Take up to 20 queued events without sleeping (W16), after one
     /// renewal of the lease. `timeout` is the wait's, in whole seconds, held
     /// to the table's limits; only [`WorldHandle::wait`](crate::WorldHandle::wait)
@@ -339,6 +344,7 @@ impl Request {
             Request::Comment { .. } => "comment",
             Request::Vote { .. } => "vote",
             Request::Withdraw { .. } => "withdraw",
+            Request::Examine { .. } => "examine",
             Request::Wait { .. } => "wait",
         };
         table::find(name).expect("every request is a row of the table")
@@ -943,7 +949,14 @@ impl WorldLoop {
     /// settles the place first, so a lapse is committed, and its leaving
     /// shown, before the character is left out here.
     fn place_event(&self, character: &str) -> Event {
-        let mut text = crate::render(&self.world, self.here(character));
+        let place = self.here(character);
+        let mut text = crate::render(&self.world, place);
+        // RFD 0044 FE3: the features, by name, after the exits. Not in the
+        // milestone's render, whose door has no `examine`.
+        if !place.features.is_empty() {
+            let names = place.feature_names();
+            text.push_str(&format!("\n\nTo examine: {}.", names.join(", ")));
+        }
         let others = self.present(character);
         if !others.is_empty() {
             text.push_str(&format!("\n\nAlso here: {}.", others.join(", ")));
@@ -1192,6 +1205,9 @@ impl WorldLoop {
         match (request, attached) {
             (Request::Look, Some(character)) => self.look_as(session, &character),
             (Request::Go { exit }, Some(character)) => self.go_as(session, &character, &exit),
+            (Request::Examine { feature }, Some(character)) => {
+                self.examine_as(session, &character, &feature)
+            }
             (Request::Attach { character }, None) => self.attach(session, character.as_deref()),
             (Request::Detach, _) => self.detach(session),
             (Request::Say { text }, Some(character)) => {
@@ -1601,6 +1617,40 @@ impl WorldLoop {
         self.commit(Vec::new())?;
         let events = self.place_events(character);
         Ok(self.answer(session, Status::Done, events))
+    }
+
+    /// `examine`'s built-in part (RFD 0044 FE4): the feature's name and
+    /// text, to this session alone, or a refusal naming what may be
+    /// examined here. Like `look`, it settles the place and changes nothing.
+    fn examine_as(
+        &mut self,
+        session: SessionId,
+        character: &str,
+        feature_name: &str,
+    ) -> Result<Answer, Failure> {
+        let here = self.place_of(character);
+        self.settle(Scope::Places(vec![here]))?;
+        self.commit(Vec::new())?;
+        let place = self.here(character);
+        let Some(feature) = place.feature(feature_name) else {
+            let names = place.feature_names();
+            let line = if names.is_empty() {
+                refusal(Tag::In, "There is nothing here to examine.")
+            } else {
+                refusal(Tag::In, "There is nothing here called")
+                    .quoted(feature_name.trim())
+                    .text("to examine. Give examine with one of these, written as they are, with hyphens:")
+                    .quoted(names.join(", "))
+            };
+            return Ok(self.answer(session, Status::Refused, vec![line]));
+        };
+        let event = Event::new(
+            Kind::Feature,
+            Tag::In,
+            Voice::World,
+            format!("{}\n\n{}", feature.name, feature.text),
+        );
+        Ok(self.answer(session, Status::Done, vec![event]))
     }
 
     fn go_as(

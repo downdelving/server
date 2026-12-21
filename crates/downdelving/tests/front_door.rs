@@ -337,7 +337,7 @@ fn a_project_pass_opens_a_session_and_a_pass_in_the_clear_is_revoked() {
         names,
         [
             "look", "go", "attach", "detach", "say", "chat", "board", "read", "post", "comment",
-            "vote", "withdraw", "wait"
+            "vote", "withdraw", "examine", "wait"
         ]
     );
 
@@ -349,7 +349,7 @@ fn a_project_pass_opens_a_session_and_a_pass_in_the_clear_is_revoked() {
         "{told}"
     );
     assert!(
-        told.contains("The commands are look, go, attach, detach, say, chat, board,\n.. read, post, comment, vote, withdraw and wait; closing the connection is\n.. quit.")
+        told.contains("The commands are look, go, attach, detach, say, chat, board,\n.. read, post, comment, vote, withdraw, examine and wait; closing the\n.. connection is quit.")
     );
     let (text, outcome) = door.play(4, "look", json!({}));
     assert_eq!(outcome, "refused");
@@ -948,7 +948,7 @@ fn connect_with_a_pass_file_plays_through_the_front_door() {
         names,
         [
             "look", "go", "attach", "detach", "say", "chat", "board", "read", "post", "comment",
-            "vote", "withdraw", "wait"
+            "vote", "withdraw", "examine", "wait"
         ]
     );
 

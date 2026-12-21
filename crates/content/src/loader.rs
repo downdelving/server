@@ -893,8 +893,10 @@ impl Loader {
                 } else if !seen.insert(name.to_ascii_lowercase()) {
                     self.error(&rel, format!("two features are named `{name}`"));
                 }
-                if feature.text.is_empty() {
+                if feature.text.is_empty() && !name.is_empty() {
                     self.error(&rel, format!("feature `{name}` has empty `text`"));
+                } else if feature.text.is_empty() {
+                    self.error(&rel, "a feature has empty `text`");
                 } else if feature.text.chars().count() > FEATURE_TEXT_MAX {
                     self.error(
                         &rel,
@@ -1241,6 +1243,10 @@ mod tests {
             (
                 "[[features]]\nname = \"post\"\ntext = \"  \"\n",
                 "feature `post` has empty `text`",
+            ),
+            (
+                "[[features]]\nname = \"\"\ntext = \"\"\n",
+                "a feature has empty `text`",
             ),
             ("[[features]]\nname = \"post\"\n", "missing field `text`"),
             (

@@ -1250,7 +1250,7 @@ async fn the_tool_list_is_the_tables_and_the_same_for_every_session() {
         names,
         [
             "look", "go", "attach", "detach", "say", "chat", "board", "read", "post", "comment",
-            "vote", "withdraw", "wait"
+            "vote", "withdraw", "examine", "wait"
         ]
     );
     for t in tools {
@@ -1300,7 +1300,18 @@ async fn the_tool_list_is_the_tables_and_the_same_for_every_session() {
     let board = &tools[6]["inputSchema"];
     assert_eq!(board["required"], json!(["board"]));
     assert_eq!(board["properties"]["order"]["enum"], json!(["new", "top"]));
-    let wait = &tools[12]["inputSchema"]["properties"]["timeout"];
+    // RFD 0044 FE4: `examine` takes one required identifier, as `go` does.
+    let examine = &tools[12]["inputSchema"];
+    assert_eq!(examine["required"], json!(["feature"]));
+    assert_eq!(
+        examine["properties"]["feature"]["type"],
+        tools[1]["inputSchema"]["properties"]["exit"]["type"]
+    );
+    assert_eq!(
+        examine["properties"]["feature"]["maxLength"],
+        tools[1]["inputSchema"]["properties"]["exit"]["maxLength"]
+    );
+    let wait = &tools[13]["inputSchema"]["properties"]["timeout"];
     assert_eq!(
         (
             &wait["type"],
@@ -1441,7 +1452,7 @@ async fn opening_events_arrive_with_the_first_call() {
     );
     assert!(
         text.ends_with(
-            "server out: The commands are look, go, attach, detach, say, chat, board,\n.. read, post, comment, vote, withdraw and wait; closing the connection is\n.. quit.\n"
+            "server out: The commands are look, go, attach, detach, say, chat, board,\n.. read, post, comment, vote, withdraw, examine and wait; closing the\n.. connection is quit.\n"
         ),
         "{text}"
     );

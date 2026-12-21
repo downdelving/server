@@ -73,6 +73,7 @@ pub struct Place {
 /// A thing in a place that `examine` shows (RFD 0044 FE1).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Feature {
+    /// What `examine` takes, as the file gives it; found ignoring case.
     pub name: String,
     /// Trimmed, and never empty.
     pub text: String,
@@ -230,6 +231,11 @@ impl Place {
         self.exits
             .iter()
             .find(|e| e.name.eq_ignore_ascii_case(name))
+    }
+
+    /// The names of the features here, in the file's order (RFD 0044 FE3).
+    pub fn feature_names(&self) -> Vec<&str> {
+        self.features.iter().map(|f| f.name.as_str()).collect()
     }
 
     /// The feature with this name, ignoring case and surrounding space, as

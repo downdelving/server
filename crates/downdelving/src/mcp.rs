@@ -646,6 +646,10 @@ pub fn parse_table_call(params: &Value) -> Result<(&'static Row, TableCall), Tab
         "withdraw" => TableCall::Request(Request::Withdraw {
             item: number("item").unwrap_or_default(),
         }),
+        // RFD 0044 FE4: the feature's name, given and held to the table.
+        "examine" => TableCall::Request(Request::Examine {
+            feature: identifier.unwrap_or_default(),
+        }),
         "wait" => TableCall::Wait(seconds),
         other => unreachable!("tool {other} is in the table but not handled"),
     };
@@ -913,6 +917,24 @@ mod tests {
             call(json!({"name": "read", "arguments": {"item": 1}})),
             Ok(("read", req(Request::Read { item: 1 })))
         );
+        // RFD 0044 FE4: one identifier, held to the table's limit.
+        assert_eq!(
+            call(json!({"name": "examine", "arguments": {"feature": "iron-eye"}})),
+            Ok((
+                "examine",
+                req(Request::Examine {
+                    feature: "iron-eye".into()
+                })
+            ))
+        );
+        for bad in [
+            json!({"name": "examine"}),
+            json!({"name": "examine", "arguments": {"feature": "Tally Post"}}),
+            json!({"name": "examine", "arguments": {"feature": 3}}),
+            json!({"name": "examine", "arguments": {"feature": "a".repeat(table::IDENTIFIER_MAX + 1)}}),
+        ] {
+            assert!(call(bad.clone()).is_err(), "{bad}");
+        }
         assert_eq!(
             call(json!({"name": "vote", "arguments": {"post": 2}})),
             Ok(("vote", req(Request::Vote { post: 2 })))
