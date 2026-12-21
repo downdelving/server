@@ -731,7 +731,7 @@ fn a_withdrawn_post_is_in_no_live_file_through_the_real_binary() {
     let post = json!({"board": "outside", "title": format!("{SENTINEL} t"), "text": format!("{SENTINEL} {}", "x".repeat(1500))});
     let (notice, outcome) = a.play(2, "post", post.clone());
     assert_eq!(outcome, "refused", "{notice}");
-    assert!(notice.contains("Board notice, version 1."), "{notice}");
+    assert!(notice.contains("Board notice, version 2."), "{notice}");
     let (kept, outcome) = a.play(3, "post", post);
     assert_eq!(outcome, "done", "{kept}");
     assert!(kept.contains("Kept as #1"), "{kept}");

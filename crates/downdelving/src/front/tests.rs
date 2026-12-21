@@ -3150,9 +3150,11 @@ async fn a_post_is_kept_until_withdrawn_and_then_in_no_live_file() {
     // Nothing pushed to b; b reads it when it chooses.
     let quiet = b.call(5, "wait", json!({ "timeout": 0 })).await;
     assert!(!content(&quiet).contains(BOARD_SENTINEL), "{quiet}");
+    // b's first read in its session is led by the board notice.
     let read = b.call(6, "read", json!({ "item": 1 })).await;
     assert_eq!(outcome(&read), "done");
-    assert_eq!(read["structuredContent"]["events"][0], *own);
+    assert_eq!(read["structuredContent"]["events"][0]["kind"], "notice");
+    assert_eq!(read["structuredContent"]["events"][1], *own);
     let listed = b.call(7, "board", json!({ "board": "ic" })).await;
     assert!(content(&listed).contains(BOARD_SENTINEL), "{listed}");
     let voted = b.call(8, "vote", json!({ "post": 1 })).await;
