@@ -102,8 +102,7 @@ async fn in_character_while_unattached_is_refused_naming_the_state() {
     }
 
     // Attached, an out-of-character command but `detach`, `board` and `read`
-    // (RFD 0043) is refused, naming
-    // the state and the character it plays.
+    // (RFD 0043) is refused, naming the state and the character it plays.
     assert_eq!(ask(&w, a, attach(WREN)).await.status, Status::Done);
     let refused = ask(&w, a, attach(WALKER)).await;
     assert_eq!(refused.status, Status::Refused);

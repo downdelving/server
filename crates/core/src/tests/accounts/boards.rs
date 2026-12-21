@@ -116,6 +116,16 @@ fn six() -> Vec<Request> {
     ]
 }
 
+/// The four tools that write (RFD 0043 BA3), as one request each.
+fn writing() -> Vec<Request> {
+    vec![
+        post("ic", "t", "x"),
+        comment(1, "x"),
+        Request::Vote { post: 1 },
+        Request::Withdraw { item: 1 },
+    ]
+}
+
 /// BD2 (RFD 0027 S2): text outside its rules, a word not of its set and a
 /// number out of range are refused whole, before anything, saying what may
 /// be sent and repeating none of it; nothing is kept or committed, and the
@@ -223,7 +233,7 @@ async fn an_attached_session_is_refused_writing_naming_its_state() {
     let s = labelled(&w, "acct-a", "a").await;
     assert_eq!(ask(&w, s, attach(WREN)).await.status, Status::Done);
     let before = commits(&store);
-    for r in six().into_iter().skip(2) {
+    for r in writing() {
         let a = ask(&w, s, r).await;
         assert_eq!(a.status, Status::Refused);
         let said = text(&a);
