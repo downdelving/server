@@ -15,8 +15,8 @@
 //! `look`, `go`, and close. Several sessions may be attached to the same
 //! character at once; their commands are applied in the order they arrive.
 //!
-//! For the front doors of RFD 0012 (on the branch `front-door/mcp` only,
-//! W1), the crate also holds the one table of commands ([`table`], W10) and
+//! For the front doors of RFD 0012 (the MCP front door, on `main` since RFD
+//! 0022 admitted it), the crate also holds the one table of commands ([`table`], W10) and
 //! the events a session is shown, with the one text renderer ([`event`],
 //! W13, W14), and sessions opened for an account, which attach, hold a lease
 //! and keep a pooled character for a while ([`session`], W7 to W9). Every

@@ -17,7 +17,7 @@
 //! internal interface, not a door (RFD 0011 Z1); it is bound here too, by
 //! [`bind_interface`], so that this module stays the only one that binds a
 //! listener (Z5), and served by `crate::interface`. The MCP front door (RFD
-//! 0012 W5), on the branch that carries it, is bound here by [`bind`] from
+//! 0012 W5; admitted by RFD 0022) is bound here by [`bind`] from
 //! its row and served by `crate::front`; a run that binds it does not bind
 //! this door (`crate::serve`).
 //!

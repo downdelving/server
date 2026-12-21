@@ -20,8 +20,8 @@
 //! the `stop` record. If the world loop stops on its own (a panic), the
 //! server does the same and exits non-zero.
 //!
-//! *The front door* (RFD 0012 W2, W5; `crate::front`), on the branch that
-//! carries it, is bound only when the configuration says `[mcp] door =
+//! *The front door* (RFD 0012 W2, W5; `crate::front`; admitted by RFD 0022)
+//! is bound only when the configuration says `[mcp] door =
 //! true`, on plain `serve` only with RFD 0025 K7's setting on too (RFD 0022
 //! S5), and then the milestone's door is not: one run serves one door,
 //! so a back-door session never plays a character a front-door session

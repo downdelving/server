@@ -11,10 +11,11 @@
 //!   `serve` with `[ledger]`, and plain `serve` with none, which checks a
 //!   data directory's `ledger` all the same, both stay shut on it, changing
 //!   neither copy, whole or ending in a torn genesis line.
-//! - *The store's.* On `main` a marked instance's store has a schema
-//!   version newer than that build knows, so it stays shut even with no
-//!   `[ledger]`, changing nothing in the store. The same holds here for a
-//!   store newer than this branch knows.
+//! - *The store's.* In a build from before RFD 0023's code reached `main`, a
+//!   marked instance's store has a schema version newer than that build
+//!   knows, so it stays shut even with no `[ledger]`, changing nothing in
+//!   the store. The same holds here for a store newer than this build
+//!   knows.
 //!
 //! The values here (instance and account ids) are made up, and no DID
 //! appears.
