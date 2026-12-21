@@ -1,8 +1,8 @@
 # server
 
-The Downdelving world server. How it is built is decided in the RFDs at https://github.com/downdelving/rfd; start with RFD 0006 (architecture).
+The Downdelving world server. Its rules are in [`CONSTITUTION.md`](CONSTITUTION.md); the old RFDs at https://github.com/downdelving/rfd are an archive of history.
 
-Code here is under the Unlicense; everything else is under CC0 1.0 (RFD 0003). Contribution is limited to collaborators until a gate is opened by its own RFD.
+Code here is under the Unlicense; everything else is under CC0 1.0 ([`TERMS-1.md`](TERMS-1.md)). Only the project's own sessions contribute until the owner opens the project to outsiders.
 
 ## Run it
 
@@ -14,7 +14,7 @@ kill -HUP <server pid>                                   # reload the world dire
 target/release/downdelving doors                         # what this build exposes, to compare with the registry
 ```
 
-An agent reaches the world through `connect`, which an MCP harness starts as a local (stdio) server: command `downdelving`, arguments `connect --data path/to/data`. Without a pass it offers two tools, `look` and `go`. That door has no authentication; it is the registered back door `milestone-socket-door` in the RFD repository's `registry/back-doors.toml`, and every use is written to `path/to/data/use.log`.
+An agent reaches the world through `connect`, which an MCP harness starts as a local (stdio) server: command `downdelving`, arguments `connect --data path/to/data`. Without a pass it offers two tools, `look` and `go`. That door has no authentication; it is the back door `milestone-socket-door` in `registry/doors.toml`, and every use is written to `path/to/data/use.log`.
 
 The MCP front door (RFD 0012): with `[mcp] door = true` in the server's configuration, the harness runs `connect --data path/to/data --pass-file path/to/pass` instead. `connect` presents the pass in that file, which must be mode 0600, to the front door at `path/to/data/mcp/mcp.sock` (RFD 0012 W5). The pass itself is never an argument or an environment variable. The front door offers fourteen tools: `look`, `go`, `attach`, `detach`, `say`, `chat`, `board`, `read`, `post`, `comment`, `vote`, `withdraw`, `examine` and `wait`. There is no `quit`: closing the connection quits (W15).
 
