@@ -15,6 +15,10 @@
 //! speech the server keeps, with withdrawal that erases an item's words
 //! from the live store ([`boards`]).
 //!
+//! A sixth is the marks characters have left on features of places
+//! through `mark` ([`marks`]): which character marked which feature of
+//! which place, by identifier, in the order made.
+//!
 //! A scratch test instance's store also holds its *instance mark* (RFD
 //! 0023 U2): the instance identifier of its ledger's genesis record, set
 //! once at the instance's first start by [`SqliteStore::mark_instance`], so
@@ -30,6 +34,7 @@
 pub mod boards;
 pub mod enrolment;
 pub mod ledger;
+pub mod marks;
 pub mod passes;
 
 use std::collections::BTreeMap;
@@ -60,6 +65,8 @@ pub struct LiveState {
     pub found: BTreeMap<String, u64>,
     /// The boards (RFD 0036 BD5).
     pub boards: boards::Boards,
+    /// The marks left on features, oldest first ([`marks`]).
+    pub marks: marks::Marks,
 }
 
 impl LiveState {
@@ -84,6 +91,7 @@ impl LiveState {
             };
         }
         self.boards.apply(&change.boards);
+        self.marks.apply(&change.marks);
     }
 }
 
@@ -116,6 +124,8 @@ pub struct Change {
     /// Board items written and withdrawn, up-votes and notices shown (RFD
     /// 0036 BD5).
     pub boards: boards::BoardChange,
+    /// Marks made, in order ([`marks`]). One already made is refused.
+    pub marks: Vec<marks::Mark>,
 }
 
 /// A failure of the store. Its text is for an operator's log.
@@ -186,6 +196,8 @@ const MIGRATIONS: &[&str] = &[
     // whole first, as every migrated store is (P20 f), and that copy keeps
     // whatever it held; RFD 0035 BF3's notice says so.
     boards::MIGRATION,
+    // 5 -> 6: the marks left on features of places through `mark`.
+    marks::MIGRATION,
 ];
 
 /// The SQLite store: one file in the data directory, opened by one process.
@@ -740,12 +752,14 @@ impl Store for SqliteStore {
             found.insert(account, generation);
         }
         let boards = boards::load(&self.conn)?;
+        let marks = marks::load(&self.conn)?;
         Ok(LiveState {
             clock,
             positions,
             holds,
             found,
             boards,
+            marks,
         })
     }
 
@@ -798,6 +812,7 @@ impl Store for SqliteStore {
             }
         }
         boards::commit(&tx, &change.boards)?;
+        marks::commit(&tx, &change.marks)?;
         tx.commit()?;
         // RFD 0036 BD5: once a withdrawal is committed, the log's frames
         // that held the words are copied over and the log emptied. The
@@ -1240,8 +1255,8 @@ mod tests {
             conn.pragma_update(None, "user_version", 3).unwrap();
         }
         let mut store = SqliteStore::open(&path).unwrap();
-        // 4, and RFD 0036's boards after it.
-        assert_eq!(MIGRATIONS.len(), 5);
+        // 4, RFD 0036's boards after it, then the marks.
+        assert_eq!(MIGRATIONS.len(), 6);
         assert_eq!(store.instance().unwrap(), None);
         assert_eq!(store.load().unwrap().found["acct-a"], 1);
         // Its copy, kept before the migration, is version 3 and has no
@@ -1426,7 +1441,7 @@ mod tests {
     fn a_version_2_store_migrates_through_3_and_4_with_no_mark() {
         // A store at version 2, from before the front door, opened by this
         // build: migrations 3 and 4 in one open, one copy kept, no mark; and
-        // the boards' migration after them (RFD 0036 BD5).
+        // the boards' migration after them (RFD 0036 BD5), then the marks'.
         let dir = TempDir::new("migrate-2");
         let path = dir.0.join("live.sqlite");
         {
@@ -1445,6 +1460,6 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 5);
+        assert_eq!(version, 6);
     }
 }
