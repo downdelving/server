@@ -466,9 +466,9 @@ pub const TABLE: &[Row] = &[
         standing: Standing::Command(Tag::Out, Act::Talk),
     },
     // RFD 0036 BD1: six rows, each tagged out, under `talk`, on the account
-    // itself. Under W17's strict default the tag test refuses each to an
-    // attached session, whatever RFD 0032 O-a is answered (BD1, "What it
-    // leaves as it is"). Descriptions are BD1's, whole, which every session
+    // itself. The tag test lets an attached session give each, whatever
+    // RFD 0032 O-a is answered (`crate::check`). Descriptions are BD1's,
+    // whole, which every session
     // reads (0013 L2); those BD1 does not give say what the row does in one
     // line.
     Row {

@@ -112,8 +112,9 @@ async fn in_character_while_unattached_is_refused_naming_the_state() {
         render(&refused.events),
         "server out: This session is attached to\n\
          .. > Wren\n\
-         .. so it may give in-character commands, and of the others only board, read\n\
-         .. and detach; attach is out of character. Give detach first, then attach.\n"
+         .. so it may give in-character commands, and of the others only detach and\n\
+         .. the board tools; attach is out of character. Give detach first, then\n\
+         .. attach.\n"
     );
     assert_eq!(hold(&store, WALKER), None);
     assert_eq!(ask(&w, a, Request::Detach).await.status, Status::Done);

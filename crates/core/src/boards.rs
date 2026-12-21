@@ -4,8 +4,8 @@
 //! *The tools* (BD1). `board`, `read`, `post`, `comment`, `vote` and
 //! `withdraw` are rows of the one table ([`crate::table`]), tagged out and
 //! under `talk` on the account itself, so W10's path tests their tag (an
-//! attached session is refused, naming its state, W17 strict) and checks
-//! them before any part here runs ([`crate::session`]).
+//! attached session may give all six, `crate::check`) and checks them
+//! before any part here runs ([`crate::session`]).
 //!
 //! *Nothing is pushed* (BD6; 0012 W16). Every result goes only to the
 //! session that asked. No board event is queued for any other session.

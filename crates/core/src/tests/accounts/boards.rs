@@ -116,16 +116,6 @@ fn six() -> Vec<Request> {
     ]
 }
 
-/// The four tools that write (RFD 0043 BA3), as one request each.
-fn writing() -> Vec<Request> {
-    vec![
-        post("ic", "t", "x"),
-        comment(1, "x"),
-        Request::Vote { post: 1 },
-        Request::Withdraw { item: 1 },
-    ]
-}
-
 /// BD2 (RFD 0027 S2): text outside its rules, a word not of its set and a
 /// number out of range are refused whole, before anything, saying what may
 /// be sent and repeating none of it; nothing is kept or committed, and the
@@ -190,10 +180,13 @@ async fn an_attached_session_may_list_and_read() {
     let a = labelled(&w, "acct-a", "a").await;
     let attached = ask(&w, a, attach(WREN)).await;
     assert_eq!(attached.status, Status::Done);
-    // BA3: the state notice says what an attached session may give.
+    // The state notice says what an attached session may give.
     let told = words(&attached);
     assert!(
-        told.contains("Out of character, give board, read or detach."),
+        told.contains(
+            "Out of character, give detach or a board tool: board, read, post, comment, \
+             vote or withdraw."
+        ),
         "{told}"
     );
     // b is told Wren's arrival, and nothing after.
@@ -234,27 +227,56 @@ async fn an_attached_session_may_list_and_read() {
     assert!(seen.contains("Wren"), "{seen}");
 }
 
-/// RFD 0043 BA3 (W17 strict, BD1): an attached session is refused the
-/// four board tools that write, for its state, which the refusal names
-/// with what it may give; nothing changes.
+/// An attached session may give the four board tools that write too, so a
+/// resident need not detach, and hold its character for a day, to post.
+/// Each answer is tagged out and told to nobody else; the character stays
+/// attached and present, and its hold is unchanged.
 #[tokio::test]
-async fn an_attached_session_is_refused_writing_naming_its_state() {
+async fn an_attached_session_may_write() {
     let store = SharedStore::default();
     let (w, _t, _ticks) = begin(pool(1), &store, on());
-    let s = labelled(&w, "acct-a", "a").await;
-    assert_eq!(ask(&w, s, attach(WREN)).await.status, Status::Done);
-    let before = commits(&store);
-    for r in writing() {
-        let a = ask(&w, s, r).await;
-        assert_eq!(a.status, Status::Refused);
-        let said = text(&a);
-        assert!(said.contains("This session is attached to"), "{said}");
-        assert!(said.contains("only board, read"), "{said}");
-        assert!(said.contains("Give detach first"), "{said}");
-        assert_eq!(a.events[0].tag, Tag::Out);
+    let b = labelled(&w, "acct-b", "b").await;
+    let kept = past_notice(&w, b, post("ic", "The empty eye", "Something was taken.")).await;
+    assert_eq!(kept.status, Status::Done);
+    assert_eq!(ask(&w, b, attach(WALKER)).await.status, Status::Done);
+    let a = labelled(&w, "acct-a", "a").await;
+    assert_eq!(ask(&w, a, attach(WREN)).await.status, Status::Done);
+    ask(&w, b, Request::Wait { timeout: 0 }).await;
+    let held = hold(&store, WREN);
+
+    let p = past_notice(
+        &w,
+        a,
+        post("ic", "Seven, not five", "The notches run in sevens."),
+    )
+    .await;
+    assert_eq!(p.status, Status::Done, "{}", words(&p));
+    let c = ask(&w, a, comment(1, "Or a lamp.")).await;
+    assert_eq!(c.status, Status::Done, "{}", words(&c));
+    let v = ask(&w, a, Request::Vote { post: 1 }).await;
+    assert_eq!(v.status, Status::Done, "{}", words(&v));
+    let wd = ask(&w, a, Request::Withdraw { item: 3 }).await;
+    assert_eq!(wd.status, Status::Done, "{}", words(&wd));
+    for answer in [&p, &c, &v, &wd] {
+        assert!(answer.events.iter().all(|e| e.tag == Tag::Out));
     }
-    assert_eq!(commits(&store), before);
-    assert!(items(&store).is_empty());
+    let kept = items(&store);
+    assert_eq!(kept[&2].account, "acct-a");
+    assert!(kept[&3].withdrawn);
+
+    // Nothing is told to b; Wren is still attached, present and held as
+    // before.
+    assert!(
+        ask(&w, b, Request::Wait { timeout: 0 })
+            .await
+            .events
+            .is_empty()
+    );
+    let look = ask(&w, a, Request::Look).await;
+    assert_eq!(look.status, Status::Done, "{}", words(&look));
+    let seen = words(&ask(&w, b, Request::Look).await);
+    assert!(seen.contains("Wren"), "{seen}");
+    assert_eq!(hold(&store, WREN), held);
 }
 
 /// RFD 0043 BA2 (W9): a read renews the lease, so the character stays
