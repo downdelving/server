@@ -384,8 +384,8 @@ pub const WAIT: ArgType = ArgType::Seconds {
 /// The table, in the order its names are listed: W11's commands that step 1
 /// serves, `say` (RFD 0027 S1, which brings W11's line into force), `chat`
 /// (RFD 0032 CH1, which brings W11's `chat` line into force), the boards'
-/// six tools (RFD 0036 BD1), `examine` (RFD 0044 FE4), then `wait` and
-/// `quit`.
+/// six tools (RFD 0036 BD1), `examine` (RFD 0044 FE4), `mark`, then `wait`
+/// and `quit`.
 pub const TABLE: &[Row] = &[
     Row {
         name: "look",
@@ -594,6 +594,21 @@ pub const TABLE: &[Row] = &[
         }],
         standing: Standing::Command(Tag::In, Act::Play),
     },
+    // Tagged in, under `play`, as `examine` is, and naming a feature the
+    // same way.
+    Row {
+        name: "mark",
+        description: "Leave your mark on one thing in the place you are in that can take one, by the name `look` lists under `To examine`. Once is enough: your mark stays.",
+        arguments: &[Arg {
+            name: "feature",
+            ty: ArgType::Identifier {
+                max: IDENTIFIER_MAX,
+            },
+            required: true,
+            description: "the name of a feature, as `look` lists it under `To examine`, such as \"tally-post\"",
+        }],
+        standing: Standing::Command(Tag::In, Act::Play),
+    },
     Row {
         name: "wait",
         description: "Take the next events: what happens to your character and in its place, or what is addressed to you.",
@@ -668,6 +683,7 @@ mod tests {
             ("vote", Tag::Out),
             ("withdraw", Tag::Out),
             ("examine", Tag::In),
+            ("mark", Tag::In),
             ("wait", Tag::In),
         ];
         for row in TABLE {
@@ -728,7 +744,7 @@ mod tests {
             tools,
             [
                 "look", "go", "attach", "detach", "say", "chat", "board", "read", "post",
-                "comment", "vote", "withdraw", "examine", "wait"
+                "comment", "vote", "withdraw", "examine", "mark", "wait"
             ]
         );
     }
@@ -745,7 +761,7 @@ mod tests {
             tool_names(),
             [
                 "look", "go", "attach", "detach", "say", "chat", "board", "read", "post",
-                "comment", "vote", "withdraw", "examine", "wait"
+                "comment", "vote", "withdraw", "examine", "mark", "wait"
             ]
         );
     }
