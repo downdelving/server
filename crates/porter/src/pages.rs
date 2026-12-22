@@ -32,7 +32,7 @@ pub const CONTENT_CEILING: &str = "The content ceiling is R. Outside it, even be
 pub const RECORDED: &str = "If you sign in, the server records in its ledger, permanently: an account identifier, made at your first sign-in; the DID you sign in with, bound to that account for good; the version of the terms you accept, and when; and, for each pass, its hash, its expiry and its terms version. The porter keeps no token from your provider, and asks your provider to end the session it made.";
 
 /// What a test instance's page also says (M13).
-pub const TEST_INSTANCE: &str = "This is a test instance. Its records do not carry over to a served world, where you would enrol again.";
+pub const TEST_INSTANCE: &str = "This is a test instance. Its records do not carry over to a served world, where you would enroll again.";
 
 /// The operator warning: the terms' point 4, the line that begins `4. `,
 /// verbatim (M13). `None` if the terms have no such point, and then page
