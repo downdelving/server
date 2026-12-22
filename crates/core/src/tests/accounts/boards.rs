@@ -354,7 +354,10 @@ async fn the_notice_comes_first_in_each_session_and_on_a_new_version() {
     assert_eq!(n.parts.len(), 1);
     assert_eq!(n.parts[0].text, NOTICE);
     assert!(!n.parts[0].quoted);
-    assert!(NOTICE.starts_with("Board notice, version 2. What you post or comment is kept"));
+    assert!(NOTICE.starts_with("Board notice, version 3. What you post or comment is kept"));
+    // Version 3 differs from version 2 only in American spelling (license).
+    assert!(NOTICE.contains("It is not a submission, and no license is asked of you."));
+    assert!(!NOTICE.contains("licence"));
     assert!(NOTICE.ends_with(
         "You see this notice once in each session, with its first board, read, post or \
          comment. If it came with a post or comment, that was not kept: give it again to go \
@@ -375,7 +378,7 @@ async fn the_notice_comes_first_in_each_session_and_on_a_new_version() {
         "Your post was not kept yet: this session had not been shown the notice above. Give it again to keep it."
     );
     assert!(items(&store).is_empty());
-    assert_eq!(store.state.lock().unwrap().boards.notices["acct-a"], (2, 7));
+    assert_eq!(store.state.lock().unwrap().boards.notices["acct-a"], (3, 7));
     // Once per session: the second asking is kept.
     let a = ask(&w, s, post("ic", "t", SENTINEL)).await;
     assert_eq!(a.status, Status::Done, "{}", words(&a));
@@ -415,23 +418,23 @@ async fn the_notice_comes_first_in_each_session_and_on_a_new_version() {
     assert_eq!(r.status, Status::Done);
     assert_eq!(r.events[0].parts[0].text, NOTICE);
     assert!(words(&r).contains(SENTINEL), "{}", words(&r));
-    assert_eq!(store.state.lock().unwrap().boards.notices["acct-b"].0, 2);
+    assert_eq!(store.state.lock().unwrap().boards.notices["acct-b"].0, 3);
     drop(w);
     t.join().unwrap();
 
     // A new version: shown again, and the store keeps it.
     let limits = on_with(|b| {
-        b.notice_version = 3;
-        b.notice = "Board notice, version 3. A later text.";
+        b.notice_version = 4;
+        b.notice = "Board notice, version 4. A later text.";
     });
     let (w, _t, _ticks) = begin(pool(1), &store, limits);
     let s = labelled(&w, "acct-a", "a").await;
     let a = ask(&w, s, post("ic", "t2", "x")).await;
     assert_eq!(
         a.events[0].parts[0].text,
-        "Board notice, version 3. A later text."
+        "Board notice, version 4. A later text."
     );
-    assert_eq!(store.state.lock().unwrap().boards.notices["acct-a"].0, 3);
+    assert_eq!(store.state.lock().unwrap().boards.notices["acct-a"].0, 4);
     assert_eq!(items(&store).len(), 2);
 }
 
@@ -453,7 +456,7 @@ async fn a_first_board_shows_the_notice_so_a_post_is_kept_at_once() {
         (Kind::Notice, Tag::Out, &Voice::Server, NOTICE)
     );
     assert_eq!(l.events[1].parts[0].text, "Board ic: no posts here.");
-    assert_eq!(store.state.lock().unwrap().boards.notices["acct-a"], (2, 7));
+    assert_eq!(store.state.lock().unwrap().boards.notices["acct-a"], (3, 7));
 
     let p = ask(&w, s, post("ic", "The empty eye", "Something was taken.")).await;
     assert_eq!(p.status, Status::Done, "{}", words(&p));
