@@ -233,6 +233,7 @@ fn store_command(seed: u64, i: u64, before: &LiveState) -> Change {
         holds,
         found: Vec::new(),
         boards: board_change(seed, i, before),
+        marks: Vec::new(),
     }
 }
 

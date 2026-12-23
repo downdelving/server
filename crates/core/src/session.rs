@@ -318,6 +318,11 @@ pub enum Request {
     Examine {
         feature: String,
     },
+    /// Leave the character's mark on the feature named `feature` of its
+    /// place, once.
+    Mark {
+        feature: String,
+    },
     /// Take up to 20 queued events without sleeping (W16), after one
     /// renewal of the lease. `timeout` is the wait's, in whole seconds, held
     /// to the table's limits; only [`WorldHandle::wait`](crate::WorldHandle::wait)
@@ -344,6 +349,7 @@ impl Request {
             Request::Vote { .. } => "vote",
             Request::Withdraw { .. } => "withdraw",
             Request::Examine { .. } => "examine",
+            Request::Mark { .. } => "mark",
             Request::Wait { .. } => "wait",
         };
         table::find(name).expect("every request is a row of the table")
@@ -1207,6 +1213,9 @@ impl WorldLoop {
             (Request::Examine { feature }, Some(character)) => {
                 self.examine_as(session, &character, &feature)
             }
+            (Request::Mark { feature }, Some(character)) => {
+                self.mark_as(session, &character, &feature)
+            }
             (Request::Attach { character }, None) => self.attach(session, character.as_deref()),
             (Request::Detach, _) => self.detach(session),
             (Request::Say { text }, Some(character)) => {
@@ -1621,6 +1630,7 @@ impl WorldLoop {
     /// `examine`'s built-in part (RFD 0044 FE4): the feature's name and
     /// text, to this session alone, or a refusal naming what may be
     /// examined here. Like `look`, it settles the place and changes nothing.
+    /// A feature that takes a mark says who has marked it, if anyone has.
     fn examine_as(
         &mut self,
         session: SessionId,
@@ -1643,12 +1653,11 @@ impl WorldLoop {
             };
             return Ok(self.answer(session, Status::Refused, vec![line]));
         };
-        let event = Event::new(
-            Kind::Feature,
-            Tag::In,
-            Voice::World,
-            format!("{}\n\n{}", feature.name, feature.text),
-        );
+        let mut text = format!("{}\n\n{}", feature.name, feature.text);
+        if let Some(marked) = self.marked_by(&place.id, feature) {
+            text.push_str(&format!("\n\n{marked}"));
+        }
+        let event = Event::new(Kind::Feature, Tag::In, Voice::World, text);
         Ok(self.answer(session, Status::Done, vec![event]))
     }
 
@@ -2025,6 +2034,8 @@ pub(crate) fn reconcile_held(
     }
     (changes, notes)
 }
+
+mod mark;
 
 #[cfg(test)]
 mod tests;

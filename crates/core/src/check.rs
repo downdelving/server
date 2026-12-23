@@ -213,7 +213,7 @@ mod tests {
             permitted(State::Attached),
             [
                 "look", "go", "detach", "say", "board", "read", "post", "comment", "vote",
-                "withdraw", "examine", "wait"
+                "withdraw", "examine", "mark", "wait"
             ]
         );
         // RFD 0032 O-a: opt-in lets an attached session give `chat` too, and
@@ -238,7 +238,7 @@ mod tests {
             opt_in(State::Attached),
             [
                 "look", "go", "detach", "say", "chat", "board", "read", "post", "comment", "vote",
-                "withdraw", "examine", "wait"
+                "withdraw", "examine", "mark", "wait"
             ]
         );
     }
