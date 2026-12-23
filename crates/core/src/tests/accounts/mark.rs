@@ -20,13 +20,25 @@ fn featured() -> World {
             name: "tally-post".to_string(),
             text: "Notched in columns.".to_string(),
             mark: Some(CUT.to_string()),
+            marked: None,
         },
         Feature {
             name: "kerbstone".to_string(),
             text: "Worn smooth on top.".to_string(),
             mark: None,
+            marked: None,
         },
     ];
+    w
+}
+
+const YOURS: &str = "Your stroke is there, the palest on the post.";
+
+/// [`featured`] with a `marked` line on the tally post.
+fn with_marked_line() -> World {
+    let mut w = featured();
+    let place = w.places.get_mut(FIRST).unwrap();
+    place.features[0].marked = Some(YOURS.to_string());
     w
 }
 
@@ -343,6 +355,51 @@ async fn examine_leaves_out_a_character_the_world_no_longer_has() {
     let a = opened(&w, "acct-a").await;
     ask(&w, a, attach(WALKER)).await;
     assert!(examined(&w, a).await.ends_with("\n\nMarked by Wren."));
+}
+
+/// A feature's `marked` line is shown by `examine` to a character who has
+/// marked it, after the text and before who has marked it, and to nobody
+/// else.
+#[tokio::test]
+async fn examine_shows_the_marked_line_to_the_marker_alone() {
+    let store = SharedStore::default();
+    let (w, _t, _ticks) = begin(with_marked_line(), &store, limits());
+    let a = opened(&w, "acct-a").await;
+    let b = opened(&w, "acct-b").await;
+    ask(&w, a, attach(WALKER)).await;
+    ask(&w, b, attach(WREN)).await;
+
+    assert_eq!(examined(&w, a).await, "tally-post\n\nNotched in columns.");
+
+    ask(&w, a, mark("tally-post")).await;
+    assert_eq!(
+        examined(&w, a).await,
+        format!("tally-post\n\nNotched in columns.\n\n{YOURS}\n\nMarked by Walker.")
+    );
+    assert_eq!(
+        examined(&w, b).await,
+        "tally-post\n\nNotched in columns.\n\nMarked by Walker."
+    );
+}
+
+/// Marking again says the mark is there, then what the marker finds of it.
+#[tokio::test]
+async fn marking_again_shows_the_marked_line() {
+    let store = SharedStore::default();
+    let (w, _t, _ticks) = begin(with_marked_line(), &store, limits());
+    let a = opened(&w, "acct-a").await;
+    ask(&w, a, attach(WALKER)).await;
+    let first = ask(&w, a, mark("tally-post")).await;
+    assert_eq!(shown(of_kind(&first, Kind::Mark)[0]), CUT);
+
+    let again = ask(&w, a, mark("tally-post")).await;
+    let events = of_kind(&again, Kind::Mark);
+    assert_eq!(events.len(), 1, "{}", text(&again));
+    assert_eq!(
+        shown(events[0]),
+        format!("Your mark is already on the tally-post. {YOURS}")
+    );
+    assert_eq!(marks(&store), [tally_mark(WALKER)]);
 }
 
 #[tokio::test]

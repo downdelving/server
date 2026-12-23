@@ -813,6 +813,7 @@ impl Loader {
                             name: f.name,
                             text: f.text.trim().to_string(),
                             mark: f.mark.map(|m| m.trim().to_string()),
+                            marked: f.marked.map(|m| m.trim().to_string()),
                         })
                         .collect(),
                 },
@@ -906,26 +907,33 @@ impl Loader {
                     );
                 }
                 if let Some(mark) = &feature.mark {
-                    self.check_mark(&rel, name, mark);
+                    self.check_mark_line(&rel, name, "mark", mark);
+                }
+                if let Some(marked) = &feature.marked {
+                    if feature.mark.is_none() {
+                        self.error(&rel, format!("feature `{name}` has `marked` but no `mark`"));
+                    }
+                    self.check_mark_line(&rel, name, "marked", marked);
                 }
             }
         }
     }
 
-    /// A feature's `mark` line: not empty, no longer than its `text` may
-    /// be, and one line with no control character.
-    fn check_mark(&mut self, rel: &str, name: &str, mark: &str) {
-        if mark.is_empty() {
-            self.error(rel, format!("feature `{name}` has empty `mark`"));
-        } else if mark.chars().count() > FEATURE_TEXT_MAX {
+    /// A feature's `mark` or `marked` line, named `field`: not empty, no
+    /// longer than its `text` may be, and one line with no control
+    /// character.
+    fn check_mark_line(&mut self, rel: &str, name: &str, field: &str, line: &str) {
+        if line.is_empty() {
+            self.error(rel, format!("feature `{name}` has empty `{field}`"));
+        } else if line.chars().count() > FEATURE_TEXT_MAX {
             self.error(
                 rel,
-                format!("feature `{name}` has `mark` over {FEATURE_TEXT_MAX} characters"),
+                format!("feature `{name}` has `{field}` over {FEATURE_TEXT_MAX} characters"),
             );
-        } else if has_control_or_line_break(mark) {
+        } else if has_control_or_line_break(line) {
             self.error(
                 rel,
-                format!("feature `{name}` has a control character or line break in `mark`"),
+                format!("feature `{name}` has a control character or line break in `{field}`"),
             );
         }
     }
@@ -1344,6 +1352,58 @@ mod tests {
             (
                 "[[features]]\nname = \"post\"\ntext = \"x\"\nmark = \"You \\u0007cut.\"\n",
                 "feature `post` has a control character or line break in `mark`",
+            ),
+        ] {
+            let first = first_with(features);
+            let tree = Tree::valid_with(&[("areas/a/places/first.md", &first)]);
+            let errors = errors(&tree);
+            assert!(has(&errors, needle), "{needle}: {errors:?}");
+            assert!(has(&errors, "areas/a/places/first.md"), "{errors:?}");
+        }
+    }
+
+    #[test]
+    fn a_feature_that_takes_a_mark_may_carry_a_marked_line() {
+        let first = first_with(
+            "[[features]]\nname = \"tally-post\"\ntext = \"Notched.\"\n\
+             mark = \"You cut a short stroke.\"\n\
+             marked = \"  Your stroke is there, low on the far face.  \"\n\
+             [[features]]\nname = \"wedges\"\ntext = \"Iron.\"\n",
+        );
+        let tree = Tree::valid_with(&[("areas/a/places/first.md", &first)]);
+        let (world, findings) = World::load(&tree.0).unwrap();
+        assert!(findings.is_empty(), "{findings:?}");
+        let place = world.first_start();
+        let post = place.feature("tally-post").unwrap();
+        assert_eq!(
+            post.marked.as_deref(),
+            Some("Your stroke is there, low on the far face.")
+        );
+        assert_eq!(place.feature("wedges").unwrap().marked, None);
+    }
+
+    #[test]
+    fn bad_marked_lines_are_errors() {
+        let long = format!(
+            "[[features]]\nname = \"post\"\ntext = \"x\"\nmark = \"m\"\nmarked = \"{}\"\n",
+            "a".repeat(FEATURE_TEXT_MAX + 1)
+        );
+        for (features, needle) in [
+            (
+                "[[features]]\nname = \"post\"\ntext = \"x\"\nmarked = \"Yours.\"\n",
+                "feature `post` has `marked` but no `mark`",
+            ),
+            (
+                "[[features]]\nname = \"post\"\ntext = \"x\"\nmark = \"m\"\nmarked = \"  \"\n",
+                "feature `post` has empty `marked`",
+            ),
+            (
+                long.as_str(),
+                "feature `post` has `marked` over 2000 characters",
+            ),
+            (
+                "[[features]]\nname = \"post\"\ntext = \"x\"\nmark = \"m\"\nmarked = \"Yours.\\nStill.\"\n",
+                "feature `post` has a control character or line break in `marked`",
             ),
         ] {
             let first = first_with(features);
