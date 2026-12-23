@@ -541,6 +541,10 @@ name = "look"
 arguments = []
 
 [[door.tool]]
+name = "mark"
+arguments = [{ name = "feature", type = "identifier" }]
+
+[[door.tool]]
 name = "post"
 arguments = [{ name = "board", type = "one-of", values = ["ic", "ooc", "outside"] }, { name = "title", type = "text" }, { name = "text", type = "text" }, { name = "report", type = "one-of", values = ["no", "yes"], required = false }]
 

@@ -77,6 +77,16 @@ pub struct Feature {
     pub name: String,
     /// Trimmed, and never empty.
     pub text: String,
+    /// What `mark` shows the one who marks it, trimmed; `None` for a
+    /// feature that takes no mark.
+    pub mark: Option<String>,
+}
+
+impl Feature {
+    /// Whether `mark` may be given for this feature.
+    pub fn takes_a_mark(&self) -> bool {
+        self.mark.is_some()
+    }
 }
 
 /// A one-way exit, stored in the place it leaves.
@@ -236,6 +246,15 @@ impl Place {
     /// The names of the features here, in the file's order (RFD 0044 FE3).
     pub fn feature_names(&self) -> Vec<&str> {
         self.features.iter().map(|f| f.name.as_str()).collect()
+    }
+
+    /// The names of the features here that take a mark, in the file's order.
+    pub fn markable_feature_names(&self) -> Vec<&str> {
+        self.features
+            .iter()
+            .filter(|f| f.takes_a_mark())
+            .map(|f| f.name.as_str())
+            .collect()
     }
 
     /// The feature with this name, ignoring case and surrounding space, as

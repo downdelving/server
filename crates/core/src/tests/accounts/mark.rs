@@ -1,0 +1,337 @@
+//! `mark` leaves a character's mark on a feature of its place that takes
+//! one, once, and `examine` then says who has marked it. Every test runs on
+//! manual ticks.
+
+use downdelving_content::Feature;
+use downdelving_store::marks::Mark;
+
+use super::*;
+use crate::event::{Event, Voice};
+use crate::table::Tag;
+
+const CUT: &str = "You cut a short stroke under the last digger's column.";
+
+/// [`pool`] with two features in the first place: a tally post that takes
+/// a mark and a kerbstone that does not.
+fn featured() -> World {
+    let mut w = pool(1);
+    w.places.get_mut(FIRST).unwrap().features = vec![
+        Feature {
+            name: "tally-post".to_string(),
+            text: "Notched in columns.".to_string(),
+            mark: Some(CUT.to_string()),
+        },
+        Feature {
+            name: "kerbstone".to_string(),
+            text: "Worn smooth on top.".to_string(),
+            mark: None,
+        },
+    ];
+    w
+}
+
+/// [`featured`] with `n` more characters, `characters/c01` onward, named
+/// `C01` onward.
+fn crowded(n: usize) -> World {
+    let mut w = featured();
+    for id in crowd(n) {
+        let name = id.trim_start_matches("characters/").to_uppercase();
+        w.characters.insert(
+            id.clone(),
+            Character {
+                id,
+                name,
+                description: "One of many.".to_string(),
+            },
+        );
+    }
+    w
+}
+
+fn crowd(n: usize) -> Vec<String> {
+    (1..=n).map(|i| format!("characters/c{i:02}")).collect()
+}
+
+fn mark(feature: &str) -> Request {
+    Request::Mark {
+        feature: feature.to_string(),
+    }
+}
+
+fn examine(feature: &str) -> Request {
+    Request::Examine {
+        feature: feature.to_string(),
+    }
+}
+
+fn of_kind(a: &Answer, kind: Kind) -> Vec<&Event> {
+    a.events.iter().filter(|e| e.kind == kind).collect()
+}
+
+fn shown(e: &Event) -> String {
+    e.parts.iter().map(|p| p.text.as_str()).collect()
+}
+
+fn marks(store: &SharedStore) -> Vec<Mark> {
+    store.state.lock().unwrap().marks.made.clone()
+}
+
+fn tally_mark(character: &str) -> Mark {
+    Mark {
+        place: FIRST.to_string(),
+        feature: "tally-post".to_string(),
+        character: character.to_string(),
+    }
+}
+
+/// Puts marks in the store before the loop starts, oldest first.
+fn already_marked(store: &SharedStore, characters: &[String]) {
+    let mut state = store.state.lock().unwrap();
+    for c in characters {
+        state.marks.made.push(tally_mark(c));
+    }
+}
+
+/// What `examine tally-post` shows, as one string.
+async fn examined(w: &WorldHandle, s: SessionId) -> String {
+    let seen = ask(w, s, examine("tally-post")).await;
+    assert_eq!(seen.status, Status::Done, "{}", text(&seen));
+    shown(of_kind(&seen, Kind::Feature)[0])
+}
+
+#[tokio::test]
+async fn mark_shows_the_mark_line_and_tells_those_present() {
+    let store = SharedStore::default();
+    let (w, _t, _ticks) = begin(featured(), &store, limits());
+    let a = opened(&w, "acct-a").await;
+    let b = opened(&w, "acct-b").await;
+    ask(&w, a, attach(WALKER)).await;
+    ask(&w, b, attach(WREN)).await;
+    ask(&w, a, Request::Wait { timeout: 0 }).await;
+
+    let made = ask(&w, a, mark("Tally-Post")).await;
+    assert_eq!(made.status, Status::Done, "{}", text(&made));
+    let events = of_kind(&made, Kind::Mark);
+    assert_eq!(events.len(), 1, "{}", text(&made));
+    assert_eq!(events[0].tag, Tag::In);
+    assert_eq!(events[0].voice, Voice::World);
+    assert_eq!(shown(events[0]), CUT);
+    assert_eq!(marks(&store), [tally_mark(WALKER)]);
+
+    let told = ask(&w, b, Request::Wait { timeout: 0 }).await;
+    let events = of_kind(&told, Kind::Mark);
+    assert_eq!(events.len(), 1, "{}", text(&told));
+    assert_eq!(events[0].voice, Voice::World);
+    assert_eq!(shown(events[0]), "Walker makes a mark on the tally-post.");
+}
+
+#[tokio::test]
+async fn marking_again_adds_nothing_and_says_so() {
+    let store = SharedStore::default();
+    let (w, _t, _ticks) = begin(featured(), &store, limits());
+    let a = opened(&w, "acct-a").await;
+    let b = opened(&w, "acct-b").await;
+    ask(&w, a, attach(WALKER)).await;
+    ask(&w, b, attach(WREN)).await;
+    ask(&w, a, mark("tally-post")).await;
+    ask(&w, b, Request::Wait { timeout: 0 }).await;
+
+    let again = ask(&w, a, mark("tally-post")).await;
+    assert_eq!(again.status, Status::Done, "{}", text(&again));
+    let events = of_kind(&again, Kind::Mark);
+    assert_eq!(events.len(), 1, "{}", text(&again));
+    assert_eq!(shown(events[0]), "Your mark is already on the tally-post.");
+    assert_eq!(marks(&store), [tally_mark(WALKER)]);
+    let told = ask(&w, b, Request::Wait { timeout: 0 }).await;
+    assert!(told.events.is_empty(), "{}", text(&told));
+}
+
+#[tokio::test]
+async fn a_feature_with_no_mark_line_is_refused() {
+    let store = SharedStore::default();
+    let (w, _t, _ticks) = begin(featured(), &store, limits());
+    let a = opened(&w, "acct-a").await;
+    ask(&w, a, attach(WALKER)).await;
+    let refused = ask(&w, a, mark("kerbstone")).await;
+    assert_eq!(refused.status, Status::Refused);
+    let said = text(&refused);
+    assert!(said.contains("There is no mark to make on"), "{said}");
+    assert!(said.contains("> kerbstone"), "{said}");
+    assert!(said.contains("> tally-post"), "{said}");
+    assert!(marks(&store).is_empty());
+}
+
+#[tokio::test]
+async fn a_feature_with_no_mark_line_where_nothing_takes_one_is_refused() {
+    let mut only_kerbstone = featured();
+    let place = only_kerbstone.places.get_mut(FIRST).unwrap();
+    place.features.retain(|f| f.name == "kerbstone");
+    let store = SharedStore::default();
+    let (w, _t, _ticks) = begin(only_kerbstone, &store, limits());
+    let a = opened(&w, "acct-a").await;
+    ask(&w, a, attach(WALKER)).await;
+    let refused = ask(&w, a, mark("kerbstone")).await;
+    assert_eq!(refused.status, Status::Refused);
+    let said = text(&refused);
+    assert!(said.contains("There is no mark to make on"), "{said}");
+    assert!(said.contains("> kerbstone"), "{said}");
+    assert!(said.contains("There is nothing here to mark."), "{said}");
+    assert!(marks(&store).is_empty());
+}
+
+#[tokio::test]
+async fn marking_what_is_not_here_is_refused_with_what_takes_a_mark() {
+    let store = SharedStore::default();
+    let (w, _t, _ticks) = begin(featured(), &store, limits());
+    let a = opened(&w, "acct-a").await;
+    ask(&w, a, attach(WALKER)).await;
+    let refused = ask(&w, a, mark("stair")).await;
+    assert_eq!(refused.status, Status::Refused);
+    let said = text(&refused);
+    assert!(said.contains("There is nothing here called"), "{said}");
+    assert!(said.contains("> stair"), "{said}");
+    assert!(said.contains("to mark"), "{said}");
+    assert!(said.contains("> tally-post"), "{said}");
+    assert!(!said.contains("kerbstone"), "{said}");
+
+    // In a place with nothing to mark.
+    let went = ask(
+        &w,
+        a,
+        Request::Go {
+            exit: "east".to_string(),
+        },
+    )
+    .await;
+    assert_eq!(went.status, Status::Done);
+    let refused = ask(&w, a, mark("tally-post")).await;
+    assert_eq!(refused.status, Status::Refused);
+    assert!(
+        text(&refused).contains("There is nothing here to mark."),
+        "{}",
+        text(&refused)
+    );
+    assert!(marks(&store).is_empty());
+}
+
+#[tokio::test]
+async fn mark_is_in_character() {
+    let store = SharedStore::default();
+    let (w, _t, _ticks) = begin(featured(), &store, limits());
+    let a = opened(&w, "acct-a").await;
+    let refused = ask(&w, a, mark("tally-post")).await;
+    assert_eq!(refused.status, Status::Refused);
+    assert!(
+        text(&refused).contains("This session is unattached"),
+        "{}",
+        text(&refused)
+    );
+}
+
+#[tokio::test]
+async fn examine_says_who_has_marked_newest_first() {
+    let store = SharedStore::default();
+    let (w, _t, _ticks) = begin(featured(), &store, limits());
+    let a = opened(&w, "acct-a").await;
+    let b = opened(&w, "acct-b").await;
+    ask(&w, a, attach(WALKER)).await;
+    ask(&w, b, attach(WREN)).await;
+
+    // Nothing is said of marks before any is made.
+    assert_eq!(examined(&w, a).await, "tally-post\n\nNotched in columns.");
+
+    ask(&w, a, mark("tally-post")).await;
+    assert_eq!(
+        examined(&w, a).await,
+        "tally-post\n\nNotched in columns.\n\nMarked by Walker."
+    );
+    ask(&w, b, mark("tally-post")).await;
+    assert_eq!(
+        examined(&w, a).await,
+        "tally-post\n\nNotched in columns.\n\nMarked by Wren and Walker."
+    );
+
+    // A feature that takes no mark says nothing of marks.
+    let seen = ask(&w, a, examine("kerbstone")).await;
+    assert!(!text(&seen).contains("Marked"), "{}", text(&seen));
+}
+
+#[tokio::test]
+async fn examine_names_at_most_twelve_markers() {
+    let store = SharedStore::default();
+    let three = crowd(3);
+    already_marked(&store, &three);
+    let (w, t, _ticks) = begin(crowded(3), &store, limits());
+    let a = opened(&w, "acct-a").await;
+    ask(&w, a, attach(WALKER)).await;
+    assert!(
+        examined(&w, a)
+            .await
+            .ends_with("Marked by C03, C02 and C01."),
+        "three names"
+    );
+    drop(w);
+    t.join().unwrap();
+
+    let store = SharedStore::default();
+    already_marked(&store, &crowd(13));
+    let (w, t, _ticks) = begin(crowded(13), &store, limits());
+    let a = opened(&w, "acct-a").await;
+    ask(&w, a, attach(WALKER)).await;
+    let seen = examined(&w, a).await;
+    assert!(
+        seen.ends_with(
+            "Marked by C13, C12, C11, C10, C09, C08, C07, C06, C05, C04, C03, C02 and 1 other."
+        ),
+        "{seen}"
+    );
+    drop(w);
+    t.join().unwrap();
+
+    let store = SharedStore::default();
+    already_marked(&store, &crowd(15));
+    let (w, _t, _ticks) = begin(crowded(15), &store, limits());
+    let a = opened(&w, "acct-a").await;
+    ask(&w, a, attach(WALKER)).await;
+    let seen = examined(&w, a).await;
+    assert!(
+        seen.ends_with(
+            "Marked by C15, C14, C13, C12, C11, C10, C09, C08, C07, C06, C05, C04 and 3 others."
+        ),
+        "{seen}"
+    );
+}
+
+/// A character the world no longer has is not named.
+#[tokio::test]
+async fn examine_leaves_out_a_character_the_world_no_longer_has() {
+    let store = SharedStore::default();
+    already_marked(&store, &["characters/gone".to_string(), WREN.to_string()]);
+    let (w, _t, _ticks) = begin(featured(), &store, limits());
+    let a = opened(&w, "acct-a").await;
+    ask(&w, a, attach(WALKER)).await;
+    assert!(examined(&w, a).await.ends_with("\n\nMarked by Wren."));
+}
+
+#[tokio::test]
+async fn marks_survive_a_restart() {
+    let store = SharedStore::default();
+    let (w, t, _ticks) = begin(featured(), &store, limits());
+    let a = opened(&w, "acct-a").await;
+    ask(&w, a, attach(WALKER)).await;
+    ask(&w, a, mark("tally-post")).await;
+    drop(w);
+    t.join().unwrap();
+
+    let (w, _t, _ticks) = begin(featured(), &store, limits());
+    let a = opened(&w, "acct-a").await;
+    ask(&w, a, attach(WALKER)).await;
+    assert!(examined(&w, a).await.ends_with("\n\nMarked by Walker."));
+    let again = ask(&w, a, mark("tally-post")).await;
+    assert!(
+        text(&again).contains("Your mark is already on the tally-post."),
+        "{}",
+        text(&again)
+    );
+    assert_eq!(marks(&store).len(), 1);
+}

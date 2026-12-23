@@ -650,6 +650,10 @@ pub fn parse_table_call(params: &Value) -> Result<(&'static Row, TableCall), Tab
         "examine" => TableCall::Request(Request::Examine {
             feature: identifier.unwrap_or_default(),
         }),
+        // The feature's name, given and held to the table, as for `examine`.
+        "mark" => TableCall::Request(Request::Mark {
+            feature: identifier.unwrap_or_default(),
+        }),
         "wait" => TableCall::Wait(seconds),
         other => unreachable!("tool {other} is in the table but not handled"),
     };
@@ -932,6 +936,24 @@ mod tests {
             json!({"name": "examine", "arguments": {"feature": "Tally Post"}}),
             json!({"name": "examine", "arguments": {"feature": 3}}),
             json!({"name": "examine", "arguments": {"feature": "a".repeat(table::IDENTIFIER_MAX + 1)}}),
+        ] {
+            assert!(call(bad.clone()).is_err(), "{bad}");
+        }
+        // `mark` takes the feature as `examine` does.
+        assert_eq!(
+            call(json!({"name": "mark", "arguments": {"feature": "tally-post"}})),
+            Ok((
+                "mark",
+                req(Request::Mark {
+                    feature: "tally-post".into()
+                })
+            ))
+        );
+        for bad in [
+            json!({"name": "mark"}),
+            json!({"name": "mark", "arguments": {"feature": "Tally Post"}}),
+            json!({"name": "mark", "arguments": {"feature": 3}}),
+            json!({"name": "mark", "arguments": {"feature": "a".repeat(table::IDENTIFIER_MAX + 1)}}),
         ] {
             assert!(call(bad.clone()).is_err(), "{bad}");
         }

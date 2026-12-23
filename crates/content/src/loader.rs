@@ -96,8 +96,9 @@ pub struct Report {
 /// whose destination is not a place; two
 /// exits of one place with the same name; a feature (RFD 0044) whose name
 /// `examine` cannot take, two features of one place with the same name, or
-/// a feature with empty text or text over `FEATURE_TEXT_MAX` characters, or
-/// more than `FEATURES_MAX` features in a place; a start place that is missing or not
+/// a feature with empty text or text over `FEATURE_TEXT_MAX` characters, a
+/// `mark` line that is empty, over that cap, or holds a control character
+/// or line break, or more than `FEATURES_MAX` features in a place; a start place that is missing or not
 /// a place; a place that cannot be reached from any start place; no played
 /// character; a format version or clock scale this server cannot use; a
 /// being (RFD 0045 B5) whose `name` or `idle` is blank, whose name holds a
@@ -548,11 +549,7 @@ impl Loader {
         let name_blank = b.name.trim().is_empty();
         if name_blank {
             self.error(rel, "`name` is empty");
-        } else if b.name.trim() != b.name
-            || b.name
-                .chars()
-                .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
-        {
+        } else if b.name.trim() != b.name || has_control_or_line_break(&b.name) {
             self.error(
                 rel,
                 "`name` has space at either end, or a control character or line break",
@@ -811,6 +808,7 @@ impl Loader {
                         .map(|f| Feature {
                             name: f.name,
                             text: f.text.trim().to_string(),
+                            mark: f.mark.map(|m| m.trim().to_string()),
                         })
                         .collect(),
                 },
@@ -903,7 +901,28 @@ impl Loader {
                         format!("feature `{name}` has `text` over {FEATURE_TEXT_MAX} characters"),
                     );
                 }
+                if let Some(mark) = &feature.mark {
+                    self.check_mark(&rel, name, mark);
+                }
             }
+        }
+    }
+
+    /// A feature's `mark` line: not empty, no longer than its `text` may
+    /// be, and one line with no control character.
+    fn check_mark(&mut self, rel: &str, name: &str, mark: &str) {
+        if mark.is_empty() {
+            self.error(rel, format!("feature `{name}` has empty `mark`"));
+        } else if mark.chars().count() > FEATURE_TEXT_MAX {
+            self.error(
+                rel,
+                format!("feature `{name}` has `mark` over {FEATURE_TEXT_MAX} characters"),
+            );
+        } else if has_control_or_line_break(mark) {
+            self.error(
+                rel,
+                format!("feature `{name}` has a control character or line break in `mark`"),
+            );
         }
     }
 
@@ -937,6 +956,13 @@ fn hint(reference: &str) -> &'static str {
     } else {
         ""
     }
+}
+
+/// Whether `text` holds a control character, a line break among them, or
+/// one of Unicode's line and paragraph separators.
+fn has_control_or_line_break(text: &str) -> bool {
+    text.chars()
+        .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
 }
 
 #[cfg(test)]
@@ -1252,6 +1278,68 @@ mod tests {
             (
                 "[[features]]\nname = \"post\"\ntext = \"x\"\nhidden = true\n",
                 "unknown field `hidden`",
+            ),
+        ] {
+            let first = first_with(features);
+            let tree = Tree::valid_with(&[("areas/a/places/first.md", &first)]);
+            let errors = errors(&tree);
+            assert!(has(&errors, needle), "{needle}: {errors:?}");
+            assert!(has(&errors, "areas/a/places/first.md"), "{errors:?}");
+        }
+    }
+
+    #[test]
+    fn a_feature_may_carry_a_mark_line() {
+        let first = first_with(
+            "[[features]]\nname = \"tally-post\"\ntext = \"Notched.\"\n\
+             mark = \"  You cut a short stroke.  \"\n\
+             [[features]]\nname = \"wedges\"\ntext = \"Iron.\"\n",
+        );
+        let tree = Tree::valid_with(&[("areas/a/places/first.md", &first)]);
+        let (world, findings) = World::load(&tree.0).unwrap();
+        assert!(findings.is_empty(), "{findings:?}");
+        let place = world.first_start();
+        let post = place.feature("tally-post").unwrap();
+        assert_eq!(post.mark.as_deref(), Some("You cut a short stroke."));
+        assert!(post.takes_a_mark());
+        let wedges = place.feature("wedges").unwrap();
+        assert_eq!(wedges.mark, None);
+        assert!(!wedges.takes_a_mark());
+        assert_eq!(place.markable_feature_names(), ["tally-post"]);
+    }
+
+    #[test]
+    fn a_mark_line_at_the_cap_loads() {
+        let at_cap = format!(
+            "[[features]]\nname = \"post\"\ntext = \"x\"\nmark = \"{}\"\n",
+            "\u{e9}".repeat(FEATURE_TEXT_MAX)
+        );
+        let tree = Tree::valid_with(&[("areas/a/places/first.md", &first_with(&at_cap))]);
+        assert!(World::load(&tree.0).is_ok());
+    }
+
+    #[test]
+    fn bad_mark_lines_are_errors() {
+        let long = format!(
+            "[[features]]\nname = \"post\"\ntext = \"x\"\nmark = \"{}\"\n",
+            "a".repeat(FEATURE_TEXT_MAX + 1)
+        );
+        for (features, needle) in [
+            (
+                "[[features]]\nname = \"post\"\ntext = \"x\"\nmark = \"  \"\n",
+                "feature `post` has empty `mark`",
+            ),
+            (
+                long.as_str(),
+                "feature `post` has `mark` over 2000 characters",
+            ),
+            (
+                "[[features]]\nname = \"post\"\ntext = \"x\"\nmark = \"You cut.\\nTwice.\"\n",
+                "feature `post` has a control character or line break in `mark`",
+            ),
+            (
+                "[[features]]\nname = \"post\"\ntext = \"x\"\nmark = \"You \\u0007cut.\"\n",
+                "feature `post` has a control character or line break in `mark`",
             ),
         ] {
             let first = first_with(features);
