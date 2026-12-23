@@ -1641,7 +1641,8 @@ impl WorldLoop {
     /// `examine`'s built-in part (RFD 0044 FE4): the feature's name and
     /// text, to this session alone, or a refusal naming what may be
     /// examined here. Like `look`, it settles the place and changes nothing.
-    /// A feature that takes a mark says who has marked it, if anyone has.
+    /// A feature that takes a mark says who has marked it, if anyone has,
+    /// after its `marked` line if this character has marked it.
     fn examine_as(
         &mut self,
         session: SessionId,
@@ -1665,6 +1666,9 @@ impl WorldLoop {
             return Ok(self.answer(session, Status::Refused, vec![line]));
         };
         let mut text = format!("{}\n\n{}", feature.name, feature.text);
+        if let Some(yours) = self.marked_line_for(character, &place.id, feature) {
+            text.push_str(&format!("\n\n{yours}"));
+        }
         if let Some(marked) = self.marked_by(&place.id, feature) {
             text.push_str(&format!("\n\n{marked}"));
         }

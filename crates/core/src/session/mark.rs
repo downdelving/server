@@ -7,6 +7,12 @@
 //! that it made a mark. The store keeps the mark by place, feature and
 //! character identifier, and `examine` of the feature then names who has
 //! marked it, newest first, by the names the content gives now.
+//!
+//! A feature may also have a `marked` line: what a character who has
+//! marked it finds of its own mark there afterward, such as a rubbing in
+//! its pocket. `examine` shows it to that character alone, after the
+//! feature's text, and marking again shows it after saying the mark is
+//! already there.
 
 use downdelving_content::{Feature, Place};
 use downdelving_store::Change;
@@ -51,7 +57,8 @@ impl WorldLoop {
             character: character.to_string(),
         };
         if self.live.marks.holds(&mark) {
-            return self.mark_already_there(session, &mark);
+            let yours = feature.marked.clone();
+            return self.mark_already_there(session, &mark, yours);
         }
         self.leave_mark(session, mark, mark_line)
     }
@@ -77,11 +84,37 @@ impl WorldLoop {
         Ok(self.answer(session, Status::Done, vec![in_world(mark_line)]))
     }
 
-    /// Adds nothing, as `look` changes nothing, and says so.
-    fn mark_already_there(&mut self, session: SessionId, mark: &Mark) -> Result<Answer, Failure> {
+    /// Adds nothing, as `look` changes nothing, and says so, then what the
+    /// marker finds of its mark, if the content says.
+    fn mark_already_there(
+        &mut self,
+        session: SessionId,
+        mark: &Mark,
+        yours: Option<String>,
+    ) -> Result<Answer, Failure> {
         self.commit(Vec::new())?;
-        let line = in_world(format!("Your mark is already on the {}.", mark.feature));
-        Ok(self.answer(session, Status::Done, vec![line]))
+        let mut line = format!("Your mark is already on the {}.", mark.feature);
+        if let Some(yours) = yours {
+            line.push_str(&format!(" {yours}"));
+        }
+        Ok(self.answer(session, Status::Done, vec![in_world(line)]))
+    }
+
+    /// What `examine` adds of `feature` of `place` for `character`: its
+    /// `marked` line, if it has one and `character` has marked it.
+    pub(super) fn marked_line_for(
+        &self,
+        character: &str,
+        place: &str,
+        feature: &Feature,
+    ) -> Option<String> {
+        let yours = feature.marked.clone()?;
+        let mark = Mark {
+            place: place.to_string(),
+            feature: feature.name.clone(),
+            character: character.to_string(),
+        };
+        self.live.marks.holds(&mark).then_some(yours)
     }
 
     /// What `examine` adds of `feature` of `place`: who has marked it,
