@@ -119,7 +119,8 @@ pub struct Being {
     /// Other ways to name it, each a [`format::is_being_word`].
     pub called: Vec<String>,
     pub idle: String,
-    /// In the order the file lists them, the order they are tried.
+    /// In the order the file lists them. Of topics matching equally long
+    /// phrases, the earliest answers.
     pub topics: Vec<Topic>,
     pub description: String,
 }
@@ -185,16 +186,40 @@ impl Being {
         if (named || alone) && format::what_it_is_in(&said).is_some() {
             return Some(Answer::WhatItIs);
         }
-        let topic = self.topics.iter().find(|t| {
-            t.words
-                .iter()
-                .any(|w| format::holds_phrase(&said, &format::speech_words(w)))
-        });
-        match topic {
+        match self.topic_for(&said) {
             Some(t) if named || alone => Some(Answer::Line(&t.line)),
             _ if named => Some(Answer::Line(&self.idle)),
             _ => None,
         }
+    }
+
+    /// The topic `said` asks about: the one whose longest phrase found in
+    /// `said` has the most words, the earliest of those on a tie. So "low
+    /// door" is answered as written even when an earlier topic has "door".
+    fn topic_for(&self, said: &[String]) -> Option<&Topic> {
+        let mut best: Option<(&Topic, usize)> = None;
+        for topic in &self.topics {
+            let Some(length) = topic.longest_phrase_in(said) else {
+                continue;
+            };
+            if best.is_none_or(|(_, longest)| length > longest) {
+                best = Some((topic, length));
+            }
+        }
+        best.map(|(topic, _)| topic)
+    }
+}
+
+impl Topic {
+    /// How many words its longest phrase found in `said` has, or `None` if
+    /// `said` holds none of them.
+    fn longest_phrase_in(&self, said: &[String]) -> Option<usize> {
+        self.words
+            .iter()
+            .map(|w| format::speech_words(w))
+            .filter(|phrase| format::holds_phrase(said, phrase))
+            .map(|phrase| phrase.len())
+            .max()
     }
 }
 
@@ -297,15 +322,44 @@ mod tests {
     }
 
     #[test]
-    fn named_it_answers_its_first_matching_topic() {
+    fn named_it_answers_its_matching_topic() {
         let o = orrin();
         let line = Some(Answer::Line("Tally line."));
-        assert_eq!(o.answer("Orrin, what of the tally post?", false), line);
+        assert_eq!(o.answer("Orrin, what of the tally?", false), line);
         assert_eq!(o.answer("ASHLOW: the TALLY?", false), line);
         assert_eq!(o.answer("Tallyman, why the first   water?", false), line);
         assert_eq!(
             o.answer("Orrin, who drove the wedges?", false),
             Some(Answer::Line("Wedges line."))
+        );
+    }
+
+    /// "low door" is asked about, not "door": a broad word in an earlier
+    /// topic no longer catches a longer phrase written for a later one.
+    #[test]
+    fn the_topic_with_the_longest_matching_phrase_answers() {
+        let o = orrin();
+        assert_eq!(
+            o.answer("Orrin, what of the tally post?", false),
+            Some(Answer::Line("Wedges line."))
+        );
+        // "first water" (two words) beats "tally post" (two words, later).
+        assert_eq!(
+            o.answer("Orrin, the first water and the tally post?", false),
+            Some(Answer::Line("Tally line."))
+        );
+    }
+
+    #[test]
+    fn of_topics_matching_equally_long_phrases_the_first_answers() {
+        let o = orrin();
+        assert_eq!(
+            o.answer("Orrin, the tally and the wedges?", false),
+            Some(Answer::Line("Tally line."))
+        );
+        assert_eq!(
+            o.answer("Orrin, the wedges and the tally?", false),
+            Some(Answer::Line("Tally line."))
         );
     }
 
