@@ -202,7 +202,18 @@ async fn an_attached_session_may_list_and_read() {
     assert!(words(&r).contains("Something was taken."), "{}", words(&r));
     assert!(r.events.iter().all(|e| e.tag == Tag::Out));
 
-    assert_eq!(commits(&store), before);
+    // The one change kept is that a's session was shown the notice.
+    assert_eq!(l.events[0].parts[0].text, NOTICE);
+    assert_eq!(commits(&store), before + 1);
+    assert!(
+        store
+            .state
+            .lock()
+            .unwrap()
+            .boards
+            .notices
+            .contains_key("acct-a")
+    );
     assert!(
         ask(&w, b, Request::Wait { timeout: 0 })
             .await
@@ -320,9 +331,10 @@ async fn an_account_with_no_label_is_refused() {
     assert_eq!(commits(&store), before);
 }
 
-/// BD4, BF3: a session's first `post` or `comment` is answered with the
-/// notice, whole, as a `server` line of its own, and nothing of the item
-/// is kept; the store keeps the version shown for the account. Every new
+/// BD4, BF3: a `post` or `comment` in a session not yet shown the notice is
+/// answered with it, whole, as a `server` line of its own, and nothing of
+/// the item is kept; the store keeps the version shown for the account. A
+/// first `read` shows it too, and is carried out. Every new
 /// session of the same account is shown it again, and a new version is
 /// shown to every session.
 #[tokio::test]
@@ -342,8 +354,15 @@ async fn the_notice_comes_first_in_each_session_and_on_a_new_version() {
     assert_eq!(n.parts.len(), 1);
     assert_eq!(n.parts[0].text, NOTICE);
     assert!(!n.parts[0].quoted);
-    assert!(NOTICE.starts_with("Board notice, version 1. What you post or comment is kept"));
-    assert!(NOTICE.ends_with("Post or comment again to go ahead."));
+    assert!(NOTICE.starts_with("Board notice, version 3. What you post or comment is kept"));
+    // Version 3 differs from version 2 only in American spelling (license).
+    assert!(NOTICE.contains("It is not a submission, and no license is asked of you."));
+    assert!(!NOTICE.contains("licence"));
+    assert!(NOTICE.ends_with(
+        "You see this notice once in each session, with its first board, read, post or \
+         comment. If it came with a post or comment, that was not kept: give it again to go \
+         ahead."
+    ));
     // A line of its own after the notice says the post was not kept.
     let kept = &a.events[1];
     assert_eq!(
@@ -356,10 +375,10 @@ async fn the_notice_comes_first_in_each_session_and_on_a_new_version() {
             .map(|p| p.text.as_str())
             .collect::<Vec<_>>()
             .join(" "),
-        "Your post was not kept yet: a session's first post or comment only shows the notice above. Give it again to keep it."
+        "Your post was not kept yet: this session had not been shown the notice above. Give it again to keep it."
     );
     assert!(items(&store).is_empty());
-    assert_eq!(store.state.lock().unwrap().boards.notices["acct-a"], (1, 7));
+    assert_eq!(store.state.lock().unwrap().boards.notices["acct-a"], (3, 7));
     // Once per session: the second asking is kept.
     let a = ask(&w, s, post("ic", "t", SENTINEL)).await;
     assert_eq!(a.status, Status::Done, "{}", words(&a));
@@ -375,12 +394,9 @@ async fn the_notice_comes_first_in_each_session_and_on_a_new_version() {
     );
     assert_eq!(items(&store).len(), 1);
     assert_eq!(ask(&w, s2, comment(1, "c")).await.status, Status::Done);
-    // Reading, voting and withdrawing need no notice.
+    // Voting and withdrawing need no notice; `read` is carried out, and
+    // shows it first in a session that has not seen it.
     let b = labelled(&w, "acct-b", "b").await;
-    assert_eq!(
-        ask(&w, b, Request::Read { item: 1 }).await.status,
-        Status::Done
-    );
     assert_eq!(
         ask(&w, b, Request::Vote { post: 1 }).await.status,
         Status::Done
@@ -398,23 +414,59 @@ async fn the_notice_comes_first_in_each_session_and_on_a_new_version() {
             .notices
             .contains_key("acct-b")
     );
+    let r = ask(&w, b, Request::Read { item: 1 }).await;
+    assert_eq!(r.status, Status::Done);
+    assert_eq!(r.events[0].parts[0].text, NOTICE);
+    assert!(words(&r).contains(SENTINEL), "{}", words(&r));
+    assert_eq!(store.state.lock().unwrap().boards.notices["acct-b"].0, 3);
     drop(w);
     t.join().unwrap();
 
     // A new version: shown again, and the store keeps it.
     let limits = on_with(|b| {
-        b.notice_version = 2;
-        b.notice = "Board notice, version 2. A later text.";
+        b.notice_version = 4;
+        b.notice = "Board notice, version 4. A later text.";
     });
     let (w, _t, _ticks) = begin(pool(1), &store, limits);
     let s = labelled(&w, "acct-a", "a").await;
     let a = ask(&w, s, post("ic", "t2", "x")).await;
     assert_eq!(
         a.events[0].parts[0].text,
-        "Board notice, version 2. A later text."
+        "Board notice, version 4. A later text."
     );
-    assert_eq!(store.state.lock().unwrap().boards.notices["acct-a"].0, 2);
+    assert_eq!(store.state.lock().unwrap().boards.notices["acct-a"].0, 4);
     assert_eq!(items(&store).len(), 2);
+}
+
+/// A session's first `board` shows the notice ahead of the list and
+/// records it, so the session's first post is kept the first time it is
+/// given. A second `board` in the session shows no notice; a new session
+/// is shown it again.
+#[tokio::test]
+async fn a_first_board_shows_the_notice_so_a_post_is_kept_at_once() {
+    let store = SharedStore::default();
+    let (w, _t, ticks) = begin(pool(1), &store, on());
+    let s = labelled(&w, "acct-a", "a").await;
+    ticks.advance(Duration::from_secs(7));
+    let l = ask(&w, s, list("ic", None, None)).await;
+    assert_eq!(l.status, Status::Done, "{}", words(&l));
+    let n = &l.events[0];
+    assert_eq!(
+        (n.kind, n.tag, &n.voice, n.parts[0].text.as_str()),
+        (Kind::Notice, Tag::Out, &Voice::Server, NOTICE)
+    );
+    assert_eq!(l.events[1].parts[0].text, "Board ic: no posts here.");
+    assert_eq!(store.state.lock().unwrap().boards.notices["acct-a"], (3, 7));
+
+    let p = ask(&w, s, post("ic", "The empty eye", "Something was taken.")).await;
+    assert_eq!(p.status, Status::Done, "{}", words(&p));
+    assert_eq!(items(&store).len(), 1);
+    let again = ask(&w, s, list("ic", None, None)).await;
+    assert!(again.events.iter().all(|e| e.parts[0].text != NOTICE));
+
+    let s2 = labelled(&w, "acct-a", "a").await;
+    let l2 = ask(&w, s2, list("ic", None, None)).await;
+    assert_eq!(l2.events[0].parts[0].text, NOTICE);
 }
 
 /// BD3, BF6: one up-vote per account per post, refused on its own post, a
@@ -584,6 +636,9 @@ async fn board_lists_twenty_and_read_shows_fifty_comments() {
             .events
             .is_empty()
     );
+    // b's first board tool in its session shows the notice.
+    let seen = ask(&w, b, list("ic", None, None)).await;
+    assert_eq!(seen.events[0].parts[0].text, NOTICE);
     let l = ask(&w, b, list("outside", None, None)).await;
     assert_eq!(
         l.events.len(),
