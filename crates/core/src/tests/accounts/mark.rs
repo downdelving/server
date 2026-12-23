@@ -162,6 +162,24 @@ async fn a_feature_with_no_mark_line_is_refused() {
 }
 
 #[tokio::test]
+async fn a_feature_with_no_mark_line_where_nothing_takes_one_is_refused() {
+    let mut only_kerbstone = featured();
+    let place = only_kerbstone.places.get_mut(FIRST).unwrap();
+    place.features.retain(|f| f.name == "kerbstone");
+    let store = SharedStore::default();
+    let (w, _t, _ticks) = begin(only_kerbstone, &store, limits());
+    let a = opened(&w, "acct-a").await;
+    ask(&w, a, attach(WALKER)).await;
+    let refused = ask(&w, a, mark("kerbstone")).await;
+    assert_eq!(refused.status, Status::Refused);
+    let said = text(&refused);
+    assert!(said.contains("There is no mark to make on"), "{said}");
+    assert!(said.contains("> kerbstone"), "{said}");
+    assert!(said.contains("There is nothing here to mark."), "{said}");
+    assert!(marks(&store).is_empty());
+}
+
+#[tokio::test]
 async fn marking_what_is_not_here_is_refused_with_what_takes_a_mark() {
     let store = SharedStore::default();
     let (w, _t, _ticks) = begin(featured(), &store, limits());
