@@ -1502,8 +1502,8 @@ impl WorldLoop {
     /// character voice under the name the server takes from the session's
     /// attachment (SP3), the text a quoted part, is queued in the `place`
     /// scope for every other session present (SP1), and is the speaker's
-    /// own result. If the commit fails, nothing is said and nothing counts
-    /// toward S4.
+    /// own result, followed there by a being's answer if one answers. If
+    /// the commit fails, nothing is said and nothing counts toward S4.
     fn say_as(
         &mut self,
         session: SessionId,
@@ -1530,16 +1530,13 @@ impl WorldLoop {
             parts: vec![Part { text, quoted: true }],
         };
         self.tell_place(&here, character, &speech);
-        let result = self.answer(session, Status::Done, vec![speech]);
-        // A being's answer is its own event, queued for the speaker alone
-        // after the `say`'s result, which stays the one speech event (RFD
-        // 0045 B3; RFD 0027 S3). Nothing of it is kept.
-        if let Some(answer) = heard
-            && let Some(s) = self.accounts.get_mut(&session)
-        {
-            s.queue.push(queue::Scope::Session, answer);
-        }
-        Ok(result)
+        // A being's answer is its own event, after the speech in the
+        // speaker's own result, so it comes back with the question rather
+        // than with whatever the speaker does next. Nobody else is shown
+        // it, and nothing of it is kept.
+        let mut events = vec![speech];
+        events.extend(heard);
+        Ok(self.answer(session, Status::Done, events))
     }
 
     /// Whether `account` may chat once more now (RFD 0032 CH4): fewer than
