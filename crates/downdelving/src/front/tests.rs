@@ -2034,19 +2034,32 @@ async fn a_message_holding_a_pass_counts_toward_the_rate() {
 }
 
 /// W12: a long message full of the prefix is read in time linear in its
-/// length, off the runtime's thread.
+/// length. A wall-clock bound failed under a full parallel debug run, so
+/// this compares two lengths instead: sixteen times the length takes about
+/// sixteen times as long when the scan is linear, and about 256 times when
+/// it is quadratic. Each length is timed at its fastest of several runs,
+/// which load on the machine only slows.
 #[test]
-fn a_message_full_of_the_prefix_is_read_quickly() {
+fn a_message_full_of_the_prefix_is_read_in_linear_time() {
+    let long = fastest_scan(MAX_MESSAGE);
+    let short = fastest_scan(MAX_MESSAGE / 16);
+    assert!(long < short * 64, "{short:?} then {long:?}");
+}
+
+/// The fastest of five scans of a message `length` bytes long, full of
+/// the prefix.
+fn fastest_scan(length: usize) -> Duration {
     let one = "ddpass1_ab ";
-    let message = one.repeat(MAX_MESSAGE / one.len());
-    let started = std::time::Instant::now();
-    let found = pass_candidates(message.as_bytes()).unwrap();
-    assert!(found.len() <= 4, "{}", found.len());
-    assert!(
-        started.elapsed() < Duration::from_secs(1),
-        "{:?}",
-        started.elapsed()
-    );
+    let message = one.repeat(length / one.len());
+    (0..5)
+        .map(|_| {
+            let started = std::time::Instant::now();
+            let found = pass_candidates(message.as_bytes()).unwrap();
+            assert!(found.len() <= 4, "{}", found.len());
+            started.elapsed()
+        })
+        .min()
+        .unwrap()
 }
 
 /// W12: what a closing refusal drains is read for a pass too: here the
