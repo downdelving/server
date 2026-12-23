@@ -947,7 +947,8 @@ impl WorldLoop {
 
     /// What `character` is shown of its place, by `look` and wherever a
     /// command shows where it now is: the place as the milestone's `look`
-    /// renders it, then one line naming the other characters present there,
+    /// renders it, the features to examine and those that take a mark, if
+    /// any, then one line naming the other characters present there,
     /// if any (W9: "An away character is not listed by `look`"). Present is
     /// what [`tell_place`](Self::tell_place) reads: attached to a session
     /// that has not lapsed and whose lease has not run out. Every caller
@@ -961,6 +962,10 @@ impl WorldLoop {
         if !place.features.is_empty() {
             let names = place.feature_names();
             text.push_str(&format!("\n\nTo examine: {}.", names.join(", ")));
+        }
+        let markable = place.markable_feature_names();
+        if !markable.is_empty() {
+            text.push_str(&format!("\n\nTo mark: {}.", markable.join(", ")));
         }
         let others = self.present(character);
         if !others.is_empty() {

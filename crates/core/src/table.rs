@@ -598,14 +598,14 @@ pub const TABLE: &[Row] = &[
     // same way.
     Row {
         name: "mark",
-        description: "Leave your mark on one thing in the place you are in that can take one, by the name `look` lists under `To examine`. Once is enough: your mark stays.",
+        description: "Leave your mark on one thing in the place you are in that can take one, by the name `look` lists under `To mark`. Once is enough: your mark stays.",
         arguments: &[Arg {
             name: "feature",
             ty: ArgType::Identifier {
                 max: IDENTIFIER_MAX,
             },
             required: true,
-            description: "the name of a feature, as `look` lists it under `To examine`, such as \"tally-post\"",
+            description: "the name of a feature, as `look` lists it under `To mark`, such as \"tally-post\"",
         }],
         standing: Standing::Command(Tag::In, Act::Play),
     },
