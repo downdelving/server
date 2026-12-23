@@ -214,6 +214,38 @@ async fn marking_what_is_not_here_is_refused_with_what_takes_a_mark() {
     assert!(marks(&store).is_empty());
 }
 
+/// What `look` shows of the place, as one string.
+async fn looked(w: &WorldHandle, s: SessionId) -> String {
+    let seen = ask(w, s, Request::Look).await;
+    shown(of_kind(&seen, Kind::Place)[0])
+}
+
+/// `look` names what takes a mark on a line of its own, after the features
+/// to examine; a place where nothing takes one has no such line.
+#[tokio::test]
+async fn look_names_what_takes_a_mark() {
+    let store = SharedStore::default();
+    let (w, _t, _ticks) = begin(featured(), &store, limits());
+    let a = opened(&w, "acct-a").await;
+    ask(&w, a, attach(WALKER)).await;
+    let shown = looked(&w, a).await;
+    assert!(
+        shown.contains("To examine: tally-post, kerbstone.\n\nTo mark: tally-post."),
+        "{shown}"
+    );
+
+    let mut only_kerbstone = featured();
+    let place = only_kerbstone.places.get_mut(FIRST).unwrap();
+    place.features.retain(|f| f.name == "kerbstone");
+    let store = SharedStore::default();
+    let (w, _t, _ticks) = begin(only_kerbstone, &store, limits());
+    let a = opened(&w, "acct-a").await;
+    ask(&w, a, attach(WALKER)).await;
+    let shown = looked(&w, a).await;
+    assert!(shown.contains("To examine: kerbstone."), "{shown}");
+    assert!(!shown.contains("To mark"), "{shown}");
+}
+
 #[tokio::test]
 async fn mark_is_in_character() {
     let store = SharedStore::default();
