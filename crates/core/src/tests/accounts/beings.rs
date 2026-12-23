@@ -73,6 +73,11 @@ fn say(text: &str) -> Request {
     }
 }
 
+/// The events of `s`'s `say` of `text`: its own result, the answer in it.
+async fn said(w: &WorldHandle, s: SessionId, text: &str) -> Vec<Event> {
+    ask(w, s, say(text)).await.events
+}
+
 async fn drain(w: &WorldHandle, s: SessionId) -> Vec<Event> {
     let mut all = Vec::new();
     loop {
@@ -176,9 +181,10 @@ async fn beings_are_shown_with_their_place() {
     );
 }
 
-/// B3: named, a being answers its topic, queued for the speaker alone after
-/// the `say`'s own result, which is the speech event and nothing else (S3).
-/// Another character present hears the question, not the answer.
+/// B3: named, a being answers its topic in the `say`'s own result, after the
+/// speech event, so the answer comes back with the question and not with
+/// whatever the speaker does next. Nothing of it is left queued. Another
+/// character present hears the question, not the answer.
 #[tokio::test]
 async fn a_named_being_answers_the_speaker_alone() {
     let store = SharedStore::default();
@@ -193,13 +199,15 @@ async fn a_named_being_answers_the_speaker_alone() {
     let said = ask(&w, a, say("Orrin, who keeps the tally?")).await;
     assert_eq!(said.status, Status::Done);
     let kinds: Vec<Kind> = said.events.iter().map(|e| e.kind).collect();
-    assert_eq!(kinds, [Kind::Speech], "{}", text(&said));
-
-    let next = drain(&w, a).await;
-    assert_eq!(the_answer(&next, "Orrin"), "Every digger has a column.");
+    assert_eq!(kinds, [Kind::Speech, Kind::Answer], "{}", text(&said));
+    assert_eq!(
+        the_answer(&said.events, "Orrin"),
+        "Every digger has a column."
+    );
+    assert!(drain(&w, a).await.is_empty());
     assert_eq!(
         render(
-            &of_kind(&next, Kind::Answer)
+            &of_kind(&said.events, Kind::Answer)
                 .into_iter()
                 .cloned()
                 .collect::<Vec<_>>()
@@ -228,22 +236,24 @@ async fn unnamed_a_being_answers_only_a_speaker_alone_with_it() {
     ask(&w, b, attach(ROOK)).await;
     drain(&w, a).await;
 
-    ask(&w, a, say("Who keeps the tally?")).await;
+    let asked = said(&w, a, "Who keeps the tally?").await;
+    assert!(of_kind(&asked, Kind::Answer).is_empty());
     assert!(of_kind(&drain(&w, a).await, Kind::Answer).is_empty());
 
     ask(&w, b, Request::Detach).await;
     drain(&w, a).await;
-    ask(&w, a, say("Who keeps the tally?")).await;
     assert_eq!(
-        the_answer(&drain(&w, a).await, "Orrin"),
+        the_answer(&said(&w, a, "Who keeps the tally?").await, "Orrin"),
         "Every digger has a column."
     );
 
-    ask(&w, a, say("Good evening, tallyman.")).await;
-    assert_eq!(the_answer(&drain(&w, a).await, "Orrin"), "Orrin waits.");
+    assert_eq!(
+        the_answer(&said(&w, a, "Good evening, tallyman.").await, "Orrin"),
+        "Orrin waits."
+    );
 
-    ask(&w, a, say("Good evening.")).await;
-    assert!(of_kind(&drain(&w, a).await, Kind::Answer).is_empty());
+    let greeted = said(&w, a, "Good evening.").await;
+    assert!(of_kind(&greeted, Kind::Answer).is_empty());
 }
 
 /// B3: one answer to a `say`, from the being named by the longest phrase:
@@ -256,13 +266,17 @@ async fn the_longest_naming_phrase_chooses_who_answers() {
     ask(&w, a, attach(WREN)).await;
     drain(&w, a).await;
 
-    ask(&w, a, say("Old Orrin, the tally and the wedges?")).await;
     assert_eq!(
-        the_answer(&drain(&w, a).await, "Old Orrin"),
+        the_answer(
+            &said(&w, a, "Old Orrin, the tally and the wedges?").await,
+            "Old Orrin"
+        ),
         "Driven from within."
     );
-    ask(&w, a, say("Orrin, the wedges?")).await;
-    assert_eq!(the_answer(&drain(&w, a).await, "Orrin"), "Orrin waits.");
+    assert_eq!(
+        the_answer(&said(&w, a, "Orrin, the wedges?").await, "Orrin"),
+        "Orrin waits."
+    );
 }
 
 /// B4: asked what it is, a being gives the fixed true statement, never a
@@ -278,9 +292,8 @@ async fn asked_what_it_is_a_being_answers_truly() {
         "Orrin, are you an AI? And the tally?",
         "Is anyone here real?",
     ] {
-        ask(&w, a, say(text)).await;
         assert_eq!(
-            the_answer(&drain(&w, a).await, "Orrin"),
+            the_answer(&said(&w, a, text).await, "Orrin"),
             "Orrin is not a player, an agent, a model or a person. It is part of the world's \
              content: fixed lines that its writers gave it, reviewed like any place, and chosen \
              by matching words in what is said to it. The server keeps nothing said to it; what \
