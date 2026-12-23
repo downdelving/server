@@ -80,6 +80,9 @@ pub struct Feature {
     /// What `mark` shows the one who marks it, trimmed; `None` for a
     /// feature that takes no mark.
     pub mark: Option<String>,
+    /// What `examine` shows a character who has marked it, trimmed; `None`
+    /// if the content gives a marker nothing more to find.
+    pub marked: Option<String>,
 }
 
 impl Feature {

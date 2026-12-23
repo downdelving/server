@@ -105,6 +105,13 @@ pub struct FeatureFile {
     /// no control character or line break. Optional.
     #[serde(default)]
     pub mark: Option<String>,
+    /// What `examine` shows a character who has marked this feature, after
+    /// its text: what of its own mark it finds there, in the second person,
+    /// such as "Your stroke is there, the palest on the post." Only a
+    /// feature with a `mark` may have one. Held to the rules for `mark`.
+    /// Optional.
+    #[serde(default)]
+    pub marked: Option<String>,
 }
 
 /// Front matter of `characters/<slug>.md`, a played character. The body is
