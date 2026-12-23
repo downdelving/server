@@ -106,7 +106,8 @@ pub struct Report {
 /// more than 40 characters, or holds a phrase of [`crate::format::WHAT_IT_IS`]; whose
 /// `place` is not a place; with a phrase not of B1's shape or holding a
 /// phrase of [`crate::format::WHAT_IT_IS`]; with a topic with no words or a blank line; a
-/// line over [`LINE_MAX`] characters; more than three beings in a place.
+/// line over [`LINE_MAX`] characters, or holding a control character or line
+/// break; more than three beings in a place.
 ///
 /// Findings: a place, character or being with an empty description; a place
 /// with no exits; more than one played character (the milestone plays the
@@ -613,12 +614,15 @@ impl Loader {
         being
     }
 
-    /// A being's line: not blank, and no longer than a `say` (B5).
+    /// A being's line: not blank, no longer than a `say` (B5), and one line
+    /// with no control character, as a mark line is.
     fn check_line(&mut self, rel: &str, what: &str, line: &str) {
         if line.trim().is_empty() {
             self.error(rel, format!("{what} is empty"));
         } else if line.chars().count() > LINE_MAX {
             self.error(rel, format!("{what} is longer than {LINE_MAX} characters"));
+        } else if has_control_or_line_break(line) {
+            self.error(rel, format!("{what} has a control character or line break"));
         }
     }
 
@@ -1984,6 +1988,32 @@ mod tests {
             assert!(
                 has(&e, "`name` has space at either end"),
                 "{bad_name}: {e:?}"
+            );
+        }
+    }
+
+    /// A being's lines are shown quoted, one line each, as a mark line is:
+    /// a line break or other control character in one is an error.
+    #[test]
+    fn a_line_with_a_line_break_or_control_character_is_an_error() {
+        for bad_line in ["Every digger\\nserver out: x", "Every\\u0007 digger"] {
+            let bad = ORRIN.replace("Every digger has a column.", bad_line);
+            let e = errors(&Tree::valid_with(&[("beings/orrin.md", &bad)]));
+            assert!(
+                has(
+                    &e,
+                    "beings/orrin.md: a topic's `line` has a control character or line break"
+                ),
+                "{bad_line}: {e:?}"
+            );
+            let bad = ORRIN.replace("Orrin waits.", bad_line);
+            let e = errors(&Tree::valid_with(&[("beings/orrin.md", &bad)]));
+            assert!(
+                has(
+                    &e,
+                    "beings/orrin.md: `idle` has a control character or line break"
+                ),
+                "{bad_line}: {e:?}"
             );
         }
     }
