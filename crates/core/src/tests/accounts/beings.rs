@@ -279,6 +279,77 @@ async fn the_longest_naming_phrase_chooses_who_answers() {
     );
 }
 
+/// B2: a being with an empty description is still shown, since the fixed
+/// words say it is not a player, but with those words alone and no empty
+/// part after them.
+#[tokio::test]
+async fn a_being_with_an_empty_description_is_shown_by_the_fixed_words_alone() {
+    let mut world = with_beings();
+    world
+        .beings
+        .get_mut("beings/a-orrin")
+        .unwrap()
+        .description
+        .clear();
+    let store = SharedStore::default();
+    let (w, _t, _ticks) = begin_with(world, &store, limits(), policy());
+    let a = opened(&w, "acct-a").await;
+    ask(&w, a, attach(WREN)).await;
+    let looked = ask(&w, a, Request::Look).await;
+    let beings = of_kind(&looked.events, Kind::Being);
+    assert_eq!(beings.len(), 2, "{}", text(&looked));
+    assert_eq!(beings[0].parts.len(), 1, "{}", text(&looked));
+    assert!(
+        beings[0].parts[0]
+            .text
+            .starts_with("Orrin is here, a being of the world"),
+        "{}",
+        text(&looked)
+    );
+    assert_eq!(beings[1].parts.len(), 2, "{}", text(&looked));
+}
+
+/// B3: when beings are named by phrases of the same length, or none is
+/// named and several would answer, the first by identifier answers.
+#[tokio::test]
+async fn a_tie_goes_to_the_first_being_by_identifier() {
+    let mut world = pool(1);
+    for b in [
+        being(
+            "beings/b-hollin",
+            "Hollin",
+            &["keeper"],
+            &[(&["tally"], "Hollin's column.")],
+        ),
+        being(
+            "beings/a-ash",
+            "Ash",
+            &["keeper"],
+            &[(&["tally"], "Ash's column.")],
+        ),
+    ] {
+        world.beings.insert(b.id.clone(), b);
+    }
+    let store = SharedStore::default();
+    let (w, _t, _ticks) = begin_with(world, &store, limits(), policy());
+    let a = opened(&w, "acct-a").await;
+    ask(&w, a, attach(WREN)).await;
+    drain(&w, a).await;
+
+    assert_eq!(
+        the_answer(&said(&w, a, "Keeper, the tally?").await, "Ash"),
+        "Ash's column."
+    );
+    assert_eq!(
+        the_answer(&said(&w, a, "The tally?").await, "Ash"),
+        "Ash's column."
+    );
+    assert_eq!(
+        the_answer(&said(&w, a, "Hollin, the tally?").await, "Hollin"),
+        "Hollin's column."
+    );
+}
+
 /// B4: asked what it is, a being gives the fixed true statement, never a
 /// line, named or alone with it.
 #[tokio::test]

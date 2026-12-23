@@ -561,6 +561,27 @@ fn refusal(tag: Tag, text: &str) -> Event {
     Event::new(Kind::Refusal, tag, Voice::Server, text)
 }
 
+/// What a place shows of `being` (RFD 0045 B2): the fixed words saying it
+/// is not a player, then its description, if it has one. A being with an
+/// empty description is still shown, by the fixed words alone.
+fn being_event(being: &downdelving_content::Being) -> Event {
+    let event = Event::new(
+        Kind::Being,
+        Tag::In,
+        Voice::World,
+        format!(
+            "{} is here, a being of the world: its words are lines written for \
+             it, not a player's. Say its name to speak to it.",
+            being.name
+        ),
+    );
+    if being.description.is_empty() {
+        event
+    } else {
+        event.text(being.description.clone())
+    }
+}
+
 impl WorldLoop {
     /// The session count and the account's own are checked before anything
     /// is made, so a refusal changes nothing (F5).
@@ -885,19 +906,7 @@ impl WorldLoop {
     fn place_events(&self, character: &str) -> Vec<Event> {
         let mut events = vec![self.place_event(character)];
         for b in self.world.beings_in(&self.place_of(character)) {
-            events.push(
-                Event::new(
-                    Kind::Being,
-                    Tag::In,
-                    Voice::World,
-                    format!(
-                        "{} is here, a being of the world: its words are lines written for \
-                         it, not a player's. Say its name to speak to it.",
-                        b.name
-                    ),
-                )
-                .text(b.description.clone()),
-            );
+            events.push(being_event(b));
         }
         events
     }
