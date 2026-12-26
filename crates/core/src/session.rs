@@ -914,9 +914,11 @@ impl WorldLoop {
     /// What a being in `character`'s place answers `text`, if one does
     /// (RFD 0045 B3, B4): of those that would answer, the one named by the
     /// longest naming phrase, ties to the first by identifier; if none is
-    /// named, the first by identifier. One answer at most.
+    /// named, the first by identifier. One answer at most. Speech that names
+    /// another character is meant for it, so it is not spoken to a being
+    /// alone: only a being named in it answers.
     fn being_answer(&self, character: &str, text: &str) -> Option<Event> {
-        let alone = self.present(character).is_empty();
+        let alone = self.present(character).is_empty() && !self.names_another(character, text);
         let place = self.place_of(character);
         let mut chosen: Option<(&downdelving_content::Being, downdelving_content::Answer<'_>)> =
             None;
@@ -952,6 +954,18 @@ impl WorldLoop {
             )
             .quoted(line),
         )
+    }
+
+    /// Whether `text` names a character of the world other than `character`,
+    /// by its name split as speech is, present or not.
+    fn names_another(&self, character: &str, text: &str) -> bool {
+        let said = downdelving_content::format::speech_words(text);
+        self.world
+            .characters
+            .values()
+            .filter(|c| c.id != character)
+            .map(|c| downdelving_content::format::speech_words(&c.name))
+            .any(|name| downdelving_content::format::holds_phrase(&said, &name))
     }
 
     /// What `character` is shown of its place, by `look` and wherever a
