@@ -256,6 +256,38 @@ async fn unnamed_a_being_answers_only_a_speaker_alone_with_it() {
     assert!(of_kind(&greeted, Kind::Answer).is_empty());
 }
 
+/// Speech that names another character, and no being, is meant for that
+/// character: a being keeps quiet even to a speaker alone with it, whether
+/// or not the one named is present. The speaker's own name does not count,
+/// and a being named as well still answers.
+#[tokio::test]
+async fn unnamed_a_being_keeps_quiet_when_another_character_is_named() {
+    let store = SharedStore::default();
+    let (w, _t, _ticks) = begin_with(with_beings(), &store, limits(), policy());
+    let a = opened(&w, "acct-a").await;
+    ask(&w, a, attach(WREN)).await;
+    drain(&w, a).await;
+
+    for text in ["Rook, who keeps the tally?", "Rook, are you an AI?"] {
+        let asked = said(&w, a, text).await;
+        assert!(of_kind(&asked, Kind::Answer).is_empty(), "{text}");
+    }
+    assert_eq!(
+        the_answer(
+            &said(&w, a, "I'm Wren. Who keeps the tally?").await,
+            "Orrin"
+        ),
+        "Every digger has a column."
+    );
+    assert_eq!(
+        the_answer(
+            &said(&w, a, "Rook, Orrin: who keeps the tally?").await,
+            "Orrin"
+        ),
+        "Every digger has a column."
+    );
+}
+
 /// B3: one answer to a `say`, from the being named by the longest phrase:
 /// "Old Orrin" reaches Old Orrin, not Orrin.
 #[tokio::test]
