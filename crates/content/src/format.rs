@@ -164,6 +164,8 @@ pub struct BeingFile {
 #[serde(deny_unknown_fields)]
 pub struct TopicFile {
     /// The words that ask about it, each a [`is_being_word`]. At least one.
+    /// Each is also asked by its last word said as a plural
+    /// ([`holds_topic_phrase`]), so "column" needs no "columns" beside it.
     pub words: Vec<String>,
     /// What the being answers. At most [`LINE_MAX`] characters.
     pub line: String,
@@ -236,6 +238,29 @@ pub fn is_being_word(s: &str) -> bool {
 /// in matching speech and in `check` alike.
 pub fn holds_phrase(words: &[String], phrase: &[String]) -> bool {
     !phrase.is_empty() && words.windows(phrase.len()).any(|w| w == phrase)
+}
+
+/// Whether a topic's `phrase` occurs in `words`: as [`holds_phrase`] finds
+/// it, or with its last word said as a plural (see [`is_said_as`]). Only
+/// topics are read this way; names and [`WHAT_IT_IS`] are matched as written.
+pub fn holds_topic_phrase(words: &[String], phrase: &[String]) -> bool {
+    let Some((last, rest)) = phrase.split_last() else {
+        return false;
+    };
+    words.windows(phrase.len()).any(|w| {
+        let (said, before) = w.split_last().expect("a window holds a word");
+        before == rest && is_said_as(said, last)
+    })
+}
+
+/// Whether `said` is `word`, or `word` as a plural: with `s` or `es` added,
+/// or with a final `y` said as `ies`.
+fn is_said_as(said: &str, word: &str) -> bool {
+    let ending = said.strip_prefix(word);
+    let ies = word
+        .strip_suffix('y')
+        .and_then(|stem| said.strip_prefix(stem));
+    matches!(ending, Some("" | "s" | "es")) || ies == Some("ies")
 }
 
 /// The first phrase of [`WHAT_IT_IS`] that `words` hold (B4), so matching

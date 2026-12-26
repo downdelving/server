@@ -215,12 +215,13 @@ impl Being {
 
 impl Topic {
     /// How many words its longest phrase found in `said` has, or `None` if
-    /// `said` holds none of them.
+    /// `said` holds none of them. A phrase's last word may be said as a
+    /// plural ([`format::holds_topic_phrase`]).
     fn longest_phrase_in(&self, said: &[String]) -> Option<usize> {
         self.words
             .iter()
             .map(|w| format::speech_words(w))
-            .filter(|phrase| format::holds_phrase(said, phrase))
+            .filter(|phrase| format::holds_topic_phrase(said, phrase))
             .map(|phrase| phrase.len())
             .max()
     }
@@ -426,6 +427,40 @@ mod tests {
             Some(Answer::Line("Idle."))
         );
         assert_eq!(o.answer("Orrinson, the tally?", false), None);
+    }
+
+    /// "Who pays for the columns?" asks about "pay" and "column": a topic
+    /// phrase's last word may be said with `s` or `es` on it, or with a
+    /// final `y` said as `ies`. Nothing else is folded.
+    #[test]
+    fn a_topic_phrase_matches_with_its_last_word_said_as_a_plural() {
+        let o = orrin();
+        let tally = Some(Answer::Line("Tally line."));
+        assert_eq!(o.answer("Orrin, what of the tallies?", false), tally);
+        assert_eq!(o.answer("Orrin, why the first waters?", false), tally);
+        assert_eq!(o.answer("Who keeps the tallies?", true), tally);
+        assert_eq!(
+            o.answer("Orrin, the tally posts?", false),
+            Some(Answer::Line("Wedges line."))
+        );
+        assert_eq!(
+            o.answer("Orrin, the tally postes?", false),
+            Some(Answer::Line("Wedges line."))
+        );
+        // Only the last word of a phrase, and only those endings.
+        let idle = Some(Answer::Line("Idle."));
+        assert_eq!(o.answer("Orrin, why the firsts water?", false), idle);
+        assert_eq!(o.answer("Orrin, tallys?", false), tally);
+        assert_eq!(o.answer("Orrin, tallied?", false), idle);
+        assert_eq!(o.answer("Orrin, the wedge?", false), idle);
+    }
+
+    /// A name is matched as written: a plural ending does not name a being.
+    #[test]
+    fn a_name_said_with_a_plural_ending_names_nothing() {
+        let o = orrin();
+        assert_eq!(o.named_by("Orrins, the tally?"), None);
+        assert_eq!(o.answer("Orrins, the tally?", false), None);
     }
 
     #[test]
