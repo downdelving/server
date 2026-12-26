@@ -48,14 +48,18 @@ async fn the_tag_is_tested_then_the_check_runs_then_the_command() {
     assert!(text(&refused).contains("unattached"), "{}", text(&refused));
 
     // The check comes before the built-in part: a character another account
-    // holds is refused under the act, and the refusal says nothing of that
-    // account (Y2).
+    // holds is refused under the act. The refusal says why a character is
+    // usually not free, and nothing of which account holds it (Y2).
     assert_eq!(ask(&w, b, attach(WALKER)).await.status, Status::Done);
     let refused = ask(&w, a, attach(WALKER)).await;
     assert_eq!(refused.status, Status::Refused);
     let said = text(&refused);
     assert!(
-        said.starts_with("server out: The act play was refused for this account on\n.. > Walker"),
+        said.starts_with(
+            "server out: The act play was refused for now: this account may not play\n\
+             .. > Walker\n\
+             .. Another account may be playing it, or holding it since it detached."
+        ),
         "{said}"
     );
     assert!(!said.contains("acct-b"), "{said}");
