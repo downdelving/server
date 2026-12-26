@@ -63,10 +63,11 @@
 //!
 //! *Arrival and leaving* (W9: "One line that the character is no longer
 //! there, the same however it left, and one when it returns"). A character
-//! leaves its place's line by going through an exit, by detach, by its
-//! session's close, by its lease's lapse (shown when the lapse is committed,
-//! which may be long after) and by leaving the world in a swap; all give the
-//! same line. It arrives by an exit, by an attach that is not a takeover and
+//! goes away from its place by detach, by its session's close, by its
+//! lease's lapse (shown when the lapse is committed, which may be long
+//! after) and by leaving the world in a swap; all give the same line, so
+//! none says why. Going through an exit is not going away: its line names
+//! the exit, as the mover's own does, so those left can follow. It arrives by an exit, by an attach that is not a takeover and
 //! by its session's return; all give the same line. A takeover gives neither,
 //! since the character is never away. Only sessions whose characters are
 //! present in that place are told, never the character's own: a character
@@ -1030,14 +1031,27 @@ impl WorldLoop {
         )
     }
 
-    /// The line those present see when `character` leaves, the same however
-    /// it left (W9).
+    /// The line those present see when `character` goes away, by lapsing,
+    /// detaching or closing: the same however it went, so it says nothing
+    /// of why (W9).
     fn leaving(&self, character: &str) -> Event {
         Event::new(
             Kind::Leaving,
             Tag::In,
             Voice::World,
             format!("{} is no longer here.", self.name_of(character)),
+        )
+    }
+
+    /// The line those present see when `character` leaves by the exit
+    /// `exit`: the exit's name, as the mover's own "You go" line gives it,
+    /// so whoever is left can follow.
+    fn going(&self, character: &str, exit: &str) -> Event {
+        Event::new(
+            Kind::Leaving,
+            Tag::In,
+            Voice::World,
+            format!("{} goes {exit}.", self.name_of(character)),
         )
     }
 
@@ -1716,7 +1730,7 @@ impl WorldLoop {
         self.commit(vec![(character.to_string(), to.clone())])?;
         let account = self.accounts[&session].account.clone();
         self.count_move(&account);
-        let (left, came) = (self.leaving(character), self.arrival(character));
+        let (left, came) = (self.going(character, &name), self.arrival(character));
         self.tell_place(&from, character, &left);
         self.tell_place(&to, character, &came);
         let mut events = vec![Event::new(

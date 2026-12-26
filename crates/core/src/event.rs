@@ -151,8 +151,9 @@ pub enum Kind {
     /// That a character is now present in the place: it came in, was
     /// attached, or came back (RFD 0012 W9, W16).
     Arrival,
-    /// That a character is no longer present in the place, the same however
-    /// it left: through an exit, detached, closed or lapsed (W9).
+    /// That a character is no longer present in the place: through an exit,
+    /// which the line names, or gone away by detach, close or lapse, which
+    /// all give the same line (W9).
     Leaving,
     /// A command refused, to its sender alone (W13). Nothing changed.
     Refusal,
