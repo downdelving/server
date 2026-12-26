@@ -460,7 +460,7 @@ fn a_scratch_instance_through_the_front_door_with_two_project_accounts() {
     assert!(text.contains("First Room"), "{text}");
     let (text, outcome) = play(&mut b, "attach", json!({"character": "characters/walker"}));
     assert_eq!(outcome, "refused", "{text}");
-    assert!(text.contains("refused for this account"), "{text}");
+    assert!(text.contains("this account may not play"), "{text}");
     assert!(!text.contains("characters/walker"), "offered: {text}");
     said.push(text);
     // A is told nothing of B's refusal: its wait holds only the world.

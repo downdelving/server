@@ -1396,7 +1396,10 @@ impl WorldLoop {
 
     /// A refusal by the check, which says which act was refused and nothing
     /// about any other account (0009 Y2). A refused `attach` still names
-    /// what the account may attach to (W8).
+    /// what the account may attach to (W8). Refused a character that exists,
+    /// it says what usually stops one being free, but not whether that is
+    /// so here or which account holds it: the list that follows already
+    /// leaves it out.
     fn refused(
         &mut self,
         session: SessionId,
@@ -1437,9 +1440,10 @@ impl WorldLoop {
                 (Request::Attach { .. }, Subject::Character(c)) => {
                     let line = refusal(
                         tag,
-                        &format!("The act {act} was refused for this account on"),
+                        &format!("The act {act} was refused for now: this account may not play"),
                     )
-                    .quoted(self.name_of(c));
+                    .quoted(self.name_of(c))
+                    .text("Another account may be playing it, or holding it since it detached.");
                     return self.refuse_attach(session, line);
                 }
                 _ => refusal(
