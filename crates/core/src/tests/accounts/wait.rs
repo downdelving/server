@@ -94,14 +94,33 @@ async fn arrival_and_leaving_reach_a_waiter_in_that_place_only() {
     assert_eq!(went.status, Status::Done);
     // The mover is told its own going, and nothing of itself.
     assert!(!text(&went).contains("Wren"), "{}", text(&went));
-    assert_eq!(
-        lines(&drain(&w, a).await),
-        "world in: Wren is no longer here.\n"
-    );
+    assert_eq!(lines(&drain(&w, a).await), "world in: Wren goes east.\n");
     assert_eq!(lines(&drain(&w, c).await), "world in: Wren is here.\n");
     assert!(drain(&w, b).await.is_empty());
     // An unattached session is in no place.
     assert!(drain(&w, idle).await.is_empty());
+}
+
+/// Those left behind by `go` see which exit the character took, in the
+/// words the mover's own line uses, so they can follow it; the line is
+/// still a leaving.
+#[tokio::test]
+async fn going_by_an_exit_names_the_exit() {
+    let store = SharedStore::default();
+    let (w, _t, _ticks) = begin(pool3(), &store, limits());
+    let a = opened(&w, "acct-a").await;
+    let b = opened(&w, "acct-b").await;
+    assert_eq!(ask(&w, a, attach(WALKER)).await.status, Status::Done);
+    assert_eq!(ask(&w, b, attach(WREN)).await.status, Status::Done);
+    assert!(!drain(&w, a).await.is_empty());
+
+    assert_eq!(ask(&w, b, go("east")).await.status, Status::Done);
+    let seen = drain(&w, a).await;
+    assert_eq!(lines(&seen), "world in: Wren goes east.\n");
+    assert_eq!(
+        (seen[0].kind, seen[0].tag, seen[0].voice.name()),
+        (Kind::Leaving, Tag::In, "world")
+    );
 }
 
 /// W16: `wait 0` asks without waiting, and an unattached session's wait
@@ -168,7 +187,7 @@ async fn a_sleeping_wait_blocks_nobody_and_ends_three_ways() {
     assert_eq!(ask(&w, b, go("east")).await.status, Status::Done);
     let woke = waiter.await.unwrap().unwrap();
     assert_eq!(woke.status, Status::Done);
-    assert_eq!(lines(&woke.events), "world in: Wren is no longer here.\n");
+    assert_eq!(lines(&woke.events), "world in: Wren goes east.\n");
 
     // At the timeout, with none.
     let (fire, timeout) = oneshot::channel::<()>();
@@ -299,10 +318,7 @@ async fn overflow_gives_one_count() {
         lines(&first.events[..1])
     );
     // The oldest went: what is left begins with a leaving, not the arrival.
-    assert_eq!(
-        lines(&first.events[1..2]),
-        "world in: Wren is no longer here.\n"
-    );
+    assert_eq!(lines(&first.events[1..2]), "world in: Wren goes east.\n");
     let rest = drain(&w, a).await;
     assert_eq!(first.events.len() - 1 + rest.len(), DEPTH);
     // Told once.
@@ -315,7 +331,8 @@ async fn overflow_gives_one_count() {
 }
 
 /// W9: those present see one line that a character is no longer there, the
-/// same however it left, and one when it returns; a takeover shows neither.
+/// same however it went away, and one when it returns; a takeover shows
+/// neither. Going by an exit is not going away: it names the exit.
 #[tokio::test]
 async fn leaving_is_the_same_however_it_left() {
     let store = SharedStore::default();
@@ -335,7 +352,10 @@ async fn leaving_is_the_same_however_it_left() {
     assert_eq!(lines(&drain(&w, watcher).await), here);
     // Through an exit, and back.
     assert_eq!(ask(&w, a, go("east")).await.status, Status::Done);
-    assert_eq!(lines(&drain(&w, watcher).await), gone);
+    assert_eq!(
+        lines(&drain(&w, watcher).await),
+        "world in: Walker goes east.\n"
+    );
     assert_eq!(ask(&w, a, go("west")).await.status, Status::Done);
     assert_eq!(lines(&drain(&w, watcher).await), here);
     // Taken over by another session of the account: never away, so nothing.
