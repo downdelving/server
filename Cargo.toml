@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/core", "crates/content", "crates/store", "crates/downdelving", "crates/porter"]
+members = ["crates/core", "crates/content", "crates/store", "crates/downdelving", "crates/porter", "crates/scratch"]
 
 [workspace.package]
 version = "0.1.0"
@@ -12,6 +12,7 @@ publish = false
 [workspace.dependencies]
 downdelving-content = { path = "crates/content" }
 downdelving-core = { path = "crates/core" }
+downdelving-scratch = { path = "crates/scratch" }
 downdelving-store = { path = "crates/store" }
 p256 = { version = "0.14", default-features = false, features = ["ecdsa"] }
 rusqlite = { version = "0.43", features = ["bundled"] }

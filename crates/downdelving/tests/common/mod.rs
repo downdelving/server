@@ -61,7 +61,7 @@ impl Scratch {
     /// (a LazyFS mount, for the use log's crash test).
     pub fn new_in(base: &Path, tag: &str) -> Scratch {
         // Short, because a Unix socket's path is limited to about 100 bytes.
-        let root = base.join(format!("dd-{tag}-{}", std::process::id()));
+        let root = base.join(format!("dd-{tag}-{}", downdelving_scratch::process_tag()));
         let _ = fs::remove_dir_all(&root);
         let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixture/world");
         copy_tree(&fixture, &root.join("world"));
@@ -394,7 +394,10 @@ pub fn second_device_with(
         if fs::metadata(&base).ok()?.dev() == here {
             return None;
         }
-        let dir = base.join(format!("dd-second-{tag}-{}", std::process::id()));
+        let dir = base.join(format!(
+            "dd-second-{tag}-{}",
+            downdelving_scratch::process_tag()
+        ));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).ok()?;
         Some(dir)

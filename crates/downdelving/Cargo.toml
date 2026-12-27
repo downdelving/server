@@ -18,6 +18,7 @@ tokio = { workspace = true, features = ["rt", "net", "io-util", "signal", "sync"
 toml.workspace = true
 
 [dev-dependencies]
+downdelving-scratch.workspace = true
 # tests/unattended.rs: a store made inconsistent, for `recover` to refuse.
 rusqlite.workspace = true
 

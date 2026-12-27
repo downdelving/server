@@ -572,7 +572,8 @@ impl Drop for Rig {
 impl Rig {
     pub fn new(tag: &str) -> Rig {
         // Short: a Unix socket's path is limited to about 100 bytes.
-        let root = std::env::temp_dir().join(format!("ddp-{tag}-{}", std::process::id()));
+        let root =
+            std::env::temp_dir().join(format!("ddp-{tag}-{}", downdelving_scratch::process_tag()));
         let _ = fs::remove_dir_all(&root);
         let server_data = root.join("s");
         let porter_data = root.join("p");

@@ -34,5 +34,8 @@ ureq.workspace = true
 # Zeroing secrets after use (RFD 0019 M7).
 zeroize.workspace = true
 
+[dev-dependencies]
+downdelving-scratch.workspace = true
+
 [lints]
 workspace = true

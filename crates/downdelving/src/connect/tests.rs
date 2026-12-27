@@ -16,7 +16,10 @@ struct Dir(PathBuf);
 
 impl Dir {
     fn new(tag: &str) -> Dir {
-        let d = std::env::temp_dir().join(format!("dd-connect-{tag}-{}", std::process::id()));
+        let d = std::env::temp_dir().join(format!(
+            "dd-connect-{tag}-{}",
+            downdelving_scratch::process_tag()
+        ));
         let _ = fs::remove_dir_all(&d);
         fs::create_dir_all(&d).unwrap();
         Dir(d)

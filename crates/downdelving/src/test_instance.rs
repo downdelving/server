@@ -950,7 +950,8 @@ mod tests {
             return;
         };
         let root = second.0.clone();
-        let base = std::env::temp_dir().join(format!("dd-begin-{}", std::process::id()));
+        let base =
+            std::env::temp_dir().join(format!("dd-begin-{}", downdelving_scratch::process_tag()));
         let _ = fs::remove_dir_all(&base);
         let data = base.join("data");
         mark_new(&data, &root, ID, 1_765_000_000).unwrap();
@@ -981,7 +982,10 @@ mod tests {
         // ledger refuses it (P32) after both directories were made, and
         // `begin` removes them, so no half-made instance is left (the
         // review of #48).
-        let base = std::env::temp_dir().join(format!("dd-begin-undo-{}", std::process::id()));
+        let base = std::env::temp_dir().join(format!(
+            "dd-begin-undo-{}",
+            downdelving_scratch::process_tag()
+        ));
         let _ = fs::remove_dir_all(&base);
         let root = base.join("root");
         fs::create_dir_all(&root).unwrap();

@@ -57,7 +57,10 @@ impl Drop for Data {
     }
 }
 fn data(tag: &str) -> Data {
-    let d = std::env::temp_dir().join(format!("dd-porter-snap-{tag}-{}", std::process::id()));
+    let d = std::env::temp_dir().join(format!(
+        "dd-porter-snap-{tag}-{}",
+        downdelving_scratch::process_tag()
+    ));
     let _ = fs::remove_dir_all(&d);
     fs::create_dir_all(&d).unwrap();
     Data(d)
