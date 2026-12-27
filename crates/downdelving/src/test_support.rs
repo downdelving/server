@@ -42,7 +42,10 @@ fn second_device_with(tag: &str, env: impl Fn(&str) -> Option<OsString>) -> Opti
         if fs::metadata(&base).ok()?.dev() == here {
             return None;
         }
-        let dir = base.join(format!("dd-unit-second-{tag}-{}", std::process::id()));
+        let dir = base.join(format!(
+            "dd-unit-second-{tag}-{}",
+            downdelving_scratch::process_tag()
+        ));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).ok()?;
         Some(dir)

@@ -422,7 +422,10 @@ pub(crate) mod tests {
         }
     }
     fn data(tag: &str) -> Data {
-        let d = std::env::temp_dir().join(format!("dd-allow-{tag}-{}", std::process::id()));
+        let d = std::env::temp_dir().join(format!(
+            "dd-allow-{tag}-{}",
+            downdelving_scratch::process_tag()
+        ));
         let _ = fs::remove_dir_all(&d);
         fs::create_dir_all(&d).unwrap();
         Data(d)

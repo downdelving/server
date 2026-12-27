@@ -374,7 +374,10 @@ struct Tmp(PathBuf);
 
 impl Tmp {
     fn new(tag: &str) -> Tmp {
-        let root = std::env::temp_dir().join(format!("dd-rf-{tag}-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!(
+            "dd-rf-{tag}-{}",
+            downdelving_scratch::process_tag()
+        ));
         let _ = fs::remove_dir_all(&root);
         DirBuilder::new().mode(0o700).create(&root).unwrap();
         // Links resolved, so that paths compare as `prepare` sees them.

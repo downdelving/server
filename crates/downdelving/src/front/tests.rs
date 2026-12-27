@@ -155,7 +155,10 @@ fn fixture_set(
     gate: Option<Gate>,
     settings: downdelving_core::Settings,
 ) -> Fixture {
-    let dir = std::env::temp_dir().join(format!("dd-front-{tag}-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!(
+        "dd-front-{tag}-{}",
+        downdelving_scratch::process_tag()
+    ));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
     fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
@@ -1060,7 +1063,10 @@ impl Drop for Gone {
 
 #[test]
 fn the_log_keeps_thirty_days() {
-    let dir = std::env::temp_dir().join(format!("dd-front-prune-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!(
+        "dd-front-prune-{}",
+        downdelving_scratch::process_tag()
+    ));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
     let _gone = Gone(dir.clone());
@@ -1111,7 +1117,10 @@ fn the_log_keeps_thirty_days() {
 
 #[test]
 fn a_link_in_the_logs_place_is_refused() {
-    let dir = std::env::temp_dir().join(format!("dd-front-link-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!(
+        "dd-front-link-{}",
+        downdelving_scratch::process_tag()
+    ));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
     let _gone = Gone(dir.clone());
@@ -2019,8 +2028,12 @@ async fn a_message_holding_a_pass_is_answered_after_the_fixed_delay() {
 /// has been revoked, so such messages cannot go past the rate.
 #[tokio::test]
 async fn a_message_holding_a_pass_counts_toward_the_rate() {
+    // Each refusal waits the failure delay, so a short one lets all six
+    // messages fall in one second. Not too short: the pass's own lookup
+    // has only that long, and 1ms ran out under a full parallel run, so
+    // the pass was refused as unavailable.
     let mut l = limits();
-    l.failure_delay = Duration::from_millis(1);
+    l.failure_delay = Duration::from_millis(100);
     let f = fixture("w12-rate", l);
     f.passes.set(&pass(1), Ok(ACCOUNT));
     let mut c = f.open(&pass(1)).await;
@@ -2144,7 +2157,10 @@ fn real(tag: &str, limits: Limits) -> Option<Real> {
     use downdelving_store::ledger::{self, PASS_HASH_FN, Record};
 
     let second = crate::test_support::second_device(tag)?;
-    let dir = std::env::temp_dir().join(format!("dd-front-ledger-{tag}-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!(
+        "dd-front-ledger-{tag}-{}",
+        downdelving_scratch::process_tag()
+    ));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
     let ledger_dir = crate::test_support::SecondDir(dir.clone());

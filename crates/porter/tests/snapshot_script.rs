@@ -86,8 +86,10 @@ fn allowlist_with(dids: &[&str]) -> String {
 
 impl World {
     fn new(tag: &str) -> World {
-        let root =
-            std::env::temp_dir().join(format!("dd-porter-script-{tag}-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!(
+            "dd-porter-script-{tag}-{}",
+            downdelving_scratch::process_tag()
+        ));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(root.join("up")).unwrap();
         fs::create_dir_all(root.join("data")).unwrap();

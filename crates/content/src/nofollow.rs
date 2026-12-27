@@ -178,7 +178,10 @@ mod tests {
     }
 
     fn dir(tag: &str) -> Dir {
-        let d = std::env::temp_dir().join(format!("dd-nofollow-{tag}-{}", std::process::id()));
+        let d = std::env::temp_dir().join(format!(
+            "dd-nofollow-{tag}-{}",
+            downdelving_scratch::process_tag()
+        ));
         let _ = fs::remove_dir_all(&d);
         fs::create_dir_all(&d).unwrap();
         Dir(fs::canonicalize(&d).unwrap())

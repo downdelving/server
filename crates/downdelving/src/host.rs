@@ -660,7 +660,10 @@ mod tests {
     use super::*;
 
     fn dir(tag: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("dd-host-{tag}-{}", std::process::id()));
+        let d = std::env::temp_dir().join(format!(
+            "dd-host-{tag}-{}",
+            downdelving_scratch::process_tag()
+        ));
         let _ = fs::remove_dir_all(&d);
         fs::create_dir_all(&d).unwrap();
         d
