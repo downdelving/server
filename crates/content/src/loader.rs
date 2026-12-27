@@ -996,7 +996,7 @@ mod tests {
             static NEXT: AtomicUsize = AtomicUsize::new(0);
             let dir = std::env::temp_dir().join(format!(
                 "dd-content-{}-{}",
-                std::process::id(),
+                downdelving_scratch::process_tag(),
                 NEXT.fetch_add(1, Ordering::SeqCst)
             ));
             let _ = fs::remove_dir_all(&dir);
@@ -1489,7 +1489,7 @@ mod tests {
             static NEXT: AtomicUsize = AtomicUsize::new(0);
             let dir = std::env::temp_dir().join(format!(
                 "dd-outside-{}-{}",
-                std::process::id(),
+                downdelving_scratch::process_tag(),
                 NEXT.fetch_add(1, Ordering::SeqCst)
             ));
             fs::create_dir_all(&dir).unwrap();

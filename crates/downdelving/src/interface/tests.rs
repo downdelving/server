@@ -106,7 +106,10 @@ impl Drop for Data {
 
 /// A data directory whose snapshot backs [`DID`], fetched a minute ago.
 fn data(tag: &str) -> Data {
-    let d = std::env::temp_dir().join(format!("dd-iface-{tag}-{}", std::process::id()));
+    let d = std::env::temp_dir().join(format!(
+        "dd-iface-{tag}-{}",
+        downdelving_scratch::process_tag()
+    ));
     let _ = fs::remove_dir_all(&d);
     fs::create_dir_all(&d).unwrap();
     good(&d, "a", DID, NOW - 60);

@@ -1155,7 +1155,10 @@ mod tests {
     #[test]
     fn the_test_instance_file_is_read_only_as_a_private_regular_file() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = std::env::temp_dir().join(format!("dd-config-ti-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!(
+            "dd-config-ti-{}",
+            downdelving_scratch::process_tag()
+        ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("test-instance.toml");
@@ -1459,7 +1462,10 @@ mod tests {
 
     #[test]
     fn a_relative_path_is_taken_from_the_configuration_s_directory() {
-        let dir = std::env::temp_dir().join(format!("dd-config-rel-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!(
+            "dd-config-rel-{}",
+            downdelving_scratch::process_tag()
+        ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("sub")).unwrap();
         let path = dir.join("sub/c.toml");

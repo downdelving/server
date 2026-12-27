@@ -709,7 +709,8 @@ mod tests {
 
     #[test]
     fn the_server_exits_non_zero_when_the_world_loop_dies() {
-        let root = std::env::temp_dir().join(format!("dd-dies-{}", std::process::id()));
+        let root =
+            std::env::temp_dir().join(format!("dd-dies-{}", downdelving_scratch::process_tag()));
         let _ = fs::remove_dir_all(&root);
         let world = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixture/world");
         let data = root.join("data");

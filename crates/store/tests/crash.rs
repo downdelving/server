@@ -572,7 +572,10 @@ struct Work {
 
 impl Work {
     fn new(data_base: &Path, second_base: &Path, tag: &str, seed: u64) -> Work {
-        let name = format!("dd-crash-{tag}-{}-{seed:x}", std::process::id());
+        let name = format!(
+            "dd-crash-{tag}-{}-{seed:x}",
+            downdelving_scratch::process_tag()
+        );
         let dirs = Dirs {
             data: data_base.join(&name),
             second: second_base.join(&name),
@@ -1183,7 +1186,7 @@ fn check_boards(
     }
     let copy_dir = std::env::temp_dir().join(format!(
         "dd-crash-boards-{}-{:x}",
-        std::process::id(),
+        downdelving_scratch::process_tag(),
         model.seed
     ));
     let _ = fs::remove_dir_all(&copy_dir);

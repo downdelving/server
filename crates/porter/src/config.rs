@@ -188,7 +188,8 @@ mod tests {
     /// other, is caught when the file is read.
     #[test]
     fn a_link_cannot_make_the_directories_overlap() {
-        let root = std::env::temp_dir().join(format!("ddp-config-{}", std::process::id()));
+        let root =
+            std::env::temp_dir().join(format!("ddp-config-{}", downdelving_scratch::process_tag()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join("server")).unwrap();
         std::os::unix::fs::symlink(root.join("server"), root.join("alias")).unwrap();

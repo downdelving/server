@@ -12,5 +12,8 @@ rustix.workspace = true
 serde.workspace = true
 toml.workspace = true
 
+[dev-dependencies]
+downdelving-scratch.workspace = true
+
 [lints]
 workspace = true

@@ -618,7 +618,10 @@ pub(crate) mod tests {
     }
 
     fn scratch(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("dd-door-{tag}-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!(
+            "dd-door-{tag}-{}",
+            downdelving_scratch::process_tag()
+        ));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();

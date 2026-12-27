@@ -25,7 +25,10 @@ impl Drop for Dir {
 /// A fresh directory with `data/` and `second/` in it, standing for the data
 /// directory and the second location.
 fn dir(tag: &str) -> Dir {
-    let d = std::env::temp_dir().join(format!("dd-ledger-{tag}-{}", std::process::id()));
+    let d = std::env::temp_dir().join(format!(
+        "dd-ledger-{tag}-{}",
+        downdelving_scratch::process_tag()
+    ));
     let _ = fs::remove_dir_all(&d);
     fs::create_dir_all(d.join("data")).unwrap();
     fs::create_dir_all(d.join("second")).unwrap();

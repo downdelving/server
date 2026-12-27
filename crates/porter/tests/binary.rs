@@ -35,7 +35,7 @@ fn free_port() -> u16 {
 }
 
 fn start() -> (Running, u16) {
-    let root = std::env::temp_dir().join(format!("ddp-bin-{}", std::process::id()));
+    let root = std::env::temp_dir().join(format!("ddp-bin-{}", downdelving_scratch::process_tag()));
     let _ = fs::remove_dir_all(&root);
     fs::create_dir_all(root.join("server")).unwrap();
     let port = free_port();

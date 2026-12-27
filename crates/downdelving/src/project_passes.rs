@@ -605,7 +605,10 @@ mod tests {
     }
 
     fn scratch(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("dd-pp-{tag}-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!(
+            "dd-pp-{tag}-{}",
+            downdelving_scratch::process_tag()
+        ));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir

@@ -376,7 +376,10 @@ mod tests {
         }
     }
     fn dir(tag: &str) -> Dir {
-        let d = std::env::temp_dir().join(format!("dd-porter-log-{tag}-{}", std::process::id()));
+        let d = std::env::temp_dir().join(format!(
+            "dd-porter-log-{tag}-{}",
+            downdelving_scratch::process_tag()
+        ));
         let _ = fs::remove_dir_all(&d);
         Dir(d)
     }

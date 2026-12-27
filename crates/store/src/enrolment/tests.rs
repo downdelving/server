@@ -26,7 +26,10 @@ impl Drop for Dir {
 }
 
 fn dir(tag: &str) -> Dir {
-    let d = std::env::temp_dir().join(format!("dd-enrol-{tag}-{}", std::process::id()));
+    let d = std::env::temp_dir().join(format!(
+        "dd-enrol-{tag}-{}",
+        downdelving_scratch::process_tag()
+    ));
     let _ = fs::remove_dir_all(&d);
     fs::create_dir_all(d.join("data")).unwrap();
     fs::create_dir_all(d.join("second")).unwrap();

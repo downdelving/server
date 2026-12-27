@@ -597,7 +597,10 @@ mod tests {
     /// lone newline; through it, the second `open`'s second append fails.
     #[test]
     fn a_torn_line_is_ended_only_with_the_start_that_names_it() {
-        let dir = std::env::temp_dir().join(format!("dd-uselog-torn-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!(
+            "dd-uselog-torn-{}",
+            downdelving_scratch::process_tag()
+        ));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
