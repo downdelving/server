@@ -93,8 +93,8 @@ arguments = [{ name = "item", type = "integer" }]
 
 [[door.tool]]
 name = "say"
-why = "Speech is free text by nature: bounded in length, printable ASCII, never stored, and shown only as the speaker's quoted words."
-arguments = [{ name = "text", type = "text" }]
+why = "Speech is free text by nature: bounded in length, printable ASCII, never stored, and shown only as the speaker's quoted words. `to` is matched against the names of those present and never shown as given: the speech names its listener as the world names it, and a refusal repeats nothing of it."
+arguments = [{ name = "text", type = "text" }, { name = "to", type = "text", required = false }]
 
 [[door.tool]]
 name = "vote"

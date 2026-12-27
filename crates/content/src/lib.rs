@@ -184,12 +184,22 @@ impl Being {
     /// with it; otherwise `None`. Named, or spoken to alone, by text with a
     /// word of [`format::WHAT_IT_IS`], it gives [`Answer::WhatItIs`].
     pub fn answer(&self, text: &str, alone: bool) -> Option<Answer<'_>> {
-        let said = format::speech_words(text);
         let named = self.named_by(text).is_some();
-        if (named || alone) && format::what_it_is_in(&said).is_some() {
+        self.reply(&format::speech_words(text), named, alone)
+    }
+
+    /// What it answers to `text` said to it, as `say`'s `to` names it: as
+    /// [`Being::answer`] does when it is named, so always something.
+    pub fn answer_to(&self, text: &str) -> Answer<'_> {
+        self.reply(&format::speech_words(text), true, false)
+            .unwrap_or(Answer::Line(&self.idle))
+    }
+
+    fn reply(&self, said: &[String], named: bool, alone: bool) -> Option<Answer<'_>> {
+        if (named || alone) && format::what_it_is_in(said).is_some() {
             return Some(Answer::WhatItIs);
         }
-        match self.topic_for(&said) {
+        match self.topic_for(said) {
             Some(t) if named || alone => Some(Answer::Line(&t.line)),
             _ if named => Some(Answer::Line(&self.idle)),
             _ => None,
