@@ -2028,8 +2028,12 @@ async fn a_message_holding_a_pass_is_answered_after_the_fixed_delay() {
 /// has been revoked, so such messages cannot go past the rate.
 #[tokio::test]
 async fn a_message_holding_a_pass_counts_toward_the_rate() {
+    // Each refusal waits the failure delay, so a short one lets all six
+    // messages fall in one second. Not too short: the pass's own lookup
+    // has only that long, and 1ms ran out under a full parallel run, so
+    // the pass was refused as unavailable.
     let mut l = limits();
-    l.failure_delay = Duration::from_millis(1);
+    l.failure_delay = Duration::from_millis(100);
     let f = fixture("w12-rate", l);
     f.passes.set(&pass(1), Ok(ACCOUNT));
     let mut c = f.open(&pass(1)).await;
