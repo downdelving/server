@@ -264,6 +264,27 @@ impl ArgType {
     }
 }
 
+/// Which character keeps `given` from being text, for a refusal (W14): the
+/// first outside printable ASCII, by its code point alone, so nothing of
+/// what was sent is repeated, and what to give for it where there is a
+/// usual stand-in. `None` if every character is printable ASCII.
+pub fn outside_text(given: &str) -> Option<String> {
+    let c = given.chars().find(|c| !(' '..='~').contains(c))?;
+    let what = match c {
+        '\u{2010}'..='\u{2015}' | '\u{2212}' => ", a dash: give - or -- for it instead.",
+        '\u{2018}'..='\u{201f}' | '\u{2032}' | '\u{2033}' => {
+            ", a curly quotation mark: give ' or \" for it instead."
+        }
+        '\u{2026}' => ", an ellipsis: give ... for it instead.",
+        '\u{a0}' | '\u{202f}' => ", a no-break space: give a plain space for it instead.",
+        '\u{2000}'..='\u{200a}' => ", a typographic space: give a plain space for it instead.",
+        '\t' => ", a tab: give a plain space for it instead.",
+        '\n' | '\r' | '\u{2028}' | '\u{2029}' => ", a line break: give it all on one line.",
+        _ => ", which is not printable ASCII.",
+    };
+    Some(format!("It holds U+{:04X}{what}", u32::from(c)))
+}
+
 /// One argument of a command.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Arg {

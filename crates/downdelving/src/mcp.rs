@@ -589,12 +589,20 @@ pub fn parse_table_call(params: &Value) -> Result<(&'static Row, TableCall), Tab
         };
         if taken.is_none() {
             // The value is not repeated (W21; W12: it may hold anything).
-            return bad(format!(
+            // Text refused for a character is told which, by code point.
+            let mut why = format!(
                 "The {} of {} must be {}.",
                 a.name,
                 row.name,
                 a.ty.requirement()
-            ));
+            );
+            if let (table::ArgType::Text { .. }, Some(note)) =
+                (a.ty, v.as_str().and_then(table::outside_text))
+            {
+                why.push(' ');
+                why.push_str(&note);
+            }
+            return bad(why);
         }
     }
     let text = |name: &str| {
@@ -848,6 +856,82 @@ mod tests {
 
     fn call_row(v: &Value) -> Result<(&'static Row, TableCall), TableCallError> {
         parse_table_call(v)
+    }
+
+    /// Text refused for a character outside printable ASCII says which one,
+    /// by its code point alone, never the character itself or any word
+    /// around it, and what to give for it where there is a usual stand-in.
+    /// The first such character is named. A resident whose `say` held an em
+    /// dash was refused and not told why (Dec 27).
+    #[test]
+    fn text_outside_ascii_is_refused_naming_its_first_such_character() {
+        let sentinel = "zebra-quartz-7";
+        let why = |args: Value| {
+            let Err(TableCallError::BadArguments(_, why)) = call_row(&args) else {
+                panic!("{args} was not refused");
+            };
+            assert!(!why.contains(sentinel), "{why}");
+            assert!(why.is_ascii(), "{why}");
+            why
+        };
+        for (text, holds) in [
+            (
+                format!("{sentinel} \u{2014} caf\u{e9}"),
+                "It holds U+2014, a dash: give - or -- for it instead.",
+            ),
+            (
+                format!("{sentinel} \u{2013}"),
+                "It holds U+2013, a dash: give - or -- for it instead.",
+            ),
+            (
+                format!("{sentinel}\u{2019}s"),
+                "It holds U+2019, a curly quotation mark: give ' or \" for it instead.",
+            ),
+            (
+                format!("\u{201c}{sentinel}\u{201d}"),
+                "It holds U+201C, a curly quotation mark: give ' or \" for it instead.",
+            ),
+            (
+                format!("{sentinel}\u{2026}"),
+                "It holds U+2026, an ellipsis: give ... for it instead.",
+            ),
+            (
+                format!("{sentinel}\u{a0}x"),
+                "It holds U+00A0, a no-break space: give a plain space for it instead.",
+            ),
+            (
+                format!("{sentinel}\nx"),
+                "It holds U+000A, a line break: give it all on one line.",
+            ),
+            (
+                format!("{sentinel}\tx"),
+                "It holds U+0009, a tab: give a plain space for it instead.",
+            ),
+            (
+                format!("{sentinel} caf\u{e9}"),
+                "It holds U+00E9, which is not printable ASCII.",
+            ),
+            (
+                format!("{sentinel} \u{202e}x"),
+                "It holds U+202E, which is not printable ASCII.",
+            ),
+        ] {
+            let said = why(json!({"name": "say", "arguments": {"text": text}}));
+            assert!(
+                said.starts_with("The text of say must be 1 to 500 characters"),
+                "{said}"
+            );
+            assert!(said.ends_with(holds), "{said}");
+        }
+        let posted = why(json!({"name": "post", "arguments": {
+            "board": "ic", "title": format!("{sentinel}\u{2014}"), "text": "x"}}));
+        assert!(posted.starts_with("The title of post must be"), "{posted}");
+        assert!(posted.ends_with("It holds U+2014, a dash: give - or -- for it instead."));
+        // Too long, or blank, is refused as before, naming no character.
+        for text in ["x".repeat(501), "   ".to_string()] {
+            let said = why(json!({"name": "say", "arguments": {"text": text}}));
+            assert!(!said.contains("It holds"), "{said}");
+        }
     }
 
     /// RFD 0036 BD1, BD2: the six board tools are read against the table:
