@@ -70,6 +70,14 @@ fn with_beings() -> World {
 fn say(text: &str) -> Request {
     Request::Say {
         text: text.to_string(),
+        to: None,
+    }
+}
+
+fn say_to(to: &str, text: &str) -> Request {
+    Request::Say {
+        text: text.to_string(),
+        to: Some(to.to_string()),
     }
 }
 
@@ -142,7 +150,8 @@ async fn beings_are_shown_with_their_place() {
                 e.parts[0].text,
                 format!(
                     "{name} is here, a being of the world: its words are lines written for it, \
-                     not a player's. Say its name to speak to it."
+                     not a player's. Say its name, or give say with `to` and its name, to \
+                     speak to it."
                 )
             );
             assert_eq!(
@@ -309,6 +318,131 @@ async fn the_longest_naming_phrase_chooses_who_answers() {
         the_answer(&said(&w, a, "Orrin, the wedges?").await, "Orrin"),
         "Orrin waits."
     );
+}
+
+/// `say` with `to` a being speaks to it, whoever else is present and
+/// whatever the text names: it answers its topic, or its `idle` if the text
+/// asks nothing it knows. `to` is matched as a naming phrase is, so case and
+/// punctuation do not count, and a `called` name will do.
+#[tokio::test]
+async fn said_to_a_being_it_answers_whoever_else_is_here() {
+    let store = SharedStore::default();
+    let (w, _t, _ticks) = begin_with(with_beings(), &store, limits(), policy());
+    let a = opened(&w, "acct-a").await;
+    let b = opened(&w, "acct-b").await;
+    ask(&w, a, attach(WREN)).await;
+    ask(&w, b, attach(ROOK)).await;
+    drain(&w, a).await;
+
+    for to in ["Orrin", "orrin", "tallyman"] {
+        let asked = ask(&w, a, say_to(to, "Who keeps the tally?")).await;
+        assert_eq!(asked.status, Status::Done, "{}", text(&asked));
+        assert_eq!(
+            the_answer(&asked.events, "Orrin"),
+            "Every digger has a column.",
+            "{to}"
+        );
+    }
+    assert_eq!(
+        the_answer(
+            &said_events(&w, a, say_to("Old Orrin", "Rook says the tally is yours.")).await,
+            "Old Orrin"
+        ),
+        "Old Orrin waits."
+    );
+}
+
+/// `say` with `to` another character present is meant for it: no being
+/// answers, even one the text names. The speech, as the speaker and every
+/// hearer is shown it, says whom it was said to before the words.
+#[tokio::test]
+async fn said_to_a_character_no_being_answers_and_all_hear_whom() {
+    let store = SharedStore::default();
+    let (w, _t, _ticks) = begin_with(with_beings(), &store, limits(), policy());
+    let a = opened(&w, "acct-a").await;
+    let b = opened(&w, "acct-b").await;
+    ask(&w, a, attach(WREN)).await;
+    ask(&w, b, attach(ROOK)).await;
+    drain(&w, a).await;
+    drain(&w, b).await;
+
+    let asked = ask(&w, a, say_to("rook", "Orrin keeps the tally, they say.")).await;
+    assert_eq!(asked.status, Status::Done, "{}", text(&asked));
+    assert!(
+        of_kind(&asked.events, Kind::Answer).is_empty(),
+        "{}",
+        text(&asked)
+    );
+    let heard = drain(&w, b).await;
+    for events in [&asked.events, &heard] {
+        let speech = of_kind(events, Kind::Speech);
+        assert_eq!(speech.len(), 1, "{}", render(events));
+        assert_eq!(
+            render(&[speech[0].clone()]),
+            "character in: Wren: to Rook:\n.. > Orrin keeps the tally, they say.\n"
+        );
+    }
+}
+
+/// `say` with `to` nobody present (a character elsewhere or detached, the
+/// speaker itself, or no one at all) is refused, repeating nothing of what
+/// was given, and naming who may be spoken to here. Nothing is said.
+#[tokio::test]
+async fn said_to_nobody_here_is_refused_naming_who_is() {
+    let store = SharedStore::default();
+    let (w, _t, _ticks) = begin_with(with_beings(), &store, limits(), policy());
+    let a = opened(&w, "acct-a").await;
+    let b = opened(&w, "acct-b").await;
+    ask(&w, a, attach(WREN)).await;
+    ask(&w, b, attach(ROOK)).await;
+    drain(&w, a).await;
+    drain(&w, b).await;
+
+    for to in ["Wren", "Hollin", "Orrin Rook"] {
+        let refused = ask(&w, a, say_to(to, "Who keeps the tally?")).await;
+        assert_eq!(refused.status, Status::Refused, "{}", text(&refused));
+        let shown = text(&refused).replace("\n.. ", " ");
+        assert!(
+            shown.contains(
+                "Nobody here answers to that name, so nothing was said. Give say with `to` as one of these, or without `to`: > Old Orrin, Orrin, Rook"
+            ),
+            "{shown}"
+        );
+        assert!(!shown.contains("Hollin"), "{shown}");
+    }
+    assert!(of_kind(&drain(&w, b).await, Kind::Speech).is_empty());
+
+    ask(&w, b, Request::Detach).await;
+    drain(&w, a).await;
+    let refused = ask(&w, a, say_to("Rook", "Still there?")).await;
+    assert_eq!(refused.status, Status::Refused, "{}", text(&refused));
+    assert!(
+        text(&refused)
+            .replace("\n.. ", " ")
+            .contains("> Old Orrin, Orrin"),
+        "{}",
+        text(&refused)
+    );
+
+    let mut empty = pool(1);
+    empty.beings.clear();
+    let store = SharedStore::default();
+    let (w, _t, _ticks) = begin_with(empty, &store, limits(), policy());
+    let a = opened(&w, "acct-a").await;
+    ask(&w, a, attach(WREN)).await;
+    let refused = ask(&w, a, say_to("Rook", "Anyone?")).await;
+    assert_eq!(refused.status, Status::Refused, "{}", text(&refused));
+    assert!(
+        text(&refused).replace("\n.. ", " ").contains(
+            "There is nobody here to speak to, so nothing was said. Give say without `to` to speak aloud."
+        ),
+        "{}",
+        text(&refused)
+    );
+}
+
+async fn said_events(w: &WorldHandle, s: SessionId, request: Request) -> Vec<Event> {
+    ask(w, s, request).await.events
 }
 
 /// B2: a being with an empty description is still shown, since the fixed

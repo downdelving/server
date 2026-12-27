@@ -554,7 +554,7 @@ arguments = [{ name = "item", type = "integer" }]
 
 [[door.tool]]
 name = "say"
-arguments = [{ name = "text", type = "text" }]
+arguments = [{ name = "text", type = "text" }, { name = "to", type = "text", required = false }]
 
 [[door.tool]]
 name = "vote"
@@ -590,17 +590,17 @@ setting = "[porter] interface = true, in the configuration read at start"
     }
 
     /// RFD 0027 S1, S7.1: `doors` prints `say`'s `text` as `text`, required,
-    /// on the front door alone.
+    /// and its `to` as `text`, not required, on the front door alone.
     #[test]
     fn say_prints_its_text_as_text() {
         let printed = table();
-        let say =
-            "[[door.tool]]\nname = \"say\"\narguments = [{ name = \"text\", type = \"text\" }]\n";
+        let say = "[[door.tool]]\nname = \"say\"\narguments = [{ name = \"text\", type = \"text\" }, { name = \"to\", type = \"text\", required = false }]\n";
         assert_eq!(printed.matches(say).count(), 1, "{printed}");
         let front = printed.find("id = \"mcp-front-door\"").unwrap();
         assert!(printed.find(say).unwrap() > front);
-        use downdelving_core::table::SAY_TEXT;
+        use downdelving_core::table::{SAY_TEXT, SAY_TO};
         assert_eq!(registry_type(SAY_TEXT), "text");
+        assert_eq!(registry_type(SAY_TO), "text");
     }
 
     /// RFD 0032 CH1, CH6: `doors` prints `chat`'s `channel` as `one-of`,

@@ -270,9 +270,11 @@ pub enum Request {
     Detach,
     /// Say `text` aloud (RFD 0027 S1 to S4): text as [`table::SAY_TEXT`]
     /// folds it, which a door has already held to S2. The loop keeps it only
-    /// in the events it queues (SP2).
+    /// in the events it queues (SP2). `to`, as [`table::SAY_TO`] folds it,
+    /// names whom it is said to: a character or being present.
     Say {
         text: String,
+        to: Option<String>,
     },
     /// Speak `text` on `channel` (RFD 0032 CH1 to CH4): the channel one of
     /// [`table::CHANNELS`], the text as [`table::CHAT_TEXT`] folds it, both
@@ -572,7 +574,8 @@ fn being_event(being: &downdelving_content::Being) -> Event {
         Voice::World,
         format!(
             "{} is here, a being of the world: its words are lines written for \
-             it, not a player's. Say its name to speak to it.",
+             it, not a player's. Say its name, or give say with `to` and its name, to \
+             speak to it.",
             being.name
         ),
     );
@@ -581,6 +584,37 @@ fn being_event(being: &downdelving_content::Being) -> Event {
     } else {
         event.text(being.description.clone())
     }
+}
+
+/// What a being answered a `say` (RFD 0045 B3, B4), to the speaker alone:
+/// fixed words around its name, then its line quoted, or the server's true
+/// statement of what it is.
+fn answer_event(b: &downdelving_content::Being, answer: downdelving_content::Answer<'_>) -> Event {
+    let line = match answer {
+        downdelving_content::Answer::Line(line) => line.to_string(),
+        downdelving_content::Answer::WhatItIs => format!(
+            "{} is not a player, an agent, a model or a person. It is part of the \
+             world's content: fixed lines that its writers gave it, reviewed like any \
+             place, and chosen by matching words in what is said to it. The server \
+             keeps nothing said to it; what you say is heard by every character \
+             present, as any speech is.",
+            b.name
+        ),
+    };
+    Event::new(
+        Kind::Answer,
+        Tag::In,
+        Voice::World,
+        format!("{} answers, from lines written for it:", b.name),
+    )
+    .quoted(line)
+}
+
+/// Whom a `say` is said to, by its `to`: a character present, by the name
+/// it is shown by, or a being in the place, by its identifier.
+enum Listener {
+    Character(String),
+    Being(String),
 }
 
 impl WorldLoop {
@@ -935,26 +969,50 @@ impl WorldLoop {
             }
         }
         let (b, answer) = chosen?;
-        let line = match answer {
-            downdelving_content::Answer::Line(line) => line.to_string(),
-            downdelving_content::Answer::WhatItIs => format!(
-                "{} is not a player, an agent, a model or a person. It is part of the \
-                 world's content: fixed lines that its writers gave it, reviewed like any \
-                 place, and chosen by matching words in what is said to it. The server \
-                 keeps nothing said to it; what you say is heard by every character \
-                 present, as any speech is.",
-                b.name
-            ),
-        };
-        Some(
-            Event::new(
-                Kind::Answer,
+        Some(answer_event(b, answer))
+    }
+
+    /// Whom `say`'s `to` names, among those `character` may speak to in its
+    /// place: another character present, by its name, or a being there, by
+    /// a naming phrase; each matched as speech is split, so case and
+    /// punctuation do not count. A being's names and a character's never
+    /// coincide (`check`). If none is named, a refusal that repeats nothing
+    /// of `to` and names who may be spoken to.
+    fn listener(&self, character: &str, to: &str) -> Result<Listener, Event> {
+        let wanted = downdelving_content::format::speech_words(to);
+        let place = self.place_of(character);
+        let others = self.present(character);
+        if let Some(name) = others
+            .iter()
+            .find(|n| downdelving_content::format::speech_words(n) == wanted)
+        {
+            return Ok(Listener::Character(name.clone()));
+        }
+        if let Some(b) = self
+            .world
+            .beings_in(&place)
+            .find(|b| b.names().contains(&wanted))
+        {
+            return Ok(Listener::Being(b.id.clone()));
+        }
+        let mut names: Vec<String> = others
+            .into_iter()
+            .chain(self.world.beings_in(&place).map(|b| b.name.clone()))
+            .collect();
+        names.sort_unstable();
+        names.dedup();
+        Err(if names.is_empty() {
+            refusal(
                 Tag::In,
-                Voice::World,
-                format!("{} answers, from lines written for it:", b.name),
+                "There is nobody here to speak to, so nothing was said. Give say without `to` to speak aloud.",
             )
-            .quoted(line),
-        )
+        } else {
+            refusal(
+                Tag::In,
+                "Nobody here answers to that name, so nothing was said. Give say with `to` as one of these, or without `to`:",
+            )
+            .quoted(names.join(", "))
+        })
     }
 
     /// Whether `text` names a character of the world other than `character`,
@@ -1126,17 +1184,23 @@ impl WorldLoop {
         // 0027 S2; W12), saying what may be sent (W14) and repeating none
         // of it. A door has refused it already; this holds every door to
         // it alike (F1).
-        if let Request::Say { text } = &request
-            && table::SAY_TEXT.text(text).as_deref() != Some(text.as_str())
-        {
-            let line = refusal(
-                Tag::In,
-                &format!(
-                    "The text of say must be {}. Nothing was said.",
-                    table::SAY_TEXT.requirement()
-                ),
-            );
-            return Ok(self.answer(session, Status::Refused, vec![line]));
+        if let Request::Say { text, to } = &request {
+            let why = if table::SAY_TEXT.text(text).as_deref() != Some(text.as_str()) {
+                Some(("text", table::SAY_TEXT.requirement()))
+            } else if let Some(to) = to
+                && table::SAY_TO.text(to).as_deref() != Some(to.as_str())
+            {
+                Some(("to", table::SAY_TO.requirement()))
+            } else {
+                None
+            };
+            if let Some((what, requirement)) = why {
+                let line = refusal(
+                    Tag::In,
+                    &format!("The {what} of say must be {requirement}. Nothing was said."),
+                );
+                return Ok(self.answer(session, Status::Refused, vec![line]));
+            }
         }
         // RFD 0032 CH1, CH2: a channel not of the table, or text outside
         // S2, is malformed, and refused the same way, before anything.
@@ -1260,8 +1324,8 @@ impl WorldLoop {
             }
             (Request::Attach { character }, None) => self.attach(session, character.as_deref()),
             (Request::Detach, _) => self.detach(session),
-            (Request::Say { text }, Some(character)) => {
-                self.say_as(session, &account, &character, text)
+            (Request::Say { text, to }, Some(character)) => {
+                self.say_as(session, &account, &character, text, to.as_deref())
             }
             (Request::Chat { channel, text }, _) => self.chat(session, &account, &channel, text),
             (Request::Wait { .. }, _) => Ok(self.take(session)),
@@ -1551,9 +1615,17 @@ impl WorldLoop {
         account: &str,
         character: &str,
         text: String,
+        to: Option<&str>,
     ) -> Result<Answer, Failure> {
         let here = self.place_of(character);
         self.settle(Scope::Places(vec![here.clone()]))?;
+        // Whom it is said to is found once the place is settled, so a
+        // character that lapsed is not spoken to; refused, nothing is said
+        // and nothing counts toward S4.
+        let listener = match to.map(|to| self.listener(character, to)).transpose() {
+            Ok(listener) => listener,
+            Err(line) => return Ok(self.answer(session, Status::Refused, vec![line])),
+        };
         self.commit(Vec::new())?;
         let now = self.clock.tick();
         self.said
@@ -1563,12 +1635,31 @@ impl WorldLoop {
         let name = Name::new(&self.name_of(character))
             .or_else(|| Name::new(character))
             .expect("an identifier is never blank");
-        let heard = self.being_answer(character, &text);
+        let mut parts = Vec::new();
+        let heard = match &listener {
+            None => self.being_answer(character, &text),
+            Some(Listener::Being(id)) => {
+                let b = &self.world.beings[id];
+                Some(answer_event(b, b.answer_to(&text)))
+            }
+            Some(Listener::Character(_)) => None,
+        };
+        if let Some(listener) = &listener {
+            let name = match listener {
+                Listener::Being(id) => &self.world.beings[id].name,
+                Listener::Character(name) => name,
+            };
+            parts.push(Part {
+                text: format!("to {name}:"),
+                quoted: false,
+            });
+        }
+        parts.push(Part { text, quoted: true });
         let speech = Event {
             kind: Kind::Speech,
             tag: Tag::In,
             voice: Voice::Character { name },
-            parts: vec![Part { text, quoted: true }],
+            parts,
         };
         self.tell_place(&here, character, &speech);
         // A being's answer is its own event, after the speech in the

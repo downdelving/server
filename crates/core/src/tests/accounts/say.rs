@@ -41,6 +41,7 @@ fn pool5() -> World {
 fn say(text: &str) -> Request {
     Request::Say {
         text: text.to_string(),
+        to: None,
     }
 }
 
