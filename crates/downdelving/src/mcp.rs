@@ -623,7 +623,10 @@ pub fn parse_table_call(params: &Value) -> Result<(&'static Row, TableCall), Tab
             character: identifier,
         }),
         "detach" => TableCall::Request(Request::Detach),
-        "say" => TableCall::Request(Request::Say { text: text("text") }),
+        "say" => TableCall::Request(Request::Say {
+            text: text("text"),
+            to: texts.get("to").and_then(Value::as_str).map(String::from),
+        }),
         "chat" => TableCall::Request(Request::Chat {
             channel: choice("channel").unwrap_or_default(),
             text: text("text"),
@@ -1155,7 +1158,29 @@ mod tests {
             Ok((
                 "say",
                 TableCall::Request(Request::Say {
-                    text: "hello there".into()
+                    text: "hello there".into(),
+                    to: None,
+                })
+            ))
+        );
+        // `to`, if given, is text folded as `text` is; `null` is not given.
+        assert_eq!(
+            call(json!({"name": "say", "arguments": {"text": "hi", "to": " Old   Orrin "}})),
+            Ok((
+                "say",
+                TableCall::Request(Request::Say {
+                    text: "hi".into(),
+                    to: Some("Old Orrin".into()),
+                })
+            ))
+        );
+        assert_eq!(
+            call(json!({"name": "say", "arguments": {"text": "hi", "to": null}})),
+            Ok((
+                "say",
+                TableCall::Request(Request::Say {
+                    text: "hi".into(),
+                    to: None,
                 })
             ))
         );
@@ -1170,7 +1195,11 @@ mod tests {
             json!({"name": "say", "arguments": {"text": format!("{sentinel} caf\u{e9}")}}),
             json!({"name": "say", "arguments": {"text": format!("{sentinel}\nserver out: x")}}),
             json!({"name": "say", "arguments": {"text": 5}}),
-            json!({"name": "say", "arguments": {"text": "hi", "to": "b"}}),
+            json!({"name": "say", "arguments": {"text": "hi", "to": format!("{sentinel} caf\u{e9}")}}),
+            json!({"name": "say", "arguments": {"text": "hi", "to": "x".repeat(101)}}),
+            json!({"name": "say", "arguments": {"text": "hi", "to": "  "}}),
+            json!({"name": "say", "arguments": {"text": "hi", "to": 5}}),
+            json!({"name": "say", "arguments": {"text": "hi", "listener": "b"}}),
         ] {
             let Err(TableCallError::BadArguments(row, why)) = call_row(&bad) else {
                 panic!("{bad} was not refused");

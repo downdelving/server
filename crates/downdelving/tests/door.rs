@@ -132,8 +132,8 @@ fn doors_prints_what_the_door_serves() {
         ],
         "{text}"
     );
-    // RFD 0027 S1, S7.1: `say`'s one argument, `text`, required, is printed
-    // as the registry's type `text`.
+    // RFD 0027 S1, S7.1: `say`'s `text`, required, and `to`, not, are
+    // printed as the registry's type `text`.
     let say = doors[1]["tool"]
         .as_array()
         .unwrap()
@@ -141,10 +141,13 @@ fn doors_prints_what_the_door_serves() {
         .find(|t| t["name"].as_str() == Some("say"))
         .unwrap();
     let args = say["arguments"].as_array().unwrap();
-    assert_eq!(args.len(), 1, "{text}");
+    assert_eq!(args.len(), 2, "{text}");
     assert_eq!(args[0]["name"].as_str(), Some("text"), "{text}");
     assert_eq!(args[0]["type"].as_str(), Some("text"), "{text}");
     assert!(args[0].get("required").is_none(), "{text}");
+    assert_eq!(args[1]["name"].as_str(), Some("to"), "{text}");
+    assert_eq!(args[1]["type"].as_str(), Some("text"), "{text}");
+    assert_eq!(args[1]["required"].as_bool(), Some(false), "{text}");
     // RFD 0032 CH1, CH6: `chat`'s `channel` is printed as `one-of`, with
     // CH1's three values, and its `text` as `text`, both required.
     let chat = doors[1]["tool"]
