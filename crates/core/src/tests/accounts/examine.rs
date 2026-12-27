@@ -152,7 +152,9 @@ async fn look_names_the_features_after_the_exits() {
         .map(|p| p.text.as_str())
         .collect();
     assert!(
-        shown.ends_with("To examine: kerbstone, Iron-Eye.\n\nAlso here: Wren."),
+        shown.ends_with(
+            "To examine: kerbstone, Iron-Eye.\n\nAlso here, played by another session: Wren."
+        ),
         "{shown}"
     );
     ask(

@@ -81,7 +81,10 @@ async fn arrival_and_leaving_reach_a_waiter_in_that_place_only() {
     // Wren arrives in the first place.
     assert_eq!(ask(&w, b, attach(WREN)).await.status, Status::Done);
     let seen = wait0(&w, a).await;
-    assert_eq!(lines(&seen.events), "world in: Wren is here.\n");
+    assert_eq!(
+        lines(&seen.events),
+        "world in: Wren is here, a character played by another session.\n"
+    );
     let e = &seen.events[0];
     assert_eq!(
         (e.kind, e.tag, e.voice.name()),
@@ -95,7 +98,10 @@ async fn arrival_and_leaving_reach_a_waiter_in_that_place_only() {
     // The mover is told its own going, and nothing of itself.
     assert!(!text(&went).contains("Wren"), "{}", text(&went));
     assert_eq!(lines(&drain(&w, a).await), "world in: Wren goes east.\n");
-    assert_eq!(lines(&drain(&w, c).await), "world in: Wren is here.\n");
+    assert_eq!(
+        lines(&drain(&w, c).await),
+        "world in: Wren is here, a character played by another session.\n"
+    );
     assert!(drain(&w, b).await.is_empty());
     // An unattached session is in no place.
     assert!(drain(&w, idle).await.is_empty());
@@ -167,7 +173,10 @@ async fn a_sleeping_wait_blocks_nobody_and_ends_three_ways() {
     let b = opened(&w, "acct-b").await;
     assert_eq!(ask(&w, a, attach(WALKER)).await.status, Status::Done);
     assert_eq!(ask(&w, b, attach(WREN)).await.status, Status::Done);
-    assert_eq!(lines(&drain(&w, a).await), "world in: Wren is here.\n");
+    assert_eq!(
+        lines(&drain(&w, a).await),
+        "world in: Wren is here, a character played by another session.\n"
+    );
 
     // Woken by an event. The timeout is the default, 30 seconds.
     let (asleep_tx, asleep) = oneshot::channel();
@@ -244,7 +253,10 @@ async fn a_wait_renews_the_lease_once() {
     let b = opened(&w, "acct-b").await;
     assert_eq!(ask(&w, a, attach(WALKER)).await.status, Status::Done);
     assert_eq!(ask(&w, b, attach(WREN)).await.status, Status::Done);
-    assert_eq!(lines(&drain(&w, a).await), "world in: Wren is here.\n");
+    assert_eq!(
+        lines(&drain(&w, a).await),
+        "world in: Wren is here, a character played by another session.\n"
+    );
 
     // The wait renews at 0.9 s, so the lease runs to 1.9 s. Wren's look
     // keeps Wren's own lease running.
@@ -327,7 +339,10 @@ async fn overflow_gives_one_count() {
         "{}",
         lines(&rest)
     );
-    assert_eq!(lines(&rest[rest.len() - 1..]), "world in: Wren is here.\n");
+    assert_eq!(
+        lines(&rest[rest.len() - 1..]),
+        "world in: Wren is here, a character played by another session.\n"
+    );
 }
 
 /// W9: those present see one line that a character is no longer there, the
@@ -339,7 +354,7 @@ async fn leaving_is_the_same_however_it_left() {
     let (w, _t, _ticks) = begin(pool3(), &store, limits());
     let watcher = opened(&w, "acct-w").await;
     assert_eq!(ask(&w, watcher, attach(WREN)).await.status, Status::Done);
-    let here = "world in: Walker is here.\n";
+    let here = "world in: Walker is here, a character played by another session.\n";
     let gone = "world in: Walker is no longer here.\n";
 
     let a = opened(&w, "acct-a").await;
@@ -374,7 +389,7 @@ async fn leaving_is_the_same_however_it_left() {
     assert_eq!(ask(&w, r, attach(ROOK)).await.status, Status::Done);
     assert_eq!(
         lines(&drain(&w, watcher).await),
-        "world in: Rook is here.\n"
+        "world in: Rook is here, a character played by another session.\n"
     );
     assert!(w.swap(pool(1)).await.unwrap().is_empty());
     assert_eq!(
@@ -409,7 +424,10 @@ async fn an_away_character_is_named_in_no_later_event() {
     assert_eq!(ask(&w, a, go("west")).await.status, Status::Done);
     assert_eq!(ask(&w, b, attach(WREN)).await.status, Status::Done);
     // Present, Walker sees Wren arrive.
-    assert_eq!(lines(&drain(&w, a).await), "world in: Wren is here.\n");
+    assert_eq!(
+        lines(&drain(&w, a).await),
+        "world in: Wren is here, a character played by another session.\n"
+    );
 
     // Walker's lease runs out at 1 s; Wren's is renewed at 0.6 s.
     ticks.advance(Duration::from_millis(600));
@@ -461,7 +479,10 @@ async fn an_away_character_is_named_in_no_later_event() {
 
     // It returns when it is attached again, and that is told.
     assert_eq!(ask(&w, d, attach(WALKER)).await.status, Status::Done);
-    assert_eq!(lines(&drain(&w, b).await), "world in: Walker is here.\n");
+    assert_eq!(
+        lines(&drain(&w, b).await),
+        "world in: Walker is here, a character played by another session.\n"
+    );
 }
 
 /// W9 and W8: a takeover of a session whose lapse was committed brings its
@@ -492,7 +513,7 @@ async fn a_lapsed_character_taken_over_is_seen_to_return() {
     assert_eq!(ask(&w, a2, attach(WALKER)).await.status, Status::Done);
     assert_eq!(
         lines(&drain(&w, watcher).await),
-        "world in: Walker is here.\n"
+        "world in: Walker is here, a character played by another session.\n"
     );
 }
 
@@ -502,7 +523,7 @@ async fn wren_moves(w: &WorldHandle, b: SessionId, here: &mut bool) -> &'static 
     assert_eq!(ask(w, b, r).await.status, Status::Done);
     *here = !*here;
     if *here {
-        "world in: Wren is here.\n"
+        "world in: Wren is here, a character played by another session.\n"
     } else {
         "world in: Wren is no longer here.\n"
     }

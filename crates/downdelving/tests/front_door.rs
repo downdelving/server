@@ -987,7 +987,10 @@ fn connect_with_a_pass_file_plays_through_the_front_door() {
     }
     // W16: the second account's wait sees the arrival.
     let (seen, _) = other.play(3, "wait", json!({"timeout": 0}));
-    assert!(seen.contains("Walker is here."), "{seen}");
+    assert!(
+        seen.contains("Walker is here, a character played by another session."),
+        "{seen}"
+    );
     // And a wait through connect that times out with nothing.
     let started = Instant::now();
     let (text, outcome) = play(&mut c, "wait", json!({"timeout": 1}));
