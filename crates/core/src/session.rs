@@ -1030,8 +1030,9 @@ impl WorldLoop {
     /// What `character` is shown of its place, by `look` and wherever a
     /// command shows where it now is: the place as the milestone's `look`
     /// renders it, the features to examine and those that take a mark, if
-    /// any, then one line naming the other characters present there,
-    /// if any (W9: "An away character is not listed by `look`"). Present is
+    /// any, then one line naming the other characters present there, as
+    /// played by other sessions, if any (W9: "An away character is not
+    /// listed by `look`"). Present is
     /// what [`tell_place`](Self::tell_place) reads: attached to a session
     /// that has not lapsed and whose lease has not run out. Every caller
     /// settles the place first, so a lapse is committed, and its leaving
@@ -1051,7 +1052,15 @@ impl WorldLoop {
         }
         let others = self.present(character);
         if !others.is_empty() {
-            text.push_str(&format!("\n\nAlso here: {}.", others.join(", ")));
+            let played_by = if others.len() == 1 {
+                "another session"
+            } else {
+                "other sessions"
+            };
+            text.push_str(&format!(
+                "\n\nAlso here, played by {played_by}: {}.",
+                others.join(", ")
+            ));
         }
         Event::new(Kind::Place, Tag::In, Voice::World, text)
     }
@@ -1079,13 +1088,18 @@ impl WorldLoop {
         others.into_iter().map(|(name, _)| name).collect()
     }
 
-    /// The line those present see when `character` arrives (W9, W16).
+    /// The line those present see when `character` arrives (W9, W16). It
+    /// says the character is played, as a being's line says it is not, so
+    /// a player can tell the two apart at a glance.
     fn arrival(&self, character: &str) -> Event {
         Event::new(
             Kind::Arrival,
             Tag::In,
             Voice::World,
-            format!("{} is here.", self.name_of(character)),
+            format!(
+                "{} is here, a character played by another session.",
+                self.name_of(character)
+            ),
         )
     }
 

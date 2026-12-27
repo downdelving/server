@@ -1690,7 +1690,10 @@ async fn a_wait_ends_with_an_arrival_in_its_place() {
     let r = &r["result"];
     assert_eq!(outcome(r), "done");
     fields_tell_nothing_more(r);
-    assert_eq!(content(r), "world in: Wren is here.\n");
+    assert_eq!(
+        content(r),
+        "world in: Wren is here, a character played by another session.\n"
+    );
 
     // A short wait with nothing to take ends at its timeout, with none.
     let started = std::time::Instant::now();

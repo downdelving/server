@@ -482,7 +482,10 @@ fn a_scratch_instance_through_the_front_door_with_two_project_accounts() {
     assert!(text.contains("Second Room"), "{text}");
     said.push(text);
     let (seen, _) = play(&mut b, "wait", json!({"timeout": 0}));
-    assert!(seen.contains("Walker is here."), "{seen}");
+    assert!(
+        seen.contains("Walker is here, a character played by another session."),
+        "{seen}"
+    );
     only_the_world(&seen);
     said.push(seen);
     let (text, outcome) = play(&mut a, "look", json!({}));

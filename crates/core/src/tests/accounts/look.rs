@@ -74,12 +74,18 @@ async fn look_lists_those_present_but_not_itself() {
     let looked = ask(&w, a, Request::Look).await;
     assert_eq!(
         place(&looked),
-        format!("{}\n\nAlso here: Wren.", first_alone(&world))
+        format!(
+            "{}\n\nAlso here, played by another session: Wren.",
+            first_alone(&world)
+        )
     );
     let looked = ask(&w, b, Request::Look).await;
     assert_eq!(
         place(&looked),
-        format!("{}\n\nAlso here: Walker.", first_alone(&world))
+        format!(
+            "{}\n\nAlso here, played by another session: Walker.",
+            first_alone(&world)
+        )
     );
     // Rook is alone in the second place.
     let looked = ask(&w, c, Request::Look).await;
@@ -103,7 +109,10 @@ async fn the_list_is_ordered_by_name() {
         let looked = ask(&w, a, Request::Look).await;
         assert_eq!(
             place(&looked),
-            format!("{}\n\nAlso here: Rook, Wren.", first_alone(&world)),
+            format!(
+                "{}\n\nAlso here, played by other sessions: Rook, Wren.",
+                first_alone(&world)
+            ),
             "{order:?}"
         );
     }
@@ -121,7 +130,7 @@ async fn arriving_shows_those_present() {
     assert_eq!(ask(&w, a, attach(WALKER)).await.status, Status::Done);
     let attached = ask(&w, b, attach(WREN)).await;
     assert!(
-        place(&attached).ends_with("\n\nAlso here: Walker."),
+        place(&attached).ends_with("\n\nAlso here, played by another session: Walker."),
         "{}",
         place(&attached)
     );
@@ -130,7 +139,7 @@ async fn arriving_shows_those_present() {
     assert!(!place(&went).contains("Also here"), "{}", place(&went));
     let went = ask(&w, a, go("east")).await;
     assert!(
-        place(&went).ends_with("\n\nAlso here: Wren."),
+        place(&went).ends_with("\n\nAlso here, played by another session: Wren."),
         "{}",
         place(&went)
     );
@@ -156,7 +165,7 @@ async fn an_away_character_is_not_listed() {
     assert_eq!(ask(&w, c, attach(ROOK)).await.status, Status::Done);
     let looked = ask(&w, a, Request::Look).await;
     assert!(
-        place(&looked).ends_with("\n\nAlso here: Rook, Wren."),
+        place(&looked).ends_with("\n\nAlso here, played by other sessions: Rook, Wren."),
         "{}",
         place(&looked)
     );
@@ -187,13 +196,13 @@ async fn an_away_character_is_not_listed() {
     let back = ask(&w, b, Request::Look).await;
     assert_eq!(back.status, Status::Refused, "{}", text(&back));
     assert!(
-        place(&back).ends_with("\n\nAlso here: Walker."),
+        place(&back).ends_with("\n\nAlso here, played by another session: Walker."),
         "{}",
         place(&back)
     );
     let looked = ask(&w, a, Request::Look).await;
     assert!(
-        place(&looked).ends_with("\n\nAlso here: Wren."),
+        place(&looked).ends_with("\n\nAlso here, played by another session: Wren."),
         "{}",
         place(&looked)
     );
@@ -205,7 +214,7 @@ async fn an_away_character_is_not_listed() {
     assert_eq!(ask(&w, b, attach(WREN)).await.status, Status::Done);
     let looked = ask(&w, a, Request::Look).await;
     assert!(
-        place(&looked).ends_with("Also here: Wren."),
+        place(&looked).ends_with("Also here, played by another session: Wren."),
         "{}",
         place(&looked)
     );
