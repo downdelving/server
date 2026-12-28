@@ -189,6 +189,10 @@ pub enum Kind {
     /// line, or that its mark is already there; to those present, that it
     /// made a mark.
     Mark,
+    /// What a character's marks have left it to carry, through
+    /// `keepsakes`: in character, in the world's voice, to the session that
+    /// asked alone.
+    Keepsakes,
     /// A being in the place, shown after the place (RFD 0045 B2): in the
     /// `world` voice, fixed words saying what it is, then its description.
     Being,
@@ -215,6 +219,7 @@ impl Kind {
             Kind::Item => "item",
             Kind::Feature => "feature",
             Kind::Mark => "mark",
+            Kind::Keepsakes => "keepsakes",
             Kind::Being => "being",
             Kind::Answer => "answer",
         }

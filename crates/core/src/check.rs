@@ -212,8 +212,20 @@ mod tests {
         assert_eq!(
             permitted(State::Attached),
             [
-                "look", "go", "detach", "say", "board", "read", "post", "comment", "vote",
-                "withdraw", "examine", "mark", "wait"
+                "look",
+                "go",
+                "detach",
+                "say",
+                "board",
+                "read",
+                "post",
+                "comment",
+                "vote",
+                "withdraw",
+                "examine",
+                "mark",
+                "keepsakes",
+                "wait"
             ]
         );
         // RFD 0032 O-a: opt-in lets an attached session give `chat` too, and
@@ -237,8 +249,21 @@ mod tests {
         assert_eq!(
             opt_in(State::Attached),
             [
-                "look", "go", "detach", "say", "chat", "board", "read", "post", "comment", "vote",
-                "withdraw", "examine", "mark", "wait"
+                "look",
+                "go",
+                "detach",
+                "say",
+                "chat",
+                "board",
+                "read",
+                "post",
+                "comment",
+                "vote",
+                "withdraw",
+                "examine",
+                "mark",
+                "keepsakes",
+                "wait"
             ]
         );
     }

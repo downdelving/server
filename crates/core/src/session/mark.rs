@@ -13,6 +13,13 @@
 //! its pocket. `examine` shows it to that character alone, after the
 //! feature's text, and marking again shows it after saying the mark is
 //! already there.
+//!
+//! A feature may also have a `keepsake` line: what a character who has
+//! marked it carries away. `keepsakes` shows a character each of its own,
+//! oldest mark first, wherever it is, by what the content says now; a mark
+//! the content no longer gives a keepsake shows nothing. Nothing is stored
+//! but the mark. Marking such a feature, first or again, says out of
+//! character that `keepsakes` shows it.
 
 use downdelving_content::{Feature, Place};
 use downdelving_store::Change;
@@ -29,6 +36,11 @@ const NAMED_MAX: usize = 12;
 const NOTHING_TO_MARK: &str = "There is nothing here to mark.";
 
 const GIVE_MARK_WITH: &str = "Give mark with one of these, written as they are, with hyphens:";
+
+const NOTHING_KEPT: &str = "Your marks have left you nothing to carry. Marking some things leaves you something to keep, and marking says so.";
+
+const KEPT_NOTICE: &str =
+    "This mark has left you something to keep. Give keepsakes to see what you carry.";
 
 impl WorldLoop {
     /// `mark`'s built-in part: the feature's mark line to the marker, and
@@ -56,11 +68,54 @@ impl WorldLoop {
             feature: feature.name.clone(),
             character: character.to_string(),
         };
-        if self.live.marks.holds(&mark) {
+        let keeps = feature.keepsake.is_some();
+        let mut answer = if self.live.marks.holds(&mark) {
             let yours = feature.marked.clone();
-            return self.mark_already_there(session, &mark, yours);
+            self.mark_already_there(session, &mark, yours)?
+        } else {
+            self.leave_mark(session, mark, mark_line)?
+        };
+        if keeps {
+            let notice = Event::new(Kind::Notice, Tag::Out, Voice::Server, KEPT_NOTICE);
+            answer.events.push(notice);
         }
-        self.leave_mark(session, mark, mark_line)
+        Ok(answer)
+    }
+
+    /// `keepsakes`' built-in part: what `character`'s marks have left it to
+    /// carry, oldest mark first, to this session alone. It changes nothing.
+    pub(super) fn keepsakes_of(
+        &mut self,
+        session: SessionId,
+        character: &str,
+    ) -> Result<Answer, Failure> {
+        self.commit(Vec::new())?;
+        let kept: Vec<String> = self
+            .live
+            .marks
+            .made
+            .iter()
+            .filter(|m| m.character == character)
+            .filter_map(|m| {
+                let place = self.world.place(&m.place)?;
+                let feature = place.feature(&m.feature)?;
+                let keepsake = feature.keepsake.as_ref()?;
+                Some(format!(
+                    "{keepsake} From the {}, in {}.",
+                    feature.name, place.name
+                ))
+            })
+            .collect();
+        let text = if kept.is_empty() {
+            NOTHING_KEPT.to_string()
+        } else {
+            format!(
+                "What your marks have left you to carry:\n\n{}",
+                kept.join("\n\n")
+            )
+        };
+        let event = Event::new(Kind::Keepsakes, Tag::In, Voice::World, text);
+        Ok(self.answer(session, Status::Done, vec![event]))
     }
 
     /// Commits `mark`, tells those present, and shows the marker the

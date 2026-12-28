@@ -326,6 +326,8 @@ pub enum Request {
     Mark {
         feature: String,
     },
+    /// Show what the character's marks have left it to carry.
+    Keepsakes,
     /// Take up to 20 queued events without sleeping (W16), after one
     /// renewal of the lease. `timeout` is the wait's, in whole seconds, held
     /// to the table's limits; only [`WorldHandle::wait`](crate::WorldHandle::wait)
@@ -353,6 +355,7 @@ impl Request {
             Request::Withdraw { .. } => "withdraw",
             Request::Examine { .. } => "examine",
             Request::Mark { .. } => "mark",
+            Request::Keepsakes => "keepsakes",
             Request::Wait { .. } => "wait",
         };
         table::find(name).expect("every request is a row of the table")
@@ -1336,6 +1339,7 @@ impl WorldLoop {
             (Request::Mark { feature }, Some(character)) => {
                 self.mark_as(session, &character, &feature)
             }
+            (Request::Keepsakes, Some(character)) => self.keepsakes_of(session, &character),
             (Request::Attach { character }, None) => self.attach(session, character.as_deref()),
             (Request::Detach, _) => self.detach(session),
             (Request::Say { text, to }, Some(character)) => {
