@@ -143,6 +143,7 @@ pub struct CharacterFile {
 /// [[topics]]
 /// words = ["tally", "first water"]
 /// line = "Every digger has a column."
+/// asks = ["Who keeps the tally?"]
 /// +++
 ///
 /// An old digger on the trough's edge.
@@ -175,6 +176,12 @@ pub struct TopicFile {
     pub words: Vec<String>,
     /// What the being answers. At most [`LINE_MAX`] characters.
     pub line: String,
+    /// Questions this topic is written to answer, such as "Who keeps the
+    /// tally?". `check` puts each to the being as `say` with `to` would, and
+    /// it is an error if this topic's line is not the answer. Each is held
+    /// to the rules for `line`. Optional.
+    #[serde(default)]
+    pub asks: Vec<String>,
 }
 
 /// The longest line a being says, in characters: the longest `say` (RFD
