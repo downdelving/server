@@ -893,6 +893,14 @@ mod tests {
                 "It holds U+201C, a curly quotation mark: give ' or \" for it instead.",
             ),
             (
+                format!("5{sentinel}\u{2032}"),
+                "It holds U+2032, a prime: give ' or \" for it instead.",
+            ),
+            (
+                format!("5{sentinel}\u{2033}"),
+                "It holds U+2033, a prime: give ' or \" for it instead.",
+            ),
+            (
                 format!("{sentinel}\u{2026}"),
                 "It holds U+2026, an ellipsis: give ... for it instead.",
             ),

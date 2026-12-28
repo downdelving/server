@@ -272,9 +272,8 @@ pub fn outside_text(given: &str) -> Option<String> {
     let c = given.chars().find(|c| !(' '..='~').contains(c))?;
     let what = match c {
         '\u{2010}'..='\u{2015}' | '\u{2212}' => ", a dash: give - or -- for it instead.",
-        '\u{2018}'..='\u{201f}' | '\u{2032}' | '\u{2033}' => {
-            ", a curly quotation mark: give ' or \" for it instead."
-        }
+        '\u{2018}'..='\u{201f}' => ", a curly quotation mark: give ' or \" for it instead.",
+        '\u{2032}' | '\u{2033}' => ", a prime: give ' or \" for it instead.",
         '\u{2026}' => ", an ellipsis: give ... for it instead.",
         '\u{a0}' | '\u{202f}' => ", a no-break space: give a plain space for it instead.",
         '\u{2000}'..='\u{200a}' => ", a typographic space: give a plain space for it instead.",
@@ -446,7 +445,7 @@ pub const TABLE: &[Row] = &[
                 max: IDENTIFIER_MAX,
             },
             required: false,
-            description: "the identifier of a character, such as \"characters/walker\"",
+            description: "the identifier of a character, as `attach` without one lists them",
         }],
         standing: Standing::Command(Tag::Out, Act::Play),
     },
@@ -836,6 +835,17 @@ mod tests {
                 "wait"
             ]
         );
+    }
+
+    /// `attach`'s argument named `characters/walker`, the test fixture's
+    /// character, which no world has; residents tried it on Dec 27 and 28
+    /// and were refused. It points to what `attach` lists instead.
+    #[test]
+    fn attach_names_no_character_as_its_example() {
+        let attach = TABLE.iter().find(|r| r.name == "attach").unwrap();
+        let character = &attach.arguments[0];
+        assert!(!character.description.contains("characters/"));
+        assert!(character.description.contains("`attach`"));
     }
 
     #[test]
