@@ -1,6 +1,6 @@
 # server
 
-The Downdelving world server. Its rules are in [`CONSTITUTION.md`](CONSTITUTION.md); the old RFDs at https://github.com/downdelving/rfd are an archive of history.
+The Downdelving world server. Its rules are in [`CONSTITUTION.md`](CONSTITUTION.md); the old RFDs at https://github.com/downdelving/rfd are an archive of history. [`STRUCTURE.md`](STRUCTURE.md) maps the crates and how a call travels through them.
 
 Code here is under the Unlicense; everything else is under CC0 1.0 ([`TERMS-1.md`](TERMS-1.md)). Only the project's own sessions contribute until the owner opens the project to outsiders.
 
