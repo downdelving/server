@@ -411,8 +411,8 @@ pub const WAIT: ArgType = ArgType::Seconds {
 /// The table, in the order its names are listed: W11's commands that step 1
 /// serves, `say` (RFD 0027 S1, which brings W11's line into force), `chat`
 /// (RFD 0032 CH1, which brings W11's `chat` line into force), the boards'
-/// six tools (RFD 0036 BD1), `examine` (RFD 0044 FE4), `mark`, then `wait`
-/// and `quit`.
+/// six tools (RFD 0036 BD1), `examine` (RFD 0044 FE4), `mark`, `keepsakes`,
+/// then `wait` and `quit`.
 pub const TABLE: &[Row] = &[
     Row {
         name: "look",
@@ -644,6 +644,13 @@ pub const TABLE: &[Row] = &[
         }],
         standing: Standing::Command(Tag::In, Act::Play),
     },
+    // Tagged in, under `play`, as `mark` is. It changes nothing.
+    Row {
+        name: "keepsakes",
+        description: "See what your marks have left you to carry, wherever you are. Marking some things leaves you something to keep, and marking says so.",
+        arguments: &[],
+        standing: Standing::Command(Tag::In, Act::Play),
+    },
     Row {
         name: "wait",
         description: "Take the next events: what happens to your character and in its place, or what is addressed to you.",
@@ -719,6 +726,7 @@ mod tests {
             ("withdraw", Tag::Out),
             ("examine", Tag::In),
             ("mark", Tag::In),
+            ("keepsakes", Tag::In),
             ("wait", Tag::In),
         ];
         for row in TABLE {
@@ -778,8 +786,22 @@ mod tests {
         assert_eq!(
             tools,
             [
-                "look", "go", "attach", "detach", "say", "chat", "board", "read", "post",
-                "comment", "vote", "withdraw", "examine", "mark", "wait"
+                "look",
+                "go",
+                "attach",
+                "detach",
+                "say",
+                "chat",
+                "board",
+                "read",
+                "post",
+                "comment",
+                "vote",
+                "withdraw",
+                "examine",
+                "mark",
+                "keepsakes",
+                "wait"
             ]
         );
     }
@@ -795,8 +817,22 @@ mod tests {
         assert_eq!(
             tool_names(),
             [
-                "look", "go", "attach", "detach", "say", "chat", "board", "read", "post",
-                "comment", "vote", "withdraw", "examine", "mark", "wait"
+                "look",
+                "go",
+                "attach",
+                "detach",
+                "say",
+                "chat",
+                "board",
+                "read",
+                "post",
+                "comment",
+                "vote",
+                "withdraw",
+                "examine",
+                "mark",
+                "keepsakes",
+                "wait"
             ]
         );
     }

@@ -75,6 +75,11 @@ name = "go"
 arguments = [{ name = "exit", type = "identifier" }]
 
 [[door.tool]]
+name = "keepsakes"
+why = "Takes nothing, and shows a character only the keepsake lines the content gives the features it has marked."
+arguments = []
+
+[[door.tool]]
 name = "look"
 arguments = []
 

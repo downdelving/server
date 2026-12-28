@@ -814,6 +814,7 @@ impl Loader {
                             text: f.text.trim().to_string(),
                             mark: f.mark.map(|m| m.trim().to_string()),
                             marked: f.marked.map(|m| m.trim().to_string()),
+                            keepsake: f.keepsake.map(|k| k.trim().to_string()),
                         })
                         .collect(),
                 },
@@ -909,17 +910,22 @@ impl Loader {
                 if let Some(mark) = &feature.mark {
                     self.check_mark_line(&rel, name, "mark", mark);
                 }
-                if let Some(marked) = &feature.marked {
+                for (field, line) in [("marked", &feature.marked), ("keepsake", &feature.keepsake)]
+                {
+                    let Some(line) = line else { continue };
                     if feature.mark.is_none() {
-                        self.error(&rel, format!("feature `{name}` has `marked` but no `mark`"));
+                        self.error(
+                            &rel,
+                            format!("feature `{name}` has `{field}` but no `mark`"),
+                        );
                     }
-                    self.check_mark_line(&rel, name, "marked", marked);
+                    self.check_mark_line(&rel, name, field, line);
                 }
             }
         }
     }
 
-    /// A feature's `mark` or `marked` line, named `field`: not empty, no
+    /// A feature's `mark`, `marked` or `keepsake` line, named `field`: not empty, no
     /// longer than its `text` may be, and one line with no control
     /// character.
     fn check_mark_line(&mut self, rel: &str, name: &str, field: &str, line: &str) {
@@ -1380,6 +1386,57 @@ mod tests {
             Some("Your stroke is there, low on the far face.")
         );
         assert_eq!(place.feature("wedges").unwrap().marked, None);
+    }
+
+    #[test]
+    fn a_feature_that_takes_a_mark_may_leave_a_keepsake() {
+        let first = first_with(
+            "[[features]]\nname = \"signs\"\ntext = \"Cut.\"\n\
+             mark = \"You take a rubbing.\"\n\
+             keepsake = \"  A chalk rubbing of the signs, folded in four.  \"\n\
+             [[features]]\nname = \"wedges\"\ntext = \"Iron.\"\nmark = \"You touch one.\"\n",
+        );
+        let tree = Tree::valid_with(&[("areas/a/places/first.md", &first)]);
+        let (world, findings) = World::load(&tree.0).unwrap();
+        assert!(findings.is_empty(), "{findings:?}");
+        let place = world.first_start();
+        assert_eq!(
+            place.feature("signs").unwrap().keepsake.as_deref(),
+            Some("A chalk rubbing of the signs, folded in four.")
+        );
+        assert_eq!(place.feature("wedges").unwrap().keepsake, None);
+    }
+
+    #[test]
+    fn bad_keepsakes_are_errors() {
+        let long = format!(
+            "[[features]]\nname = \"post\"\ntext = \"x\"\nmark = \"m\"\nkeepsake = \"{}\"\n",
+            "a".repeat(FEATURE_TEXT_MAX + 1)
+        );
+        for (features, needle) in [
+            (
+                "[[features]]\nname = \"post\"\ntext = \"x\"\nkeepsake = \"A chip.\"\n",
+                "feature `post` has `keepsake` but no `mark`",
+            ),
+            (
+                "[[features]]\nname = \"post\"\ntext = \"x\"\nmark = \"m\"\nkeepsake = \"  \"\n",
+                "feature `post` has empty `keepsake`",
+            ),
+            (
+                long.as_str(),
+                "feature `post` has `keepsake` over 2000 characters",
+            ),
+            (
+                "[[features]]\nname = \"post\"\ntext = \"x\"\nmark = \"m\"\nkeepsake = \"A chip.\\nTwo.\"\n",
+                "feature `post` has a control character or line break in `keepsake`",
+            ),
+        ] {
+            let first = first_with(features);
+            let tree = Tree::valid_with(&[("areas/a/places/first.md", &first)]);
+            let errors = errors(&tree);
+            assert!(has(&errors, needle), "{needle}: {errors:?}");
+            assert!(has(&errors, "areas/a/places/first.md"), "{errors:?}");
+        }
     }
 
     #[test]

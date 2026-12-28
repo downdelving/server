@@ -21,12 +21,14 @@ fn featured() -> World {
             text: "Notched in columns.".to_string(),
             mark: Some(CUT.to_string()),
             marked: None,
+            keepsake: None,
         },
         Feature {
             name: "kerbstone".to_string(),
             text: "Worn smooth on top.".to_string(),
             mark: None,
             marked: None,
+            keepsake: None,
         },
     ];
     w

@@ -665,6 +665,7 @@ pub fn parse_table_call(params: &Value) -> Result<(&'static Row, TableCall), Tab
         "mark" => TableCall::Request(Request::Mark {
             feature: identifier.unwrap_or_default(),
         }),
+        "keepsakes" => TableCall::Request(Request::Keepsakes),
         "wait" => TableCall::Wait(seconds),
         other => unreachable!("tool {other} is in the table but not handled"),
     };
@@ -1052,6 +1053,12 @@ mod tests {
         ] {
             assert!(call(bad.clone()).is_err(), "{bad}");
         }
+        // `keepsakes` takes nothing, as `look` does.
+        assert_eq!(
+            call(json!({"name": "keepsakes"})),
+            Ok(("keepsakes", req(Request::Keepsakes)))
+        );
+        assert!(call(json!({"name": "keepsakes", "arguments": {"feature": "signs"}})).is_err());
         assert_eq!(
             call(json!({"name": "vote", "arguments": {"post": 2}})),
             Ok(("vote", req(Request::Vote { post: 2 })))

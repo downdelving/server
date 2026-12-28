@@ -83,6 +83,9 @@ pub struct Feature {
     /// What `examine` shows a character who has marked it, trimmed; `None`
     /// if the content gives a marker nothing more to find.
     pub marked: Option<String>,
+    /// What a character who has marked it carries away, trimmed, which
+    /// `keepsakes` shows; `None` if marking it leaves nothing to keep.
+    pub keepsake: Option<String>,
 }
 
 impl Feature {

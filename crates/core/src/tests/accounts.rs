@@ -667,7 +667,7 @@ async fn an_opening_is_told_its_terms_its_state_and_the_commands() {
     );
     assert!(
         shown.ends_with(
-            "server out: The commands are look, go, attach, detach, say, chat, board,\n.. read, post, comment, vote, withdraw, examine, mark and wait; closing the\n.. connection is quit.\n"
+            "server out: The commands are look, go, attach, detach, say, chat, board,\n.. read, post, comment, vote, withdraw, examine, mark, keepsakes and wait;\n.. closing the connection is quit.\n"
         ),
         "{shown}"
     );
@@ -802,6 +802,7 @@ mod boards;
 mod chat;
 mod check;
 mod examine;
+mod keepsakes;
 mod look;
 mod mark;
 mod say;
