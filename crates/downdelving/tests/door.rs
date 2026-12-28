@@ -127,8 +127,22 @@ fn doors_prints_what_the_door_serves() {
     assert_eq!(
         front,
         [
-            "attach", "board", "chat", "comment", "detach", "examine", "go", "look", "mark",
-            "post", "read", "say", "vote", "wait", "withdraw"
+            "attach",
+            "board",
+            "chat",
+            "comment",
+            "detach",
+            "examine",
+            "go",
+            "keepsakes",
+            "look",
+            "mark",
+            "post",
+            "read",
+            "say",
+            "vote",
+            "wait",
+            "withdraw"
         ],
         "{text}"
     );

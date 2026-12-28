@@ -537,6 +537,10 @@ name = "go"
 arguments = [{ name = "exit", type = "identifier" }]
 
 [[door.tool]]
+name = "keepsakes"
+arguments = []
+
+[[door.tool]]
 name = "look"
 arguments = []
 

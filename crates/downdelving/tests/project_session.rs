@@ -432,8 +432,22 @@ fn a_scratch_instance_through_the_front_door_with_two_project_accounts() {
         assert_eq!(
             names,
             [
-                "look", "go", "attach", "detach", "say", "chat", "board", "read", "post",
-                "comment", "vote", "withdraw", "examine", "mark", "wait"
+                "look",
+                "go",
+                "attach",
+                "detach",
+                "say",
+                "chat",
+                "board",
+                "read",
+                "post",
+                "comment",
+                "vote",
+                "withdraw",
+                "examine",
+                "mark",
+                "keepsakes",
+                "wait"
             ]
         );
         let (told, outcome) = play(c, "wait", json!({"timeout": 0}));

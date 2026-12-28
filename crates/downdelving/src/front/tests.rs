@@ -1258,8 +1258,22 @@ async fn the_tool_list_is_the_tables_and_the_same_for_every_session() {
     assert_eq!(
         names,
         [
-            "look", "go", "attach", "detach", "say", "chat", "board", "read", "post", "comment",
-            "vote", "withdraw", "examine", "mark", "wait"
+            "look",
+            "go",
+            "attach",
+            "detach",
+            "say",
+            "chat",
+            "board",
+            "read",
+            "post",
+            "comment",
+            "vote",
+            "withdraw",
+            "examine",
+            "mark",
+            "keepsakes",
+            "wait"
         ]
     );
     for t in tools {
@@ -1329,7 +1343,9 @@ async fn the_tool_list_is_the_tables_and_the_same_for_every_session() {
             "{k}"
         );
     }
-    let wait = &tools[14]["inputSchema"]["properties"]["timeout"];
+    // `keepsakes` takes nothing, as `look` does.
+    assert_eq!(tools[14]["inputSchema"], tools[0]["inputSchema"]);
+    let wait = &tools[15]["inputSchema"]["properties"]["timeout"];
     assert_eq!(
         (
             &wait["type"],
@@ -1470,7 +1486,7 @@ async fn opening_events_arrive_with_the_first_call() {
     );
     assert!(
         text.ends_with(
-            "server out: The commands are look, go, attach, detach, say, chat, board,\n.. read, post, comment, vote, withdraw, examine, mark and wait; closing the\n.. connection is quit.\n"
+            "server out: The commands are look, go, attach, detach, say, chat, board,\n.. read, post, comment, vote, withdraw, examine, mark, keepsakes and wait;\n.. closing the connection is quit.\n"
         ),
         "{text}"
     );
