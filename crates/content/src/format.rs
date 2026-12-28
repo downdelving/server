@@ -112,6 +112,12 @@ pub struct FeatureFile {
     /// Optional.
     #[serde(default)]
     pub marked: Option<String>,
+    /// What a character who has marked this feature carries away from it,
+    /// shown by `keepsakes` wherever it goes, such as "A chalk rubbing of
+    /// the signs, folded in four." Only a feature with a `mark` may have
+    /// one. Held to the rules for `mark`. Optional.
+    #[serde(default)]
+    pub keepsake: Option<String>,
 }
 
 /// Front matter of `characters/<slug>.md`, a played character. The body is
