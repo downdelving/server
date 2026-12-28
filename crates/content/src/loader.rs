@@ -578,7 +578,11 @@ impl Loader {
                 }
             }
             self.check_line(rel, "a topic's `line`", &topic.line);
+            for ask in &topic.asks {
+                self.check_line(rel, "an ask", ask);
+            }
         }
+        let asks: Vec<Vec<String>> = b.topics.iter().map(|t| t.asks.clone()).collect();
         let being = Being {
             id,
             name: b.name,
@@ -611,7 +615,34 @@ impl Loader {
                 ),
             );
         }
+        self.check_asks(rel, &being, &asks);
         being
+    }
+
+    /// Each topic's `asks`, put to the being as `say` with `to` puts them:
+    /// an error for each that its own topic does not answer.
+    fn check_asks(&mut self, rel: &str, being: &Being, asks: &[Vec<String>]) {
+        for (topic, asks) in being.topics.iter().zip(asks) {
+            for ask in asks {
+                let said = speech_words(ask);
+                let wrong = if what_it_is_in(&said).is_some() {
+                    "it asks what a being is, which the server answers".to_string()
+                } else {
+                    match being.topic_for(&said) {
+                        Some(t) if std::ptr::eq(t, topic) => continue,
+                        Some(t) => format!("the topic with {} answers it", first_word(t)),
+                        None => "no topic answers it".to_string(),
+                    }
+                };
+                self.error(
+                    rel,
+                    format!(
+                        "the topic with {} asks `{ask}`, but {wrong}",
+                        first_word(topic)
+                    ),
+                );
+            }
+        }
     }
 
     /// A being's line: not blank, no longer than a `say` (B5), and one line
@@ -965,6 +996,14 @@ impl Loader {
             }
         }
     }
+}
+
+/// How a message names a topic: by its first word, quoted.
+fn first_word(topic: &Topic) -> String {
+    topic
+        .words
+        .first()
+        .map_or_else(|| "no words".to_string(), |w| format!("`{w}`"))
 }
 
 /// A hint for a reference that is a path to a file rather than an identifier.
@@ -2219,6 +2258,91 @@ mod tests {
                 "beings/walker.md: has the name of the character `characters/walker`"
             ),
             "{f:?}"
+        );
+    }
+
+    /// Orrin with a second topic, and `tally_asks` and `wedges_asks` as each
+    /// topic's `asks` lines.
+    fn orrin_asked(tally_asks: &str, wedges_asks: &str) -> String {
+        ORRIN
+            .replace(
+                "line = \"Every digger has a column.\"\n",
+                &format!("line = \"Every digger has a column.\"\n{tally_asks}"),
+            )
+            .replace(
+                "+++\nAn old",
+                &format!(
+                    "[[topics]]\nwords = [\"wedges\", \"tally post\"]\nline = \"Driven from within.\"\n{wedges_asks}+++\nAn old"
+                ),
+            )
+    }
+
+    /// A topic's `asks` are questions it is written to answer. Each is put
+    /// to the being as `say` with `to` would put it, and here each gets its
+    /// own topic's line, so the being loads with no error or finding.
+    #[test]
+    fn asks_their_own_topic_answers_load() {
+        let orrin = orrin_asked(
+            "asks = [\"Orrin, who keeps the tally?\", \"Why the first water?\"]\n",
+            "asks = [\"What of the tally post?\", \"Who drove the WEDGES?\"]\n",
+        );
+        let tree = Tree::valid_with(&[("beings/orrin.md", &orrin)]);
+        assert!(findings(&tree).is_empty());
+        let (world, _) = World::load(&tree.0).unwrap();
+        assert_eq!(world.beings["beings/orrin"].topics.len(), 2);
+    }
+
+    /// An ask that another topic answers, that no topic answers, or that
+    /// asks what a being is fails `check`, so a word added to one topic
+    /// can't quietly take a question written for another.
+    #[test]
+    fn an_ask_its_own_topic_does_not_answer_is_an_error() {
+        let orrin = orrin_asked(
+            "asks = [\"The tally and the wedges?\"]\n",
+            "asks = [\"The wedges and the tally?\", \"Good evening.\", \"Are you an AI?\"]\n",
+        );
+        let e = errors(&Tree::valid_with(&[("beings/orrin.md", &orrin)]));
+        assert!(
+            has(
+                &e,
+                "beings/orrin.md: the topic with `wedges` asks `The wedges and the tally?`, but the topic with `tally` answers it"
+            ),
+            "{e:?}"
+        );
+        assert!(
+            has(
+                &e,
+                "beings/orrin.md: the topic with `wedges` asks `Good evening.`, but no topic answers it"
+            ),
+            "{e:?}"
+        );
+        assert!(
+            has(
+                &e,
+                "beings/orrin.md: the topic with `wedges` asks `Are you an AI?`, but it asks what a being is, which the server answers"
+            ),
+            "{e:?}"
+        );
+        assert!(!has(&e, "`The tally and the wedges?`"), "{e:?}");
+    }
+
+    /// An ask is something said, so it is held to a `say`'s length and to
+    /// one line, as a being's lines are.
+    #[test]
+    fn a_blank_or_overlong_ask_is_an_error() {
+        let long = format!("tally {}", "a".repeat(crate::format::LINE_MAX));
+        let orrin = orrin_asked(&format!("asks = [\" \", \"{long}\"]\n"), "");
+        let e = errors(&Tree::valid_with(&[("beings/orrin.md", &orrin)]));
+        assert!(has(&e, "beings/orrin.md: an ask is empty"), "{e:?}");
+        assert!(
+            has(
+                &e,
+                &format!(
+                    "beings/orrin.md: an ask is longer than {} characters",
+                    crate::format::LINE_MAX
+                )
+            ),
+            "{e:?}"
         );
     }
 }
