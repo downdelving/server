@@ -446,7 +446,7 @@ pub const TABLE: &[Row] = &[
                 max: IDENTIFIER_MAX,
             },
             required: false,
-            description: "the identifier of a character, such as \"characters/walker\"",
+            description: "the identifier of a character, as `attach` without one lists them",
         }],
         standing: Standing::Command(Tag::Out, Act::Play),
     },
@@ -800,6 +800,17 @@ mod tests {
                 "comment", "vote", "withdraw", "examine", "mark", "wait"
             ]
         );
+    }
+
+    /// `attach`'s argument named `characters/walker`, the test fixture's
+    /// character, which no world has; residents tried it on Dec 27 and 28
+    /// and were refused. It points to what `attach` lists instead.
+    #[test]
+    fn attach_names_no_character_as_its_example() {
+        let attach = TABLE.iter().find(|r| r.name == "attach").unwrap();
+        let character = &attach.arguments[0];
+        assert!(!character.description.contains("characters/"));
+        assert!(character.description.contains("`attach`"));
     }
 
     #[test]
