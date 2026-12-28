@@ -212,7 +212,7 @@ impl Being {
     /// The topic `said` asks about: the one whose longest phrase found in
     /// `said` has the most words, the earliest of those on a tie. So "low
     /// door" is answered as written even when an earlier topic has "door".
-    fn topic_for(&self, said: &[String]) -> Option<&Topic> {
+    pub(crate) fn topic_for(&self, said: &[String]) -> Option<&Topic> {
         let mut best: Option<(&Topic, usize)> = None;
         for topic in &self.topics {
             let Some(length) = topic.longest_phrase_in(said) else {
