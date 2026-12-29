@@ -324,8 +324,9 @@ fn two_connects_at_once_play_the_same_character() {
     assert!(b.look().starts_with("Second Room"));
     drop(a);
     assert!(b.look().starts_with("Second Room"));
+    // `a`'s close may be being written still.
     let sessions: std::collections::BTreeSet<u64> = s
-        .use_log()
+        .use_log_so_far()
         .iter()
         .filter(|e| e["event"] == "call")
         .map(|e| e["session"].as_u64().unwrap())

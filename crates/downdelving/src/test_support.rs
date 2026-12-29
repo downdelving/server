@@ -12,7 +12,10 @@
 use std::ffi::OsString;
 use std::fs;
 use std::os::unix::fs::MetadataExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use downdelving_store::ledger::{self, LedgerError};
 
 /// A directory on a second device, removed on drop.
 pub(crate) struct SecondDir(pub PathBuf);
@@ -65,9 +68,37 @@ fn second_device_with(tag: &str, env: impl Fn(&str) -> Option<OsString>) -> Opti
     }
 }
 
+/// How long [`open_ledger_when_free`] waits for another holder to let a
+/// ledger copy go.
+pub(crate) const LOCK_PATIENCE: Duration = Duration::from_secs(5);
+
+/// Opens a ledger's two copies as `ledger::open` does. A copy that is in
+/// use is tried again until [`LOCK_PATIENCE`] runs out.
+///
+/// A test that closes a ledger and opens it again can find it still held.
+/// A copy's lock belongs to its open file, not to the descriptor, and a
+/// child process spawned by another test at that moment shares every
+/// open file until its exec closes them. So the test's own copy is held a
+/// moment longer than the test held it, and only while siblings spawn:
+/// such tests pass alone and fail under `cargo test --workspace`. Every
+/// other refusal is returned at once.
+pub(crate) fn open_ledger_when_free(
+    primary: &Path,
+    second: &Path,
+) -> Result<ledger::Opened, LedgerError> {
+    let deadline = Instant::now() + LOCK_PATIENCE;
+    loop {
+        match ledger::open(primary, second) {
+            Err(e) if e.0.contains("in use by another process") && Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            opened => return opened,
+        }
+    }
+}
+
 mod tests {
     use super::*;
-    use std::path::Path;
 
     /// The environment of a CI run whose `DD_TEST_SECOND_DEVICE` names the
     /// temporary directory itself, so on no second device.
@@ -93,6 +124,49 @@ mod tests {
             ci_without_a_second_device(key).filter(|_| key != "CI")
         });
         assert!(got.is_none());
+    }
+
+    /// A fresh primary directory and second-device directory for a ledger.
+    fn ledger_dirs(tag: &str) -> Option<(SecondDir, SecondDir)> {
+        let second = second_device(tag)?;
+        let primary = std::env::temp_dir().join(format!(
+            "dd-unit-ledger-{tag}-{}",
+            downdelving_scratch::process_tag()
+        ));
+        let _ = fs::remove_dir_all(&primary);
+        fs::create_dir_all(&primary).unwrap();
+        Some((SecondDir(primary), second))
+    }
+
+    /// A copy held for a moment by another holder (as a child process being
+    /// spawned holds it, between its fork and its exec) is opened once it
+    /// is let go, not refused as in use.
+    #[test]
+    fn a_ledger_held_for_a_moment_is_opened_once_it_is_let_go() {
+        let Some((primary, second)) = ledger_dirs("held") else {
+            return;
+        };
+        let (p, s) = (primary.0.join("ledger"), second.0.join("ledger"));
+        let held = ledger::open(&p, &s).unwrap();
+        let letting_go = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            drop(held);
+        });
+        assert!(open_ledger_when_free(&p, &s).is_ok());
+        letting_go.join().unwrap();
+    }
+
+    /// Any other refusal is given at once, without waiting.
+    #[test]
+    fn a_ledger_that_cannot_be_opened_is_refused_at_once() {
+        let Some((primary, second)) = ledger_dirs("refused") else {
+            return;
+        };
+        let missing = primary.0.join("no-such-dir").join("ledger");
+        let started = Instant::now();
+        let refused = open_ledger_when_free(&missing, &second.0.join("ledger"));
+        assert!(refused.is_err());
+        assert!(started.elapsed() < LOCK_PATIENCE, "{:?}", started.elapsed());
     }
 
     /// Every `.rs` file under `dir`, recursively, `target` left out.
