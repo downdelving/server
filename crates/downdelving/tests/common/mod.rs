@@ -367,6 +367,31 @@ impl Drop for Client {
     }
 }
 
+/// How long [`open_ledger_when_free`] waits for another holder to let a
+/// ledger copy go.
+pub const LOCK_PATIENCE: Duration = Duration::from_secs(5);
+
+/// Opens a ledger's two copies as `ledger::open` does, trying a copy that
+/// is in use again until [`LOCK_PATIENCE`] runs out. A child process
+/// another test is spawning shares every open file until its exec, the
+/// ledger's locked copy among them, so a copy closed with no server
+/// running can be held a moment longer. The twin of the unit tests' helper
+/// in `src/test_support.rs`, which tests it.
+pub fn open_ledger_when_free(
+    primary: &Path,
+    second: &Path,
+) -> Result<ledger::Opened, ledger::LedgerError> {
+    let deadline = Instant::now() + LOCK_PATIENCE;
+    loop {
+        match ledger::open(primary, second) {
+            Err(e) if e.0.contains("in use by another process") && Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(20));
+            }
+            opened => return opened,
+        }
+    }
+}
+
 /// A fresh directory on a device other than the scratch directory's, for
 /// the ledger's second copy (RFD 0006 P32): `$DD_TEST_SECOND_DEVICE` if set,
 /// else `/dev/shm`, a tmpfs on Linux. Where there is none (macOS, by
