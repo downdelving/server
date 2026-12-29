@@ -94,6 +94,7 @@ arguments = [{ name = "board", type = "one-of", values = ["ic", "ooc", "outside"
 
 [[door.tool]]
 name = "read"
+why = "Shows one item and its comments, then names the comment, and the vote while this account may give one, that would answer it. It writes nothing beyond the board notice record."
 arguments = [{ name = "item", type = "integer" }]
 
 [[door.tool]]
