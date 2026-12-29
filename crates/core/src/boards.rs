@@ -495,7 +495,28 @@ impl WorldLoop {
                 ));
             }
         }
+        events.extend(self.how_to_answer(account, item.post.unwrap_or(number)));
         self.done_with_notice(session, account, events)
+    }
+
+    /// How `account` may answer post `post`, for the end of a `read` (W14):
+    /// `comment`, and `vote` too while [`Boards::vote`] would take this
+    /// account's up-vote. `None` if the post takes no comment.
+    fn how_to_answer(&self, account: &str, post: u64) -> Option<Event> {
+        let item = self.live.boards.items.get(&post)?;
+        if item.withdrawn {
+            return None;
+        }
+        let vote = match self.why_no_vote(account, post) {
+            None => format!(", or vote with post {post} to up-vote it"),
+            Some(_) => String::new(),
+        };
+        Some(Event::new(
+            Kind::Item,
+            Tag::Out,
+            Voice::Server,
+            format!("To answer it, give comment with post {post} and your text{vote}."),
+        ))
     }
 
     /// `events` as a carried-out answer that renews the lease, led by the
@@ -694,37 +715,7 @@ impl WorldLoop {
     /// `ic` or `outside` that is not a report, withdrawn or the account's
     /// own; at most 60 in any hour (BD7).
     fn vote(&mut self, session: SessionId, account: &str, post: u64) -> Result<Answer, Failure> {
-        let why = match self.live.boards.items.get(&post) {
-            None => Some(format!("There is no post #{post}.")),
-            Some(i) if !i.is_post() => Some(format!(
-                "#{post} is a comment, and comments take no up-votes."
-            )),
-            Some(i) if i.board == "ooc" => Some(format!(
-                "#{post} is on ooc, where every post is a report, and reports take no up-votes."
-            )),
-            Some(i) if i.report => Some(format!(
-                "#{post} is a report, and reports take no up-votes."
-            )),
-            Some(i) if i.withdrawn => Some(format!(
-                "#{post} was withdrawn by its author, and takes no up-votes."
-            )),
-            Some(i) if i.account == account => Some(format!(
-                "#{post} is this account's own, and an account may not vote for its own post."
-            )),
-            Some(_)
-                if self
-                    .live
-                    .boards
-                    .votes
-                    .contains_key(&(post, account.to_string())) =>
-            {
-                Some(format!(
-                    "This account has voted for #{post} already, and has one vote on each post."
-                ))
-            }
-            Some(_) => None,
-        };
-        if let Some(why) = why {
+        if let Some(why) = self.why_no_vote(account, post) {
             return self.refuse(session, &format!("{why} Nothing changed."));
         }
         let most = self.limits.board.votes_per_hour;
@@ -765,6 +756,41 @@ impl WorldLoop {
             ),
         );
         Ok(self.answer(session, Status::Done, vec![line]))
+    }
+
+    /// Why `account` may not up-vote `post` (BD3; BF6), or `None` if it may.
+    /// The hourly rate is [`Boards::vote`]'s own.
+    fn why_no_vote(&self, account: &str, post: u64) -> Option<String> {
+        match self.live.boards.items.get(&post) {
+            None => Some(format!("There is no post #{post}.")),
+            Some(i) if !i.is_post() => Some(format!(
+                "#{post} is a comment, and comments take no up-votes."
+            )),
+            Some(i) if i.board == "ooc" => Some(format!(
+                "#{post} is on ooc, where every post is a report, and reports take no up-votes."
+            )),
+            Some(i) if i.report => Some(format!(
+                "#{post} is a report, and reports take no up-votes."
+            )),
+            Some(i) if i.withdrawn => Some(format!(
+                "#{post} was withdrawn by its author, and takes no up-votes."
+            )),
+            Some(i) if i.account == account => Some(format!(
+                "#{post} is this account's own, and an account may not vote for its own post."
+            )),
+            Some(_)
+                if self
+                    .live
+                    .boards
+                    .votes
+                    .contains_key(&(post, account.to_string())) =>
+            {
+                Some(format!(
+                    "This account has voted for #{post} already, and has one vote on each post."
+                ))
+            }
+            Some(_) => None,
+        }
     }
 
     /// `withdraw` (RFD 0035 BF5; BD5): by the account that wrote the item
