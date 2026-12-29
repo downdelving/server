@@ -2173,7 +2173,7 @@ struct Real {
 /// (and a panic in CI: `crate::test_support::second_device`).
 fn real(tag: &str, limits: Limits) -> Option<Real> {
     use downdelving_store::enrolment::DeclaredPass;
-    use downdelving_store::ledger::{self, PASS_HASH_FN, Record};
+    use downdelving_store::ledger::{PASS_HASH_FN, Record};
 
     let second = crate::test_support::second_device(tag)?;
     let dir = std::env::temp_dir().join(format!(
@@ -2183,7 +2183,11 @@ fn real(tag: &str, limits: Limits) -> Option<Real> {
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
     let ledger_dir = crate::test_support::SecondDir(dir.clone());
-    let open = || ledger::open(&dir.join("ledger"), &second.0.join("ledger")).unwrap();
+    // Closed and opened again below, so opened when free (see the helper).
+    let open = || {
+        crate::test_support::open_ledger_when_free(&dir.join("ledger"), &second.0.join("ledger"))
+            .unwrap()
+    };
     let now = unix_now();
     let declared = |label: &str, n: u32| DeclaredPass {
         label: label.to_string(),
