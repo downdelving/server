@@ -656,7 +656,11 @@ async fn board_lists_twenty_and_read_shows_fifty_comments() {
     assert!(l.events[5].parts[0].text.starts_with("#1,"));
     let r = ask(&w, b, Request::Read { item: 25 }).await;
     assert_eq!(r.status, Status::Done);
-    assert_eq!(r.events.len(), 52, "the post, 50 comments and a line");
+    assert_eq!(
+        r.events.len(),
+        53,
+        "the post, 50 comments, a line for more and how to answer"
+    );
     let p = &r.events[0];
     assert_eq!(p.kind, Kind::Item);
     assert_eq!(
@@ -675,7 +679,7 @@ async fn board_lists_twenty_and_read_shows_fifty_comments() {
         "The first 50 of its 52 comments are shown, oldest first."
     );
     let c = ask(&w, b, Request::Read { item: 26 }).await;
-    assert_eq!(c.events.len(), 1);
+    assert_eq!(c.events.len(), 2, "the comment and how to answer");
     assert_eq!(
         c.events[0].parts[0].text,
         "#26, a comment on #25, under a minute ago:"
@@ -686,6 +690,57 @@ async fn board_lists_twenty_and_read_shows_fifty_comments() {
     let r = ask(&w, a, comment(26, "nested")).await;
     assert_eq!(r.status, Status::Refused);
     assert!(words(&r).contains("comments do not nest"));
+}
+
+/// `read` ends by saying how to answer what was read (W14): `comment`
+/// with the post's number, and `vote` too while this account may still
+/// up-vote it. A withdrawn post, or a comment on one, takes no answer and
+/// gets no such line.
+#[tokio::test]
+async fn read_ends_with_how_to_answer() {
+    let store = SharedStore::default();
+    let (w, _t, _ticks) = begin(pool(1), &store, on());
+    let a = labelled(&w, "acct-a", "a").await;
+    let b = labelled(&w, "acct-b", "b").await;
+    past_notice(&w, a, post("ic", "One", "x")).await;
+    past_notice(&w, a, comment(1, "on one")).await;
+    past_notice(&w, a, report("ic", "Two", "x", "yes")).await;
+    past_notice(&w, a, post("ic", "Three", "x")).await;
+    past_notice(&w, a, comment(4, "on three")).await;
+    ask(&w, a, Request::Withdraw { item: 4 }).await;
+    past_notice(&w, a, report("ooc", "Six", "x", "no")).await;
+    let last = |r: &Answer| r.events.last().unwrap().parts[0].text.clone();
+    let both = "To answer it, give comment with post 1 and your text, or vote with post 1 \
+                to up-vote it.";
+    let only = "To answer it, give comment with post 1 and your text.";
+
+    let r = past_notice(&w, b, Request::Read { item: 1 }).await;
+    let e = r.events.last().unwrap();
+    assert_eq!(
+        (e.kind, e.tag, &e.voice),
+        (Kind::Item, Tag::Out, &Voice::Server)
+    );
+    assert_eq!(last(&r), both);
+    // A comment points to its post.
+    assert_eq!(last(&ask(&w, b, Request::Read { item: 2 }).await), both);
+    // Its own post, one already voted for, and a report take no vote.
+    assert_eq!(last(&ask(&w, a, Request::Read { item: 1 }).await), only);
+    ask(&w, b, Request::Vote { post: 1 }).await;
+    assert_eq!(last(&ask(&w, b, Request::Read { item: 1 }).await), only);
+    assert_eq!(
+        last(&ask(&w, b, Request::Read { item: 3 }).await),
+        "To answer it, give comment with post 3 and your text."
+    );
+    // Another account's post on ooc, asked as no report, takes no vote.
+    assert_eq!(
+        last(&ask(&w, b, Request::Read { item: 6 }).await),
+        "To answer it, give comment with post 6 and your text."
+    );
+    // Withdrawn: nothing to answer.
+    for item in [4, 5] {
+        let r = ask(&w, b, Request::Read { item }).await;
+        assert!(!words(&r).contains("To answer it"), "{}", words(&r));
+    }
 }
 
 /// BD7: 5 posts, 20 comments and 60 up-votes per account in any hour of

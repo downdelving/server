@@ -533,7 +533,7 @@ pub const TABLE: &[Row] = &[
     },
     Row {
         name: "read",
-        description: "Shows a post and up to 50 of its comments, oldest first, or one comment with its post's number.",
+        description: "Shows a post and up to 50 of its comments, oldest first, or one comment with its post's number, then how to answer it.",
         arguments: &[Arg {
             name: "item",
             ty: ITEM,
