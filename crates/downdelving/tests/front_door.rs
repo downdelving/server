@@ -38,8 +38,8 @@ use std::process::Command;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use common::{
-    Client, Scratch, Second, Server, bin, declare_passes, ledger_records, project_account,
-    second_device, second_device_with, wait_exit, wait_for,
+    Client, Scratch, Second, Server, bin, declare_passes, ledger_records, open_ledger_when_free,
+    project_account, second_device, second_device_with, wait_exit, wait_for,
 };
 use downdelving_store::enrolment::Enrolment;
 use downdelving_store::ledger::{self, PASS_HASH_FN, Record};
@@ -1111,7 +1111,7 @@ fn stop(mut server: Server) {
 
 /// The ledger's two copies, opened with no server running.
 fn open_ledger(s: &Scratch, second: &Second) -> ledger::Opened {
-    ledger::open(&s.data().join("ledger"), &second.0.join("ledger")).unwrap()
+    open_ledger_when_free(&s.data().join("ledger"), &second.0.join("ledger")).unwrap()
 }
 
 fn forged(account: &str, n: u32, expires: u64) -> Record {

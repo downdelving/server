@@ -109,6 +109,19 @@ impl Scratch {
             .map(|l| serde_json::from_str(l).expect("each use log line is JSON"))
             .collect()
     }
+
+    /// Entries of the use log so far, read while the server may be writing
+    /// it: a last line without its newline is still being written, and is
+    /// left for the next read. Every whole line must be JSON, as in
+    /// [`Scratch::use_log`], which a test reads once the server is down.
+    pub fn use_log_so_far(&self) -> Vec<Value> {
+        let text = fs::read_to_string(self.data().join("use.log")).unwrap_or_default();
+        let whole = text.rfind('\n').map_or("", |end| &text[..end]);
+        whole
+            .lines()
+            .map(|l| serde_json::from_str(l).expect("each whole use log line is JSON"))
+            .collect()
+    }
 }
 
 impl Drop for Scratch {
@@ -364,6 +377,31 @@ impl Drop for Client {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+    }
+}
+
+/// How long [`open_ledger_when_free`] waits for another holder to let a
+/// ledger copy go.
+pub const LOCK_PATIENCE: Duration = Duration::from_secs(5);
+
+/// Opens a ledger's two copies as `ledger::open` does, trying a copy that
+/// is in use again until [`LOCK_PATIENCE`] runs out. A child process
+/// another test is spawning shares every open file until its exec, the
+/// ledger's locked copy among them, so a copy closed with no server
+/// running can be held a moment longer. The twin of the unit tests' helper
+/// in `src/test_support.rs`, which tests it.
+pub fn open_ledger_when_free(
+    primary: &Path,
+    second: &Path,
+) -> Result<ledger::Opened, ledger::LedgerError> {
+    let deadline = Instant::now() + LOCK_PATIENCE;
+    loop {
+        match ledger::open(primary, second) {
+            Err(e) if e.0.contains("in use by another process") && Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(20));
+            }
+            opened => return opened,
+        }
     }
 }
 

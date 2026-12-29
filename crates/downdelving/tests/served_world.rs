@@ -54,10 +54,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use common::{
     Client, PROJECT_PASSES, Scratch, Second, Server, declare_passes, declare_passes_issued,
-    ledger_records, project_account, second_device, wait_exit, wait_for,
+    ledger_records, open_ledger_when_free, project_account, second_device, wait_exit, wait_for,
 };
 use downdelving_store::enrolment::Enrolment;
-use downdelving_store::ledger::{self, ANCHOR_LOCAL, FOR_PROJECT_SESSIONS, PASS_HASH_FN, Record};
+use downdelving_store::ledger::{ANCHOR_LOCAL, FOR_PROJECT_SESSIONS, PASS_HASH_FN, Record};
 use downdelving_store::passes::pass_hash;
 
 /// A fake DID, from the set the tree uses (RFD 0019 M17).
@@ -306,7 +306,7 @@ fn revoked(s: &Scratch) -> Vec<String> {
 
 /// Opens the ledger, with no server running, and hands it to `f`.
 fn with_ledger(s: &Scratch, second: &Second, f: impl FnOnce(&mut Enrolment)) {
-    let opened = ledger::open(&s.data().join("ledger"), &second_copy(second)).unwrap();
+    let opened = open_ledger_when_free(&s.data().join("ledger"), &second_copy(second)).unwrap();
     let mut e = Enrolment::start(opened.ledger, &opened.entries, now()).unwrap();
     f(&mut e);
 }
@@ -314,7 +314,7 @@ fn with_ledger(s: &Scratch, second: &Second, f: impl FnOnce(&mut Enrolment)) {
 /// Appends one chain-valid entry to both copies, with no server running,
 /// as a forger with the server's user could.
 fn append(s: &Scratch, second: &Second, records: Vec<Record>) {
-    let opened = ledger::open(&s.data().join("ledger"), &second_copy(second)).unwrap();
+    let opened = open_ledger_when_free(&s.data().join("ledger"), &second_copy(second)).unwrap();
     let mut ledger = opened.ledger;
     ledger.append(now(), records).unwrap();
 }

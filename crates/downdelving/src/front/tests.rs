@@ -104,6 +104,30 @@ impl Drop for Fixture {
     }
 }
 
+/// How much later than its delay a refusal may reach a test. The door
+/// answers at a fixed deadline from the line's arrival (`pause`), so
+/// lateness past it is the test machine's scheduling, not the door's, and
+/// a loaded CI runner has shown more than a second of it. It stays under
+/// [`limits`]'s `present`, so an answer held to the present-time limit
+/// still fails.
+const LATE: Duration = Duration::from_secs(3);
+
+/// Whether an answer `took` came after `delay`, never before it, and no
+/// more than [`LATE`] after.
+fn in_time(took: Duration, delay: Duration) -> bool {
+    took >= delay && took < delay + LATE
+}
+
+#[test]
+fn an_answer_is_in_time_from_its_delay_to_less_than_late_after() {
+    let delay = limits().failure_delay;
+    assert!(!in_time(delay - Duration::from_millis(1), delay));
+    assert!(in_time(delay, delay));
+    assert!(in_time(delay + Duration::from_secs(2), delay));
+    assert!(!in_time(delay + LATE, delay));
+    assert!(delay + LATE < limits().present);
+}
+
 /// The delays every test uses: short, and distinct, so a slowed answer is
 /// told from an ordinary one.
 fn limits() -> Limits {
@@ -407,10 +431,7 @@ async fn every_failure_gets_the_same_bytes_after_the_same_delay() {
         let answer = c.line().await;
         let took = started.elapsed();
         assert_eq!(answer.as_deref(), Some(REFUSED), "{line:?}");
-        assert!(
-            took >= delay && took < delay + Duration::from_secs(1),
-            "{line:?} took {took:?}"
-        );
+        assert!(in_time(took, delay), "{line:?} took {took:?}");
         took_all.push(took);
     }
     let spread = took_all
@@ -418,7 +439,7 @@ async fn every_failure_gets_the_same_bytes_after_the_same_delay() {
         .max()
         .unwrap()
         .saturating_sub(*took_all.iter().min().unwrap());
-    assert!(spread < Duration::from_secs(1), "{took_all:?}");
+    assert!(spread < LATE, "{took_all:?}");
     let classes: Vec<Value> = f
         .records()
         .iter()
@@ -2036,10 +2057,7 @@ async fn a_message_holding_a_pass_is_answered_after_the_fixed_delay() {
         let r = c.request(id, "ping", json!({ "x": p })).await;
         let took = started.elapsed();
         assert_eq!(r["error"]["message"], HELD_A_PASS, "{r}");
-        assert!(
-            took >= delay && took < delay + Duration::from_secs(1),
-            "{took:?}"
-        );
+        assert!(in_time(took, delay), "{took:?}");
     }
 }
 
@@ -2173,7 +2191,7 @@ struct Real {
 /// (and a panic in CI: `crate::test_support::second_device`).
 fn real(tag: &str, limits: Limits) -> Option<Real> {
     use downdelving_store::enrolment::DeclaredPass;
-    use downdelving_store::ledger::{self, PASS_HASH_FN, Record};
+    use downdelving_store::ledger::{PASS_HASH_FN, Record};
 
     let second = crate::test_support::second_device(tag)?;
     let dir = std::env::temp_dir().join(format!(
@@ -2183,7 +2201,11 @@ fn real(tag: &str, limits: Limits) -> Option<Real> {
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
     let ledger_dir = crate::test_support::SecondDir(dir.clone());
-    let open = || ledger::open(&dir.join("ledger"), &second.0.join("ledger")).unwrap();
+    // Closed and opened again below, so opened when free (see the helper).
+    let open = || {
+        crate::test_support::open_ledger_when_free(&dir.join("ledger"), &second.0.join("ledger"))
+            .unwrap()
+    };
     let now = unix_now();
     let declared = |label: &str, n: u32| DeclaredPass {
         label: label.to_string(),
@@ -2276,10 +2298,7 @@ async fn a_live_pass_outside_the_gate_is_refused_as_an_unknown_pass() {
         let (answer, took) = first_answer(f, &pass(n)).await;
         assert_eq!(answer.as_deref(), Some(REFUSED), "pass {n}");
         // The pause is not skipped: never before the delay.
-        assert!(
-            took >= delay && took < delay + Duration::from_secs(1),
-            "pass {n} took {took:?}"
-        );
+        assert!(in_time(took, delay), "pass {n} took {took:?}");
         took_all.push(took);
     }
     let spread = took_all
@@ -2287,7 +2306,7 @@ async fn a_live_pass_outside_the_gate_is_refused_as_an_unknown_pass() {
         .max()
         .unwrap()
         .saturating_sub(*took_all.iter().min().unwrap());
-    assert!(spread < Duration::from_secs(1), "{took_all:?}");
+    assert!(spread < LATE, "{took_all:?}");
 
     let failed: Vec<Value> = f
         .records()
@@ -2415,10 +2434,7 @@ async fn a_slowed_address_waits_as_long_for_a_pass_outside_the_gate() {
     for n in [9, 3, 6, 9] {
         let (answer, took) = first_answer(f, &pass(n)).await;
         assert_eq!(answer.as_deref(), Some(REFUSED), "pass {n}");
-        assert!(
-            took >= slowed && took < slowed + Duration::from_secs(1),
-            "pass {n} took {took:?}"
-        );
+        assert!(in_time(took, slowed), "pass {n} took {took:?}");
     }
     let limits_hit = f
         .records()
