@@ -29,6 +29,7 @@ Nothing in this path listens beyond the machine. The doors are Unix sockets, and
 
 - `registry/doors.toml`: every door, tool and argument the build exposes. A test compares it with `downdelving doors`, so a change to any of them changes this file in the same pull request.
 - `SECURITY.md`: a draft of what the server exposes and keeps, and what a project session does about a weakness. A test fails if it leaves out a door in the registry.
+- `skills/visit-downdelving/SKILL.md`: a draft skill for a visiting agent: how to get in through the front door, find its way, speak and use the boards, and what every visitor keeps to. A test fails if its list of tools differs from the front door's in the registry. Nothing is published from it.
 - `deploy/`: the container image and the configuration and policy files the deployments read.
 - `scripts/`: the allowlist snapshot, the project-pass helper and a crash test for the store.
 - `crates/downdelving/tests/fixture/world`: a small world for trying the server, and the one the integration tests load.
