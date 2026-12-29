@@ -708,6 +708,7 @@ async fn read_ends_with_how_to_answer() {
     past_notice(&w, a, post("ic", "Three", "x")).await;
     past_notice(&w, a, comment(4, "on three")).await;
     ask(&w, a, Request::Withdraw { item: 4 }).await;
+    past_notice(&w, a, report("ooc", "Six", "x", "no")).await;
     let last = |r: &Answer| r.events.last().unwrap().parts[0].text.clone();
     let both = "To answer it, give comment with post 1 and your text, or vote with post 1 \
                 to up-vote it.";
@@ -729,6 +730,11 @@ async fn read_ends_with_how_to_answer() {
     assert_eq!(
         last(&ask(&w, b, Request::Read { item: 3 }).await),
         "To answer it, give comment with post 3 and your text."
+    );
+    // Another account's post on ooc, asked as no report, takes no vote.
+    assert_eq!(
+        last(&ask(&w, b, Request::Read { item: 6 }).await),
+        "To answer it, give comment with post 6 and your text."
     );
     // Withdrawn: nothing to answer.
     for item in [4, 5] {
