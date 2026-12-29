@@ -422,22 +422,28 @@ impl FakeServer {
                     let m = *mode.lock().unwrap();
                     let mut reader = BufReader::new(&stream);
                     let mut line = String::new();
+                    let mut reply = None;
                     if reader.read_line(&mut line).unwrap_or(0) > 0 {
                         let req: Value = serde_json::from_str(&line).unwrap();
                         requests.lock().unwrap().push(req.clone());
                         thread::sleep(Duration::from_millis(delay.load(Ordering::SeqCst)));
-                        let reply = match m {
+                        reply = match m {
                             Mode::CloseUnanswered => None,
                             Mode::RefuseAdmit(class) if req["op"] == "admit" => Some(json!({
                                 "ok": false, "error": class, "message": "refused by the fake",
                             })),
                             _ => Some(answer(&req, &passes)),
                         };
-                        if let Some(r) = reply {
-                            let _ = (&stream).write_all(format!("{r}\n").as_bytes());
-                        }
                     }
+                    // Uncounted before the answer goes, while the porter
+                    // surely still holds the connection. Counted after it,
+                    // a busy machine could run this thread late, after the
+                    // porter has its answer and has opened another, and
+                    // `max_open` would count one the porter has let go.
                     open.fetch_sub(1, Ordering::SeqCst);
+                    if let Some(r) = reply {
+                        let _ = (&stream).write_all(format!("{r}\n").as_bytes());
+                    }
                 });
             }
         });
