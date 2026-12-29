@@ -109,6 +109,19 @@ impl Scratch {
             .map(|l| serde_json::from_str(l).expect("each use log line is JSON"))
             .collect()
     }
+
+    /// Entries of the use log so far, read while the server may be writing
+    /// it: a last line without its newline is still being written, and is
+    /// left for the next read. Every whole line must be JSON, as in
+    /// [`Scratch::use_log`], which a test reads once the server is down.
+    pub fn use_log_so_far(&self) -> Vec<Value> {
+        let text = fs::read_to_string(self.data().join("use.log")).unwrap_or_default();
+        let whole = text.rfind('\n').map_or("", |end| &text[..end]);
+        whole
+            .lines()
+            .map(|l| serde_json::from_str(l).expect("each whole use log line is JSON"))
+            .collect()
+    }
 }
 
 impl Drop for Scratch {

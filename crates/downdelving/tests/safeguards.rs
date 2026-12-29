@@ -51,7 +51,7 @@ fn stop_during_moves(tag: &str, signal: &str, after: usize) {
         let _ = stream.write_all(lines.as_bytes());
     });
     wait_for("moves to be served", || {
-        s.use_log()
+        s.use_log_so_far()
             .iter()
             .filter(|e| e["outcome"] == "done")
             .count()
@@ -112,6 +112,21 @@ fn a_clean_stop_leaves_nothing_open(log: &[Value]) {
     assert_eq!(last["event"], "stop", "{last}");
     assert!(last.get("unanswered_calls").is_none(), "{last}");
     assert!(last.get("open_sessions").is_none(), "{last}");
+}
+
+/// A poll of the use log while the server writes it leaves a last line that
+/// has no newline yet for the next poll, rather than failing on it.
+#[test]
+fn a_use_log_line_still_being_written_is_left_for_the_next_poll() {
+    let s = Scratch::new("partial");
+    fs::write(
+        s.data().join("use.log"),
+        "{\"event\":\"open\",\"session\":1}\n{\"event\":\"ca",
+    )
+    .unwrap();
+    let log = s.use_log_so_far();
+    assert_eq!(log.len(), 1, "{log:?}");
+    assert_eq!(log[0]["event"], "open");
 }
 
 #[test]
@@ -260,7 +275,7 @@ fn connections_and_runs_are_logged() {
     let _server = Server::start(&s);
     let mut c = Client::start(&s);
     c.look();
-    let log = s.use_log();
+    let log = s.use_log_so_far();
     let starts: Vec<&Value> = log.iter().filter(|e| e["event"] == "start").collect();
     assert_eq!(starts.len(), 2, "{log:?}");
     assert_ne!(starts[0]["run"], starts[1]["run"]);
@@ -269,6 +284,6 @@ fn connections_and_runs_are_logged() {
     }
     assert!(log.iter().any(|e| e["event"] == "open"));
     wait_for("the first connection's close to be logged", || {
-        s.use_log().iter().any(|e| e["event"] == "close")
+        s.use_log_so_far().iter().any(|e| e["event"] == "close")
     });
 }
