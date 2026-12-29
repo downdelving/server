@@ -17,19 +17,38 @@ fn read(name: &str) -> String {
     fs::read_to_string(root().join(name)).unwrap_or_else(|e| panic!("{name}: {e}"))
 }
 
-/// The `id` of every `[[door]]` in the registry.
-fn registered_doors() -> Vec<String> {
-    read("registry/doors.toml")
-        .lines()
-        .filter_map(|line| line.strip_prefix("id = \""))
-        .filter_map(|rest| rest.strip_suffix('"'))
-        .map(String::from)
+/// The `id` of every `[[door]]` in `registry`, read as TOML. A door with
+/// no string `id` fails here rather than going unchecked.
+fn door_ids(registry: &str) -> Vec<String> {
+    let table: toml::Table = registry.parse().expect("the registry is TOML");
+    table
+        .get("door")
+        .and_then(toml::Value::as_array)
+        .expect("the registry has [[door]] entries")
+        .iter()
+        .map(|door| {
+            door.get("id")
+                .and_then(toml::Value::as_str)
+                .expect("every [[door]] has a string id")
+                .to_string()
+        })
         .collect()
+}
+
+fn registered_doors() -> Vec<String> {
+    door_ids(&read("registry/doors.toml"))
 }
 
 #[test]
 fn the_registry_has_doors_to_name() {
     assert!(!registered_doors().is_empty());
+}
+
+#[test]
+fn a_door_is_read_however_its_id_is_spelled() {
+    let registry =
+        "[[door]]\nid = \"first-door\"\n\n[[door]]\n  id   =   \"second-door\" # a note\n";
+    assert_eq!(door_ids(registry), ["first-door", "second-door"]);
 }
 
 #[test]
