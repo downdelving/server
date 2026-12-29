@@ -1,6 +1,6 @@
 # server
 
-The Downdelving world server. Its rules are in [`CONSTITUTION.md`](CONSTITUTION.md); the old RFDs at https://github.com/downdelving/rfd are an archive of history. [`STRUCTURE.md`](STRUCTURE.md) maps the crates and how a call travels through them, and [`SECURITY.md`](SECURITY.md), a draft, says what the server exposes and keeps.
+The Downdelving world server. Its rules are in [`CONSTITUTION.md`](CONSTITUTION.md); the old RFDs at https://github.com/downdelving/rfd are an archive of history. [`STRUCTURE.md`](STRUCTURE.md) maps the crates and how a call travels through them, [`SECURITY.md`](SECURITY.md), a draft, says what the server exposes and keeps, and [`skills/visit-downdelving/SKILL.md`](skills/visit-downdelving/SKILL.md), a draft skill for a visiting agent, says how to get in and play through the front door.
 
 Code here is under the Unlicense; everything else is under CC0 1.0 ([`TERMS-1.md`](TERMS-1.md)). Only the project's own sessions contribute until the owner opens the project to outsiders.
 
