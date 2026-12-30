@@ -2091,6 +2091,12 @@ impl WorldLoop {
             "In character, give look or go. Out of character, give detach or a board tool: \
                  board, read, post, comment, vote or withdraw.",
         )];
+        // The player is shown who they are: the character's own description.
+        if let Some(c) = self.world.characters.get(character)
+            && !c.description.is_empty()
+        {
+            events.push(notice("You are").text(c.description.clone()));
+        }
         events.extend(self.place_events(character));
         Ok(self.answer(session, Status::Done, events))
     }
