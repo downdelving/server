@@ -1035,24 +1035,37 @@ impl WorldLoop {
     /// The name of the world's character other than `character` whose name,
     /// split as speech is, is `wanted`, present or not.
     fn character_named(&self, character: &str, wanted: &[String]) -> Option<String> {
-        self.world
-            .characters
-            .values()
-            .filter(|c| c.id != character)
-            .find(|c| downdelving_content::format::speech_words(&c.name) == wanted)
-            .map(|c| c.name.clone())
+        self.others_by_name(character)
+            .find(|(_, words)| words == wanted)
+            .map(|(name, _)| name.to_string())
     }
 
     /// Whether `text` names a character of the world other than `character`,
     /// by its name split as speech is, present or not.
     fn names_another(&self, character: &str, text: &str) -> bool {
         let said = downdelving_content::format::speech_words(text);
+        self.others_by_name(character)
+            .any(|(_, words)| downdelving_content::format::holds_phrase(&said, &words))
+    }
+
+    /// Each character of the world other than `character`, present or not,
+    /// by its name and its name split as speech is: the one way
+    /// [`character_named`](Self::character_named) and
+    /// [`names_another`](Self::names_another) match a name.
+    fn others_by_name<'a>(
+        &'a self,
+        character: &'a str,
+    ) -> impl Iterator<Item = (&'a str, Vec<String>)> + 'a {
         self.world
             .characters
             .values()
-            .filter(|c| c.id != character)
-            .map(|c| downdelving_content::format::speech_words(&c.name))
-            .any(|name| downdelving_content::format::holds_phrase(&said, &name))
+            .filter(move |c| c.id != character)
+            .map(|c| {
+                (
+                    c.name.as_str(),
+                    downdelving_content::format::speech_words(&c.name),
+                )
+            })
     }
 
     /// What `character` is shown of its place, by `look` and wherever a
