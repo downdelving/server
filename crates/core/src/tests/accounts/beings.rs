@@ -384,9 +384,10 @@ async fn said_to_a_character_no_being_answers_and_all_hear_whom() {
     }
 }
 
-/// `say` with `to` nobody present (a character elsewhere or detached, the
-/// speaker itself, or no one at all) is refused, repeating nothing of what
-/// was given, and naming who may be spoken to here. Nothing is said.
+/// `say` with `to` nobody present (the speaker itself, a name nobody in the
+/// world has, a character detached, or no one at all) is refused, repeating
+/// nothing of what was given, and naming who may be spoken to here. Nothing
+/// is said.
 #[tokio::test]
 async fn said_to_nobody_here_is_refused_naming_who_is() {
     let store = SharedStore::default();
@@ -438,6 +439,64 @@ async fn said_to_nobody_here_is_refused_naming_who_is() {
         ),
         "{}",
         text(&refused)
+    );
+}
+
+/// `say` with `to` a character of the world that is not here now (gone on
+/// by an exit, detached, or never attached) says so by its name, so the
+/// speaker can tell a player who has moved on from a name it got wrong, and
+/// names who may be spoken to here, as any other refusal of `to` does.
+/// Nothing is said.
+#[tokio::test]
+async fn said_to_a_character_not_here_now_says_so_by_name() {
+    let store = SharedStore::default();
+    let (w, _t, _ticks) = begin_with(with_beings(), &store, limits(), policy());
+    let a = opened(&w, "acct-a").await;
+    let b = opened(&w, "acct-b").await;
+    ask(&w, a, attach(WREN)).await;
+    ask(&w, b, attach(ROOK)).await;
+    let gone = ask(
+        &w,
+        b,
+        Request::Go {
+            exit: "east".to_string(),
+        },
+    )
+    .await;
+    assert_eq!(gone.status, Status::Done, "{}", text(&gone));
+    drain(&w, a).await;
+    drain(&w, b).await;
+
+    let not_here = |name: &str| {
+        format!(
+            "{name} is not here now, so nothing was said. Give say with `to` as one of these, or without `to`: > Old Orrin, Orrin"
+        )
+    };
+    let refused = ask(&w, a, say_to("rook", "Still here?")).await;
+    assert_eq!(refused.status, Status::Refused, "{}", text(&refused));
+    let shown = text(&refused).replace("\n.. ", " ");
+    assert!(shown.contains(&not_here("Rook")), "{shown}");
+
+    ask(&w, b, Request::Detach).await;
+    let shown = text(&ask(&w, a, say_to("Rook", "Still here?")).await).replace("\n.. ", " ");
+    assert!(shown.contains(&not_here("Rook")), "{shown}");
+
+    let shown = text(&ask(&w, a, say_to("Walker", "Anyone?")).await).replace("\n.. ", " ");
+    assert!(shown.contains(&not_here("Walker")), "{shown}");
+    assert!(of_kind(&drain(&w, b).await, Kind::Speech).is_empty());
+
+    let mut empty = pool(1);
+    empty.beings.clear();
+    let store = SharedStore::default();
+    let (w, _t, _ticks) = begin_with(empty, &store, limits(), policy());
+    let a = opened(&w, "acct-a").await;
+    ask(&w, a, attach(WREN)).await;
+    let shown = text(&ask(&w, a, say_to("Walker", "Anyone?")).await).replace("\n.. ", " ");
+    assert!(
+        shown.contains(
+            "Walker is not here now, and there is nobody here to speak to, so nothing was said. Give say without `to` to speak aloud."
+        ),
+        "{shown}"
     );
 }
 

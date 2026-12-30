@@ -1004,18 +1004,43 @@ impl WorldLoop {
             .collect();
         names.sort_unstable();
         names.dedup();
+        // A character of the world that is not here is named, so a speaker
+        // can tell a player who moved on from a name it got wrong.
+        let (unanswered, nobody) = match self.character_named(character, &wanted) {
+            Some(name) => (
+                format!("{name} is not here now"),
+                format!("{name} is not here now, and there is nobody here to speak to"),
+            ),
+            None => (
+                "Nobody here answers to that name".to_string(),
+                "There is nobody here to speak to".to_string(),
+            ),
+        };
         Err(if names.is_empty() {
             refusal(
                 Tag::In,
-                "There is nobody here to speak to, so nothing was said. Give say without `to` to speak aloud.",
+                &format!("{nobody}, so nothing was said. Give say without `to` to speak aloud."),
             )
         } else {
             refusal(
                 Tag::In,
-                "Nobody here answers to that name, so nothing was said. Give say with `to` as one of these, or without `to`:",
+                &format!(
+                    "{unanswered}, so nothing was said. Give say with `to` as one of these, or without `to`:"
+                ),
             )
             .quoted(names.join(", "))
         })
+    }
+
+    /// The name of the world's character other than `character` whose name,
+    /// split as speech is, is `wanted`, present or not.
+    fn character_named(&self, character: &str, wanted: &[String]) -> Option<String> {
+        self.world
+            .characters
+            .values()
+            .filter(|c| c.id != character)
+            .find(|c| downdelving_content::format::speech_words(&c.name) == wanted)
+            .map(|c| c.name.clone())
     }
 
     /// Whether `text` names a character of the world other than `character`,
