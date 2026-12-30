@@ -30,6 +30,7 @@ fn being(id: &str, name: &str, called: &[&str], topics: &[(&[&str], &str)]) -> B
             .map(|(words, line)| Topic {
                 words: words.iter().map(|w| w.to_string()).collect(),
                 line: line.to_string(),
+                asks: Vec::new(),
             })
             .collect(),
         description: format!("{name} sits on the trough's edge."),
@@ -498,6 +499,53 @@ async fn said_to_a_character_not_here_now_says_so_by_name() {
         ),
         "{shown}"
     );
+}
+
+/// Given its idle, named or said to with `to`, a being with `asks` written
+/// is followed by a server notice offering them, one to a line, so that a
+/// speaker who keeps getting the same line learns what it does answer. A
+/// topic's line brings no notice, and neither does an idle from a being
+/// with no `asks`.
+#[tokio::test]
+async fn given_its_idle_a_being_offers_what_it_answers() {
+    let mut world = with_beings();
+    let orrin = world.beings.get_mut("beings/a-orrin").unwrap();
+    orrin.topics[0].asks = vec![
+        "Who keeps the tally?".to_string(),
+        "Whose column is longest?".to_string(),
+    ];
+    let store = SharedStore::default();
+    let (w, _t, _ticks) = begin_with(world, &store, limits(), policy());
+    let a = opened(&w, "acct-a").await;
+    ask(&w, a, attach(WREN)).await;
+    drain(&w, a).await;
+
+    let offered = "server out: Orrin gave the line it gives when asked nothing it knows. \
+                   It was written to answer questions like these: > Who keeps the tally?\n";
+    for events in [
+        said(&w, a, "Good evening, Orrin.").await,
+        said_events(&w, a, say_to("Orrin", "Good evening.")).await,
+    ] {
+        let kinds: Vec<Kind> = events.iter().map(|e| e.kind).collect();
+        assert_eq!(
+            kinds,
+            [Kind::Speech, Kind::Answer, Kind::Notice],
+            "{}",
+            render(&events)
+        );
+        assert_eq!(the_answer(&events, "Orrin"), "Orrin waits.");
+        assert_eq!(render(&events[2..]).replace("\n.. ", " "), offered);
+    }
+
+    let answered = said(&w, a, "Orrin, the tally?").await;
+    assert!(
+        of_kind(&answered, Kind::Notice).is_empty(),
+        "{}",
+        render(&answered)
+    );
+    let idle = said(&w, a, "Good evening, Old Orrin.").await;
+    assert_eq!(the_answer(&idle, "Old Orrin"), "Old Orrin waits.");
+    assert!(of_kind(&idle, Kind::Notice).is_empty(), "{}", render(&idle));
 }
 
 async fn said_events(w: &WorldHandle, s: SessionId, request: Request) -> Vec<Event> {

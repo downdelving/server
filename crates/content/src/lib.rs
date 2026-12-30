@@ -137,13 +137,21 @@ pub struct Topic {
     /// Each a [`format::is_being_word`].
     pub words: Vec<String>,
     pub line: String,
+    /// Questions it is written to answer, each one that `check` has seen
+    /// this topic answer.
+    pub asks: Vec<String>,
 }
+
+/// The most of a being's `asks` it offers a speaker given its idle.
+pub const OFFERED_ASKS: usize = 3;
 
 /// What a being gives back to one `say` (RFD 0045 B3, B4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Answer<'a> {
-    /// One of its lines: a topic's, or its `idle`.
+    /// A topic's line.
     Line(&'a str),
+    /// Its `idle`: it was asked nothing it knows.
+    Idle(&'a str),
     /// It was named and asked what it is: the server answers, not the being
     /// (B4).
     WhatItIs,
@@ -195,7 +203,19 @@ impl Being {
     /// [`Being::answer`] does when it is named, so always something.
     pub fn answer_to(&self, text: &str) -> Answer<'_> {
         self.reply(&format::speech_words(text), true, false)
-            .unwrap_or(Answer::Line(&self.idle))
+            .unwrap_or(Answer::Idle(&self.idle))
+    }
+
+    /// What it offers a speaker given its idle: the first of each topic's
+    /// `asks`, in the order the topics are written, at most
+    /// [`OFFERED_ASKS`]. Empty if no topic has any.
+    pub fn offered_asks(&self) -> Vec<&str> {
+        self.topics
+            .iter()
+            .filter_map(|t| t.asks.first())
+            .map(String::as_str)
+            .take(OFFERED_ASKS)
+            .collect()
     }
 
     fn reply(&self, said: &[String], named: bool, alone: bool) -> Option<Answer<'_>> {
@@ -204,7 +224,7 @@ impl Being {
         }
         match self.topic_for(said) {
             Some(t) if named || alone => Some(Answer::Line(&t.line)),
-            _ if named => Some(Answer::Line(&self.idle)),
+            _ if named => Some(Answer::Idle(&self.idle)),
             _ => None,
         }
     }
@@ -328,10 +348,12 @@ mod tests {
                 Topic {
                     words: vec!["tally".to_string(), "first water".to_string()],
                     line: "Tally line.".to_string(),
+                    asks: Vec::new(),
                 },
                 Topic {
                     words: vec!["wedges".to_string(), "tally post".to_string()],
                     line: "Wedges line.".to_string(),
+                    asks: Vec::new(),
                 },
             ],
             description: "An old digger.".to_string(),
@@ -385,9 +407,9 @@ mod tests {
         let o = orrin();
         assert_eq!(
             o.answer("Good evening, Orrin.", false),
-            Some(Answer::Line("Idle."))
+            Some(Answer::Idle("Idle."))
         );
-        assert_eq!(o.answer("Orrin Ashlow!", true), Some(Answer::Line("Idle.")));
+        assert_eq!(o.answer("Orrin Ashlow!", true), Some(Answer::Idle("Idle.")));
     }
 
     #[test]
@@ -433,11 +455,11 @@ mod tests {
         // Not "tally" inside another word, nor "first water" out of order.
         assert_eq!(
             o.answer("Orrin, tallying?", false),
-            Some(Answer::Line("Idle."))
+            Some(Answer::Idle("Idle."))
         );
         assert_eq!(
             o.answer("Orrin: water, first.", false),
-            Some(Answer::Line("Idle."))
+            Some(Answer::Idle("Idle."))
         );
         assert_eq!(o.answer("Orrinson, the tally?", false), None);
     }
@@ -461,7 +483,7 @@ mod tests {
             Some(Answer::Line("Wedges line."))
         );
         // Only the last word of a phrase, and only those endings.
-        let idle = Some(Answer::Line("Idle."));
+        let idle = Some(Answer::Idle("Idle."));
         assert_eq!(o.answer("Orrin, why the firsts water?", false), idle);
         assert_eq!(o.answer("Orrin, tallys?", false), tally);
         assert_eq!(o.answer("Orrin, tallied?", false), idle);
@@ -494,5 +516,43 @@ mod tests {
         assert_eq!(o.answer("Are you an AI?", true), Some(Answer::WhatItIs));
         assert_eq!(o.answer("Is the tally real?", true), Some(Answer::WhatItIs));
         assert_eq!(o.answer("Are you an AI?", false), None);
+    }
+
+    /// Said to with `to` and asked nothing it knows, it gives its idle, as
+    /// named it does.
+    #[test]
+    fn said_to_with_nothing_it_knows_it_gives_its_idle() {
+        let o = orrin();
+        assert_eq!(o.answer_to("Good evening."), Answer::Idle("Idle."));
+        assert_eq!(o.answer_to("The tally?"), Answer::Line("Tally line."));
+    }
+
+    /// What it offers a speaker given its idle: the first of each topic's
+    /// `asks`, in the order the topics are written, skipping a topic with
+    /// none, and no more than [`OFFERED_ASKS`].
+    #[test]
+    fn it_offers_the_first_ask_of_each_topic_with_any() {
+        let mut o = orrin();
+        assert!(o.offered_asks().is_empty());
+        o.topics[1].asks = vec!["Who drove the wedges?".to_string(), "Why?".to_string()];
+        assert_eq!(o.offered_asks(), ["Who drove the wedges?"]);
+        o.topics[0].asks = vec!["Who keeps the tally?".to_string()];
+        assert_eq!(
+            o.offered_asks(),
+            ["Who keeps the tally?", "Who drove the wedges?"]
+        );
+        for n in 0..OFFERED_ASKS {
+            o.topics.push(Topic {
+                words: vec![format!("word{n}")],
+                line: "Line.".to_string(),
+                asks: vec![format!("Ask {n}?")],
+            });
+        }
+        let offered = o.offered_asks();
+        assert_eq!(offered.len(), OFFERED_ASKS);
+        assert_eq!(
+            offered[..2],
+            ["Who keeps the tally?", "Who drove the wedges?"]
+        );
     }
 }
