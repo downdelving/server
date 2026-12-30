@@ -82,13 +82,26 @@ fn the_skill_lists_exactly_the_front_door_s_tools() {
     assert_eq!(listed_tools(&read(SKILL)), door);
 }
 
+/// A skill's front matter: what lies between its opening "---" line and the
+/// next "---" line, or `None` if either is missing.
+fn front_matter(skill: &str) -> Option<&str> {
+    skill
+        .strip_prefix("---\n")
+        .and_then(|rest| rest.split_once("\n---\n"))
+        .map(|(front, _)| front)
+}
+
+#[test]
+fn front_matter_needs_both_delimiters() {
+    assert_eq!(front_matter("---\nname: a\n---\n# A\n"), Some("name: a"));
+    assert_eq!(front_matter("---\nname: a\n# A\n"), None);
+    assert_eq!(front_matter("name: a\n---\n# A\n"), None);
+}
+
 #[test]
 fn the_skill_starts_with_its_name_and_description() {
     let skill = read(SKILL);
-    let front = skill
-        .strip_prefix("---\n")
-        .and_then(|rest| rest.split("\n---\n").next())
-        .expect("the skill starts with front matter between --- lines");
+    let front = front_matter(&skill).expect("the skill starts with front matter between --- lines");
     assert!(
         front.lines().any(|l| l == "name: visit-downdelving"),
         "{front}"
