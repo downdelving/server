@@ -582,7 +582,6 @@ impl Loader {
                 self.check_line(rel, "an ask", ask);
             }
         }
-        let asks: Vec<Vec<String>> = b.topics.iter().map(|t| t.asks.clone()).collect();
         let being = Being {
             id,
             name: b.name,
@@ -595,6 +594,7 @@ impl Loader {
                 .map(|t| Topic {
                     words: t.words,
                     line: t.line,
+                    asks: t.asks,
                 })
                 .collect(),
             description: body,
@@ -615,15 +615,15 @@ impl Loader {
                 ),
             );
         }
-        self.check_asks(rel, &being, &asks);
+        self.check_asks(rel, &being);
         being
     }
 
     /// Each topic's `asks`, put to the being as `say` with `to` puts them:
     /// an error for each that its own topic does not answer.
-    fn check_asks(&mut self, rel: &str, being: &Being, asks: &[Vec<String>]) {
-        for (topic, asks) in being.topics.iter().zip(asks) {
-            for ask in asks {
+    fn check_asks(&mut self, rel: &str, being: &Being) {
+        for topic in &being.topics {
+            for ask in &topic.asks {
                 let said = speech_words(ask);
                 let wrong = if what_it_is_in(&said).is_some() {
                     "it asks what a being is, which the server answers".to_string()
