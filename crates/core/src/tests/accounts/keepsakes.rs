@@ -147,20 +147,22 @@ async fn a_mark_the_content_no_longer_keeps_shows_nothing() {
 }
 
 /// Marking a feature that leaves a keepsake says, out of character, that
-/// `keepsakes` shows it, and so does marking it again.
+/// `keepsakes` shows it, and so does marking it again, last, after what is
+/// new since the mark.
 #[tokio::test]
 async fn marking_what_leaves_a_keepsake_points_to_keepsakes() {
     let store = SharedStore::default();
     let (w, _t, _ticks) = begin(keeping(), &store, limits());
     let a = opened(&w, "acct-a").await;
     ask(&w, a, attach(WALKER)).await;
-    for _ in 0..2 {
+    for expected in [1, 2] {
         let made = ask(&w, a, mark("signs")).await;
         let notices = of_kind(&made, Kind::Notice);
-        assert_eq!(notices.len(), 1, "{}", text(&made));
-        assert_eq!(notices[0].tag, Tag::Out);
-        assert_eq!(notices[0].voice, Voice::Server);
-        assert_eq!(shown(notices[0]), KEPT_NOTICE);
+        assert_eq!(notices.len(), expected, "{}", text(&made));
+        let last = notices[expected - 1];
+        assert_eq!(last.tag, Tag::Out);
+        assert_eq!(last.voice, Voice::Server);
+        assert_eq!(shown(last), KEPT_NOTICE);
     }
     let made = ask(&w, a, mark("post")).await;
     assert!(of_kind(&made, Kind::Notice).is_empty(), "{}", text(&made));

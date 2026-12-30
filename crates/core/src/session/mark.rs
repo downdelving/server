@@ -1,7 +1,9 @@
 //! `mark`: a character leaves its mark on a feature of its place, where
 //! the feature takes one (its `mark` line in the content), once. Marking
-//! again adds nothing and says the mark is already there. There are no
-//! counts, rewards or limits.
+//! again adds nothing and says the mark is already there, then, out of
+//! character, who has marked the feature since, newest first, and what in
+//! the place the character has yet to mark, so a return visit finds what
+//! is new. There are no counts, rewards or limits.
 //!
 //! The marker is shown the feature's mark line; those present are told
 //! that it made a mark. The store keeps the mark by place, feature and
@@ -152,7 +154,59 @@ impl WorldLoop {
         if let Some(yours) = yours {
             line.push_str(&format!(" {yours}"));
         }
-        Ok(self.answer(session, Status::Done, vec![in_world(line)]))
+        let news = Event::new(
+            Kind::Notice,
+            Tag::Out,
+            Voice::Server,
+            format!("{} {}", self.marked_since(mark), self.left_to_mark(mark)),
+        );
+        Ok(self.answer(session, Status::Done, vec![in_world(line), news]))
+    }
+
+    /// Who has marked `mark`'s feature since `mark` was made, newest first,
+    /// as a sentence. A character the world no longer has is not named.
+    fn marked_since(&self, mark: &Mark) -> String {
+        let names: Vec<String> = self
+            .live
+            .marks
+            .makers_newest_first(&mark.place, &mark.feature)
+            .into_iter()
+            .take_while(|&c| c != mark.character)
+            .filter_map(|c| self.world.characters.get(c))
+            .map(|c| c.name.clone())
+            .collect();
+        if names.is_empty() {
+            format!("Nobody has marked the {} since you.", mark.feature)
+        } else {
+            format!(
+                "Since your mark, the {} has been marked by {}.",
+                mark.feature,
+                name_list(&names)
+            )
+        }
+    }
+
+    /// What in `mark`'s place takes a mark that `mark`'s character has not
+    /// yet made, as a sentence.
+    fn left_to_mark(&self, mark: &Mark) -> String {
+        let left: Vec<&str> = self
+            .world
+            .place(&mark.place)
+            .map(|place| place.markable_feature_names())
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|&feature| {
+                !self.live.marks.holds(&Mark {
+                    feature: feature.to_string(),
+                    ..mark.clone()
+                })
+            })
+            .collect();
+        if left.is_empty() {
+            "You have marked everything here that takes a mark.".to_string()
+        } else {
+            format!("Still to mark here: {}.", left.join(", "))
+        }
     }
 
     /// What `examine` adds of `feature` of `place` for `character`: its

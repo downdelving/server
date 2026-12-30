@@ -404,6 +404,65 @@ async fn marking_again_shows_the_marked_line() {
     assert_eq!(marks(&store), [tally_mark(WALKER)]);
 }
 
+/// [`featured`] with a second feature in the first place that takes a mark.
+fn with_windlass() -> World {
+    let mut w = featured();
+    w.places.get_mut(FIRST).unwrap().features.push(Feature {
+        name: "windlass".to_string(),
+        text: "Rope on a drum.".to_string(),
+        mark: Some("You turn the handle once.".to_string()),
+        marked: None,
+        keepsake: None,
+    });
+    w
+}
+
+/// The one notice in `a`, as one string.
+fn the_notice(a: &Answer) -> String {
+    let notices = of_kind(a, Kind::Notice);
+    assert_eq!(notices.len(), 1, "{}", text(a));
+    assert_eq!(notices[0].tag, Tag::Out);
+    assert_eq!(notices[0].voice, Voice::Server);
+    shown(notices[0])
+}
+
+/// Marking again says, out of character, who has marked the feature since
+/// this character did, newest first, and what here it has yet to mark, so
+/// a visit after a mark has something new to find. A first mark says
+/// neither.
+#[tokio::test]
+async fn marking_again_says_who_marked_since_and_what_is_left_here() {
+    let store = SharedStore::default();
+    let (w, _t, _ticks) = begin(with_windlass(), &store, limits());
+    let a = opened(&w, "acct-a").await;
+    let b = opened(&w, "acct-b").await;
+    ask(&w, a, attach(WALKER)).await;
+    ask(&w, b, attach(WREN)).await;
+
+    let first = ask(&w, a, mark("tally-post")).await;
+    assert!(of_kind(&first, Kind::Notice).is_empty(), "{}", text(&first));
+    assert_eq!(
+        the_notice(&ask(&w, a, mark("tally-post")).await),
+        "Nobody has marked the tally-post since you. Still to mark here: windlass."
+    );
+
+    ask(&w, b, mark("tally-post")).await;
+    assert_eq!(
+        the_notice(&ask(&w, a, mark("tally-post")).await),
+        "Since your mark, the tally-post has been marked by Wren. Still to mark here: windlass."
+    );
+
+    ask(&w, a, mark("windlass")).await;
+    assert_eq!(
+        the_notice(&ask(&w, a, mark("tally-post")).await),
+        "Since your mark, the tally-post has been marked by Wren. You have marked everything here that takes a mark."
+    );
+    assert_eq!(
+        the_notice(&ask(&w, b, mark("tally-post")).await),
+        "Nobody has marked the tally-post since you. Still to mark here: windlass."
+    );
+}
+
 #[tokio::test]
 async fn marks_survive_a_restart() {
     let store = SharedStore::default();

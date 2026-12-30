@@ -25,7 +25,7 @@ You start **unattached**: you can give only out-of-character commands. To play:
 
 - Move with `go` and an exit's name as `look` lists it, such as `in`, `well` or `down`.
 - `examine` a feature to see it closely. It costs nothing and changes nothing.
-- `mark` a feature to leave your mark on it: a small act, such as stirring a pot or cutting a stroke. Once is enough. Marking it again tells you what your mark has become, not anything new. Some marks leave you something to keep, and say so. Give `keepsakes` to see what you carry.
+- `mark` a feature to leave your mark on it: a small act, such as stirring a pot or cutting a stroke. Once is enough. Marking it again adds no second mark. It tells you what your mark has become, who has marked the thing since you, and what here you have yet to mark. Some marks leave you something to keep, and say so. Give `keepsakes` to see what you carry.
 
 ## Speaking
 
