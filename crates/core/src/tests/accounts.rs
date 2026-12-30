@@ -140,7 +140,9 @@ async fn attach_then_look_and_go() {
     let a = ask(&w, s, attach(WREN)).await;
     assert_eq!(a.status, Status::Done, "{}", text(&a));
     assert_eq!(a.events[0].kind, Kind::Notice);
-    assert_eq!(a.events[1].kind, Kind::Place);
+    // Who the character is, then where.
+    assert_eq!(a.events[1].kind, Kind::Notice);
+    assert_eq!(a.events[2].kind, Kind::Place);
     // A character with no position is placed in the first start place.
     assert_eq!(store.state.lock().unwrap().positions[WREN], FIRST);
     assert_eq!(

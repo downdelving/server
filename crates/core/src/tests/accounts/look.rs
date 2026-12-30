@@ -56,6 +56,23 @@ async fn a_place_with_nobody_else_is_unchanged() {
     assert!(!text(&looked).contains("Also here"), "{}", text(&looked));
 }
 
+/// Attaching shows the player who they are: the character's own description,
+/// before the place. One with none is told nothing in its stead.
+#[tokio::test]
+async fn attach_shows_the_characters_own_description() {
+    let store = SharedStore::default();
+    let mut world = pool3();
+    world.characters.get_mut(ROOK).unwrap().description = String::new();
+    let (w, _t, _ticks) = begin(world, &store, limits());
+    let a = opened(&w, "acct-a").await;
+    let wren = text(&ask(&w, a, attach(WREN)).await);
+    assert!(wren.contains("You are"), "{wren}");
+    assert!(wren.contains("Someone else."), "{wren}");
+    let b = opened(&w, "acct-b").await;
+    let rook = text(&ask(&w, b, attach(ROOK)).await);
+    assert!(!rook.contains("You are"), "{rook}");
+}
+
 /// Those present are listed, by name, and never the looker; a character in
 /// another place is not.
 #[tokio::test]
