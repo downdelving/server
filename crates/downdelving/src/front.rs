@@ -301,7 +301,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use downdelving_content::nofollow;
 use downdelving_core::event::{Event, Kind, Voice, render, strip};
-use downdelving_core::session::{AtOpening, Opening, Status, Terms};
+use downdelving_core::session::{Answer, AtOpening, Opening, Status, Terms};
 use downdelving_core::table::{self, Row, Tag};
 use downdelving_core::{SessionId, WorldHandle};
 use downdelving_store::enrolment::Enrolment;
@@ -1766,7 +1766,7 @@ async fn call<F: Future<Output = ()>>(
             // that sets `play` aside ends a wait here too, with the reason,
             // as the pass's lapse does (W16).
             let mut peeked = false;
-            loop {
+            let answer = loop {
                 tokio::select! {
                     biased;
                     () = stopping(stop) => return Called::Stopped,
@@ -1781,7 +1781,8 @@ async fn call<F: Future<Output = ()>>(
                         peeked = true;
                     }
                 }
-            }
+            };
+            answer.map(said_if_nothing_happened)
         }
     };
     match answer {
@@ -1795,6 +1796,21 @@ async fn call<F: Future<Output = ()>>(
             }
         }
     }
+}
+
+/// What a wait that took no event says: an empty answer reads as a broken
+/// tool, so the door says that nothing happened and what to give next.
+const NOTHING_HAPPENED: &str = "Nothing happened that you would be told of. Give look to see who and what is here, or wait again.";
+
+/// `answer`, a wait's, with [`NOTHING_HAPPENED`] in the server's voice if
+/// it was carried out and took no event. The world's own answer stays
+/// empty, so its queue and every other door read a wait as before.
+fn said_if_nothing_happened(mut answer: Answer) -> Answer {
+    if answer.status == Status::Done && answer.events.is_empty() {
+        let notice = Event::new(Kind::Notice, Tag::Out, Voice::Server, NOTHING_HAPPENED);
+        answer.events.push(notice);
+    }
+    answer
 }
 
 /// The tag a door's own refusal of a row carries (F2): the row's, as it is
