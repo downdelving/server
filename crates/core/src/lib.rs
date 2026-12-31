@@ -552,6 +552,7 @@ fn start_with(
         said: BTreeMap::new(),
         moved: BTreeMap::new(),
         chatted: BTreeMap::new(),
+        departures: BTreeMap::new(),
     };
     let (mut changes, mut notes) = reconcile(&wl.world, &wl.live);
     let (held, held_notes) = session::reconcile_held(&wl.world, &wl.live.positions, &wl.live.holds);
@@ -643,6 +644,12 @@ struct WorldLoop {
     /// For each account, the ticks of its `chat`s heard in the last minute,
     /// oldest first (RFD 0032 CH4). Times only: never the text or channel.
     chatted: BTreeMap<String, std::collections::VecDeque<Duration>>,
+    /// For each place and character, the exit by which the character last
+    /// left that place, if it has not arrived there since: what those
+    /// present were told when it went, kept so `say` with `to` can say it
+    /// to whoever asks after it there. In memory only, so a restart forgets
+    /// it.
+    departures: BTreeMap<(String, String), String>,
 }
 
 impl WorldLoop {
