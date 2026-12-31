@@ -553,6 +553,7 @@ fn start_with(
         moved: BTreeMap::new(),
         chatted: BTreeMap::new(),
         departures: BTreeMap::new(),
+        offers: BTreeMap::new(),
     };
     let (mut changes, mut notes) = reconcile(&wl.world, &wl.live);
     let (held, held_notes) = session::reconcile_held(&wl.world, &wl.live.positions, &wl.live.holds);
@@ -650,6 +651,10 @@ struct WorldLoop {
     /// to whoever asks after it there. In memory only, so a restart forgets
     /// it.
     departures: BTreeMap<(String, String), String>,
+    /// For each character and being, how many times the being has given
+    /// that character its idle, so each idle offers the next of its `asks`.
+    /// In memory only, so a restart offers the first ones again.
+    offers: BTreeMap<(String, String), usize>,
 }
 
 impl WorldLoop {

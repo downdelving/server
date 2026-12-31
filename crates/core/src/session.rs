@@ -592,19 +592,43 @@ fn being_event(being: &downdelving_content::Being) -> Event {
 /// What a being answered a `say` (RFD 0045 B3, B4), to the speaker alone:
 /// its answer, then, if that was its idle, what it offers to be asked
 /// instead.
-fn answered(b: &downdelving_content::Being, answer: downdelving_content::Answer<'_>) -> Vec<Event> {
+fn answered(
+    b: &downdelving_content::Being,
+    answer: downdelving_content::Answer<'_>,
+    turn: usize,
+) -> Vec<Event> {
     let mut events = vec![answer_event(b, answer)];
     if matches!(answer, downdelving_content::Answer::Idle(_)) {
-        events.extend(offer(b));
+        events.extend(offer(b, turn));
     }
     events
 }
 
+/// Which turn of `b`'s offers `answer` to `character` is: how many idles
+/// `b` gave it before, counted in `offers`, and counted once more if this
+/// is an idle too. A topic's line is no turn.
+fn turn(
+    offers: &mut BTreeMap<(String, String), usize>,
+    character: &str,
+    b: &downdelving_content::Being,
+    answer: downdelving_content::Answer<'_>,
+) -> usize {
+    if !matches!(answer, downdelving_content::Answer::Idle(_)) {
+        return 0;
+    }
+    let given = offers
+        .entry((character.to_string(), b.id.clone()))
+        .or_default();
+    *given += 1;
+    *given - 1
+}
+
 /// The notice after a being's idle that offers the questions its writers
 /// wrote it to answer, one to a line, or nothing if they wrote none. A
-/// speaker who keeps getting the same line learns what it does answer.
-fn offer(b: &downdelving_content::Being) -> Option<Event> {
-    let asks = b.offered_asks();
+/// speaker who keeps getting the same line learns what it does answer, and
+/// is offered the next of them each `turn`.
+fn offer(b: &downdelving_content::Being, turn: usize) -> Option<Event> {
+    let asks = b.offered_asks(turn);
     if asks.is_empty() {
         return None;
     }
@@ -984,7 +1008,7 @@ impl WorldLoop {
     /// [`answered`] puts after it. Speech that names another character is
     /// meant for it, so it is not spoken to a being alone: only a being
     /// named in it answers.
-    fn being_answer(&self, character: &str, text: &str) -> Vec<Event> {
+    fn being_answer(&mut self, character: &str, text: &str) -> Vec<Event> {
         let alone = self.present(character).is_empty() && !self.names_another(character, text);
         let place = self.place_of(character);
         let mut chosen: Option<(&downdelving_content::Being, downdelving_content::Answer<'_>)> =
@@ -1000,7 +1024,9 @@ impl WorldLoop {
                 chosen = Some((b, answer));
             }
         }
-        chosen.map_or_else(Vec::new, |(b, answer)| answered(b, answer))
+        chosen.map_or_else(Vec::new, |(b, answer)| {
+            answered(b, answer, turn(&mut self.offers, character, b, answer))
+        })
     }
 
     /// Whom `say`'s `to` names, among those `character` may speak to in its
@@ -1746,7 +1772,8 @@ impl WorldLoop {
             None => self.being_answer(character, &text),
             Some(Listener::Being(id)) => {
                 let b = &self.world.beings[id];
-                answered(b, b.answer_to(&text))
+                let answer = b.answer_to(&text);
+                answered(b, answer, turn(&mut self.offers, character, b, answer))
             }
             Some(Listener::Character(_)) => Vec::new(),
         };
