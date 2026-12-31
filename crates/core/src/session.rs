@@ -1033,12 +1033,10 @@ impl WorldLoop {
         names.sort_unstable();
         names.dedup();
         // A character of the world that is not here is named, so a speaker
-        // can tell a player who moved on from a name it got wrong.
+        // can tell a player who moved on from a name it got wrong, with the
+        // exit it last left here by, if any, so the speaker can follow.
         let (unanswered, nobody) = match self.character_named(character, &wanted) {
-            Some(name) => (
-                format!("{name} is not here now"),
-                format!("{name} is not here now, and there is nobody here to speak to"),
-            ),
+            Some(other) => self.not_here_now(&place, other),
             None => (
                 "Nobody here answers to that name".to_string(),
                 "There is nobody here to speak to".to_string(),
@@ -1060,12 +1058,39 @@ impl WorldLoop {
         })
     }
 
-    /// The name of the world's character other than `character` whose name,
-    /// split as speech is, is `wanted`, present or not.
-    fn character_named(&self, character: &str, wanted: &[String]) -> Option<String> {
+    /// What a refusal of `to` says of `other`, a character of the world not
+    /// in `place`: that it is not here now and, if it last left `place` by
+    /// an exit and has not come back, which one. The first is said where
+    /// someone else may be spoken to, the second where nobody may.
+    fn not_here_now(
+        &self,
+        place: &str,
+        other: &downdelving_content::Character,
+    ) -> (String, String) {
+        let name = &other.name;
+        match self.departures.get(&(place.to_string(), other.id.clone())) {
+            Some(exit) => {
+                let gone = format!("{name} is not here now, and last went {exit} from here");
+                let nobody = format!("{gone}; there is nobody here to speak to");
+                (gone, nobody)
+            }
+            None => (
+                format!("{name} is not here now"),
+                format!("{name} is not here now, and there is nobody here to speak to"),
+            ),
+        }
+    }
+
+    /// The world's character other than `character` whose name, split as
+    /// speech is, is `wanted`, present or not.
+    fn character_named<'a>(
+        &'a self,
+        character: &'a str,
+        wanted: &[String],
+    ) -> Option<&'a downdelving_content::Character> {
         self.others_by_name(character)
             .find(|(_, words)| words == wanted)
-            .map(|(name, _)| name.to_string())
+            .map(|(other, _)| other)
     }
 
     /// Whether `text` names a character of the world other than `character`,
@@ -1077,23 +1102,18 @@ impl WorldLoop {
     }
 
     /// Each character of the world other than `character`, present or not,
-    /// by its name and its name split as speech is: the one way
+    /// with its name split as speech is: the one way
     /// [`character_named`](Self::character_named) and
     /// [`names_another`](Self::names_another) match a name.
     fn others_by_name<'a>(
         &'a self,
         character: &'a str,
-    ) -> impl Iterator<Item = (&'a str, Vec<String>)> + 'a {
+    ) -> impl Iterator<Item = (&'a downdelving_content::Character, Vec<String>)> + 'a {
         self.world
             .characters
             .values()
             .filter(move |c| c.id != character)
-            .map(|c| {
-                (
-                    c.name.as_str(),
-                    downdelving_content::format::speech_words(&c.name),
-                )
-            })
+            .map(|c| (c, downdelving_content::format::speech_words(&c.name)))
     }
 
     /// What `character` is shown of its place, by `look` and wherever a
@@ -1217,11 +1237,13 @@ impl WorldLoop {
         }
     }
 
-    /// Tells those present in `character`'s place that it arrived.
+    /// Tells those present in `character`'s place that it arrived, and
+    /// forgets how it last left that place.
     fn tell_arrival(&mut self, character: &str) {
         if let Some(place) = self.live.positions.get(character).cloned() {
             let line = self.arrival(character);
             self.tell_place(&place, character, &line);
+            self.departures.remove(&(place, character.to_string()));
         }
     }
 
@@ -1912,6 +1934,9 @@ impl WorldLoop {
         let (left, came) = (self.going(character, &name), self.arrival(character));
         self.tell_place(&from, character, &left);
         self.tell_place(&to, character, &came);
+        self.departures.remove(&(to, character.to_string()));
+        self.departures
+            .insert((from, character.to_string()), name.clone());
         let mut events = vec![Event::new(
             Kind::Went,
             Tag::In,

@@ -473,14 +473,16 @@ async fn said_to_a_character_not_here_now_says_so_by_name() {
             "{name} is not here now, so nothing was said. Give say with `to` as one of these, or without `to`: > Old Orrin, Orrin"
         )
     };
+    let went_east = "Rook is not here now, and last went east from here, so nothing was said. Give say with `to` as one of these, or without `to`: > Old Orrin, Orrin";
     let refused = ask(&w, a, say_to("rook", "Still here?")).await;
     assert_eq!(refused.status, Status::Refused, "{}", text(&refused));
     let shown = text(&refused).replace("\n.. ", " ");
-    assert!(shown.contains(&not_here("Rook")), "{shown}");
+    assert!(shown.contains(went_east), "{shown}");
 
+    // Going away from the place it went to changes nothing here.
     ask(&w, b, Request::Detach).await;
     let shown = text(&ask(&w, a, say_to("Rook", "Still here?")).await).replace("\n.. ", " ");
-    assert!(shown.contains(&not_here("Rook")), "{shown}");
+    assert!(shown.contains(went_east), "{shown}");
 
     let shown = text(&ask(&w, a, say_to("Walker", "Anyone?")).await).replace("\n.. ", " ");
     assert!(shown.contains(&not_here("Walker")), "{shown}");
@@ -499,6 +501,57 @@ async fn said_to_a_character_not_here_now_says_so_by_name() {
         ),
         "{shown}"
     );
+}
+
+/// `say` with `to` a character that last left the speaker's place by an
+/// exit names that exit, as those present were told when it went, so the
+/// speaker can follow. Coming back by any way forgets it, and the way it
+/// left another place is never told here.
+#[tokio::test]
+async fn said_to_a_character_gone_by_an_exit_names_the_exit() {
+    let mut empty = with_beings();
+    empty.beings.clear();
+    let store = SharedStore::default();
+    let (w, _t, _ticks) = begin_with(empty, &store, limits(), policy());
+    let a = opened(&w, "acct-a").await;
+    let b = opened(&w, "acct-b").await;
+    ask(&w, a, attach(WREN)).await;
+    ask(&w, b, attach(ROOK)).await;
+    let go = |exit: &str| Request::Go {
+        exit: exit.to_string(),
+    };
+    assert_eq!(ask(&w, b, go("east")).await.status, Status::Done);
+    let gone_east = "Rook is not here now, and last went east from here; there is nobody here to speak to, so nothing was said. Give say without `to` to speak aloud.";
+    let shown = text(&ask(&w, a, say_to("Rook", "Wait")).await).replace("\n.. ", " ");
+    assert!(shown.contains(gone_east), "{shown}");
+
+    // Rook comes back, then goes away without an exit: it was last here,
+    // so no exit is named.
+    assert_eq!(ask(&w, b, go("west")).await.status, Status::Done);
+    ask(&w, b, Request::Detach).await;
+    let shown = text(&ask(&w, a, say_to("Rook", "Wait")).await).replace("\n.. ", " ");
+    assert!(
+        shown.contains(
+            "Rook is not here now, and there is nobody here to speak to, so nothing was said."
+        ),
+        "{shown}"
+    );
+
+    // Rook, attached again here, goes east, and Wren follows. In the second
+    // place nobody is told how Rook left the first, and it left the second
+    // by no exit.
+    ask(&w, b, attach(ROOK)).await;
+    assert_eq!(ask(&w, b, go("east")).await.status, Status::Done);
+    assert_eq!(ask(&w, a, go("east")).await.status, Status::Done);
+    ask(&w, b, Request::Detach).await;
+    let shown = text(&ask(&w, a, say_to("Rook", "Wait")).await).replace("\n.. ", " ");
+    assert!(
+        shown.contains(
+            "Rook is not here now, and there is nobody here to speak to, so nothing was said."
+        ),
+        "{shown}"
+    );
+    assert!(!shown.contains("went"), "{shown}");
 }
 
 /// Given its idle, named or said to with `to`, a being with `asks` written

@@ -99,7 +99,7 @@ arguments = [{ name = "item", type = "integer" }]
 
 [[door.tool]]
 name = "say"
-why = "Speech is free text by nature: bounded in length, printable ASCII, never stored, and shown only as the speaker's quoted words. `to` is matched against the names of those present and never shown as given: the speech names its listener as the world names it, and a refusal repeats nothing of it."
+why = "Speech is free text by nature: bounded in length, printable ASCII, never stored, and shown only as the speaker's quoted words. `to` is matched against the names of those present and never shown as given: the speech names its listener as the world names it, and a refusal repeats nothing of it. A refusal of `to` naming a character that last left the speaker's place by an exit, and has not come back, names that exit: what those present were told when it went, kept in memory only."
 arguments = [{ name = "text", type = "text" }, { name = "to", type = "text", required = false }]
 
 [[door.tool]]
