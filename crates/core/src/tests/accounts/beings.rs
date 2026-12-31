@@ -636,22 +636,23 @@ async fn a_being_with_an_empty_description_is_shown_by_the_fixed_words_alone() {
 }
 
 /// B3: when beings are named by phrases of the same length, or none is
-/// named and several would answer, the first by identifier answers.
+/// named and several would answer, the first by identifier answers. Their
+/// names sort the other way, so the tie cannot go by name.
 #[tokio::test]
 async fn a_tie_goes_to_the_first_being_by_identifier() {
     let mut world = pool(1);
     for b in [
         being(
-            "beings/b-hollin",
-            "Hollin",
-            &["keeper"],
-            &[(&["tally"], "Hollin's column.")],
-        ),
-        being(
-            "beings/a-ash",
+            "beings/b-ash",
             "Ash",
             &["keeper"],
             &[(&["tally"], "Ash's column.")],
+        ),
+        being(
+            "beings/a-sorrel",
+            "Sorrel",
+            &["keeper"],
+            &[(&["tally"], "Sorrel's column.")],
         ),
     ] {
         world.beings.insert(b.id.clone(), b);
@@ -663,16 +664,16 @@ async fn a_tie_goes_to_the_first_being_by_identifier() {
     drain(&w, a).await;
 
     assert_eq!(
-        the_answer(&said(&w, a, "Keeper, the tally?").await, "Ash"),
-        "Ash's column."
+        the_answer(&said(&w, a, "Keeper, the tally?").await, "Sorrel"),
+        "Sorrel's column."
     );
     assert_eq!(
-        the_answer(&said(&w, a, "The tally?").await, "Ash"),
-        "Ash's column."
+        the_answer(&said(&w, a, "The tally?").await, "Sorrel"),
+        "Sorrel's column."
     );
     assert_eq!(
-        the_answer(&said(&w, a, "Hollin, the tally?").await, "Hollin"),
-        "Hollin's column."
+        the_answer(&said(&w, a, "Ash, the tally?").await, "Ash"),
+        "Ash's column."
     );
 }
 
