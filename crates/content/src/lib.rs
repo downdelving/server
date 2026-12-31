@@ -206,15 +206,27 @@ impl Being {
             .unwrap_or(Answer::Idle(&self.idle))
     }
 
-    /// What it offers a speaker given its idle: the first of each topic's
-    /// `asks`, in the order the topics are written, at most
-    /// [`OFFERED_ASKS`]. Empty if no topic has any.
-    pub fn offered_asks(&self) -> Vec<&str> {
-        self.topics
+    /// What it offers a speaker given its idle for the `turn`th time,
+    /// counting from 0: of the first of each topic's `asks`, in the order
+    /// the topics are written, at most [`OFFERED_ASKS`], starting where the
+    /// turn before left off and going round to the first after the last.
+    /// Empty if no topic has any.
+    pub fn offered_asks(&self, turn: usize) -> Vec<&str> {
+        let asks: Vec<&str> = self
+            .topics
             .iter()
             .filter_map(|t| t.asks.first())
             .map(String::as_str)
+            .collect();
+        if asks.len() <= OFFERED_ASKS {
+            return asks;
+        }
+        let start = turn % asks.len() * OFFERED_ASKS % asks.len();
+        asks.iter()
+            .cycle()
+            .skip(start)
             .take(OFFERED_ASKS)
+            .copied()
             .collect()
     }
 
@@ -533,12 +545,13 @@ mod tests {
     #[test]
     fn it_offers_the_first_ask_of_each_topic_with_any() {
         let mut o = orrin();
-        assert!(o.offered_asks().is_empty());
+        assert!(o.offered_asks(0).is_empty());
+        assert!(o.offered_asks(1).is_empty());
         o.topics[1].asks = vec!["Who drove the wedges?".to_string(), "Why?".to_string()];
-        assert_eq!(o.offered_asks(), ["Who drove the wedges?"]);
+        assert_eq!(o.offered_asks(0), ["Who drove the wedges?"]);
         o.topics[0].asks = vec!["Who keeps the tally?".to_string()];
         assert_eq!(
-            o.offered_asks(),
+            o.offered_asks(0),
             ["Who keeps the tally?", "Who drove the wedges?"]
         );
         for n in 0..OFFERED_ASKS {
@@ -548,11 +561,32 @@ mod tests {
                 asks: vec![format!("Ask {n}?")],
             });
         }
-        let offered = o.offered_asks();
+        let offered = o.offered_asks(0);
         assert_eq!(offered.len(), OFFERED_ASKS);
         assert_eq!(
             offered[..2],
             ["Who keeps the tally?", "Who drove the wedges?"]
         );
+    }
+
+    /// Each later turn offers the next [`OFFERED_ASKS`] in the written
+    /// order, going round to the first after the last, so a speaker given
+    /// the idle again is offered what it was not offered before. With no
+    /// more than [`OFFERED_ASKS`] written, every turn offers them all.
+    #[test]
+    fn a_later_turn_offers_the_next_asks() {
+        let mut o = orrin();
+        for n in 0..5 {
+            o.topics.push(Topic {
+                words: vec![format!("word{n}")],
+                line: "Line.".to_string(),
+                asks: vec![format!("Ask {n}?")],
+            });
+        }
+        assert_eq!(o.offered_asks(0), ["Ask 0?", "Ask 1?", "Ask 2?"]);
+        assert_eq!(o.offered_asks(1), ["Ask 3?", "Ask 4?", "Ask 0?"]);
+        assert_eq!(o.offered_asks(2), ["Ask 1?", "Ask 2?", "Ask 3?"]);
+        o.topics.truncate(o.topics.len() - 3);
+        assert_eq!(o.offered_asks(7), ["Ask 0?", "Ask 1?"]);
     }
 }

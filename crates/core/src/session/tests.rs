@@ -89,6 +89,7 @@ fn two_present() -> (WorldLoop, Ticks, SessionId) {
         moved: BTreeMap::new(),
         chatted: BTreeMap::new(),
         departures: BTreeMap::new(),
+        offers: BTreeMap::new(),
     };
     let mut other = 0;
     for (account, character) in [("acct-l", LOOKER), ("acct-o", OTHER)] {

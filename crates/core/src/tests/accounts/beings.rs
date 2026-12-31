@@ -601,6 +601,56 @@ async fn given_its_idle_a_being_offers_what_it_answers() {
     assert!(of_kind(&idle, Kind::Notice).is_empty(), "{}", render(&idle));
 }
 
+/// A being written to answer more than the notice offers at once offers
+/// the next of them each time it gives the same character its idle, named
+/// or said to, going round to the first after the last. Each character is
+/// counted apart, so another speaker is offered the first ones first.
+#[tokio::test]
+async fn given_its_idle_again_a_being_offers_the_next_asks() {
+    let mut world = with_beings();
+    let orrin = world.beings.get_mut("beings/a-orrin").unwrap();
+    for (n, ask) in ["Ask one?", "Ask two?", "Ask three?", "Ask four?"]
+        .into_iter()
+        .enumerate()
+    {
+        orrin.topics.push(Topic {
+            words: vec![format!("word{n}")],
+            line: "Line.".to_string(),
+            asks: vec![ask.to_string()],
+        });
+    }
+    let store = SharedStore::default();
+    let (w, _t, _ticks) = begin_with(world, &store, limits(), policy());
+    let a = opened(&w, "acct-a").await;
+    ask(&w, a, attach(WREN)).await;
+    drain(&w, a).await;
+
+    let offered = |asks: &str| {
+        format!(
+            "server out: Orrin gave the line it gives when asked nothing it knows. \
+             It was written to answer questions like these: {asks}\n"
+        )
+    };
+    let notice = |events: Vec<Event>| render(&events[2..]).replace("\n.. ", " ");
+    let first = offered("> Ask one? > Ask two? > Ask three?");
+    assert_eq!(notice(said(&w, a, "Good evening, Orrin.").await), first);
+    assert_eq!(
+        notice(said_events(&w, a, say_to("Orrin", "Good evening.")).await),
+        offered("> Ask four? > Ask one? > Ask two?")
+    );
+    // A topic's line is no turn.
+    said(&w, a, "Orrin, the tally?").await;
+    assert_eq!(
+        notice(said(&w, a, "Good evening, Orrin.").await),
+        offered("> Ask three? > Ask four? > Ask one?")
+    );
+
+    let b = opened(&w, "acct-b").await;
+    ask(&w, b, attach(ROOK)).await;
+    drain(&w, b).await;
+    assert_eq!(notice(said(&w, b, "Good evening, Orrin.").await), first);
+}
+
 async fn said_events(w: &WorldHandle, s: SessionId, request: Request) -> Vec<Event> {
     ask(w, s, request).await.events
 }
