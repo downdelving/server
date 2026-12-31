@@ -230,12 +230,16 @@ const RATE_DEADLINE: Duration = Duration::from_secs(30);
 /// `text`, which a session was told by a `wait`, holds only what the world
 /// shows (`world in:` lines and their continuations): nothing the server
 /// addressed to a session, such as another session's replies or refusals
-/// (U1; 0012 F1, W16).
+/// (U1; 0012 F1, W16). A wait that took nothing says only that nothing
+/// happened, which tells nothing of anyone else.
 #[track_caller]
 fn only_the_world(text: &str) {
+    const NOTHING_HAPPENED: &str = "server out: Nothing happened that you would be told of.";
     for line in text.lines() {
         assert!(
-            line.starts_with("world in: ") || line.starts_with(".."),
+            line.starts_with("world in: ")
+                || line.starts_with("..")
+                || line.starts_with(NOTHING_HAPPENED),
             "a line not from the world in a wait: {text}"
         );
     }

@@ -1019,11 +1019,14 @@ fn connect_with_a_pass_file_plays_through_the_front_door() {
         seen.contains("Walker is here, a character played by another session."),
         "{seen}"
     );
-    // And a wait through connect that times out with nothing.
+    // And a wait through connect that times out with nothing says so.
     let started = Instant::now();
     let (text, outcome) = play(&mut c, "wait", json!({"timeout": 1}));
     assert_eq!(outcome, "done");
-    assert!(text.is_empty(), "{text}");
+    assert!(
+        text.starts_with("server out: Nothing happened that you would be told of."),
+        "{text}"
+    );
     assert!(started.elapsed() >= Duration::from_secs(1));
     drop(other);
 

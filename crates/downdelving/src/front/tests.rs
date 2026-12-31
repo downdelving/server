@@ -1519,11 +1519,10 @@ async fn opening_events_arrive_with_the_first_call() {
             (&json!("notice"), &json!("server"), &json!("out"))
         );
     }
-    // Told once: the next wait of 0 has nothing.
+    // Told once: the next wait of 0 has nothing, and says so.
     let r = c.call(3, "wait", json!({ "timeout": 0 })).await;
     assert_eq!(outcome(&r), "done");
-    assert_eq!(r["content"], json!([]));
-    assert_eq!(r["structuredContent"]["events"], json!([]));
+    is_told_nothing_happened(&r);
 
     // A pass under the version in force is not told of terms, and the
     // opening comes before the first command's own refusal.
@@ -1741,12 +1740,30 @@ async fn a_wait_ends_with_an_arrival_in_its_place() {
         "world in: Wren is here, a character played by another session.\n"
     );
 
-    // A short wait with nothing to take ends at its timeout, with none.
+    // A short wait with nothing to take ends at its timeout, and says that
+    // nothing happened.
     let started = std::time::Instant::now();
     let r = a.call(5, "wait", json!({ "timeout": 1 })).await;
     assert!(started.elapsed() >= Duration::from_secs(1));
     assert_eq!(outcome(&r), "done");
-    assert_eq!(r["structuredContent"]["events"], json!([]));
+    is_told_nothing_happened(&r);
+}
+
+/// A wait that takes no event is answered with one notice, in the server's
+/// voice and out of character, that nothing happened and what to do next,
+/// so a resident is never handed an empty answer.
+fn is_told_nothing_happened(r: &Value) {
+    fields_tell_nothing_more(r);
+    assert_eq!(
+        content(r),
+        "server out: Nothing happened that you would be told of. Give look to see who\n.. and what is here, or wait again.\n"
+    );
+    let events = r["structuredContent"]["events"].as_array().unwrap();
+    assert_eq!(events.len(), 1, "{r}");
+    assert_eq!(
+        (&events[0]["kind"], &events[0]["voice"], &events[0]["tag"]),
+        (&json!("notice"), &json!("server"), &json!("out"))
+    );
 }
 
 /// I4, W16: a wait in flight ends when its pass stops being live, with the
