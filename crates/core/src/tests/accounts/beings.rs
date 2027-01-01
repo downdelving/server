@@ -649,6 +649,96 @@ async fn given_its_idle_again_a_being_offers_the_next_asks() {
     ask(&w, b, attach(ROOK)).await;
     drain(&w, b).await;
     assert_eq!(notice(said(&w, b, "Good evening, Orrin.").await), first);
+
+    // A repeated line is a turn, as an idle is.
+    said(&w, a, "Orrin, the tally?").await;
+    assert_eq!(
+        notice(said(&w, a, "Orrin, the tally?").await),
+        "server out: Orrin gave you the line it gave you the last time. \
+         It has one line for each thing it knows. \
+         It was written to answer questions like these: > Ask two? > Ask three? > Ask four?\n"
+    );
+    assert_eq!(
+        notice(said(&w, a, "Good evening, Orrin.").await),
+        offered("> Ask one? > Ask two? > Ask three?")
+    );
+}
+
+/// A being that gives a character the same topic's line as the last time
+/// it answered that character, named or said to, follows it with a notice
+/// saying so and offering what else it was written to answer, not the line
+/// just given. A speaker who keeps asking about one thing learns it has no
+/// more to say of it. Another answer in between, or another speaker, is no
+/// repeat, and a being with nothing else written says only that it repeated.
+#[tokio::test]
+async fn given_the_same_line_again_a_being_offers_what_else_it_answers() {
+    let mut world = with_beings();
+    let orrin = world.beings.get_mut("beings/a-orrin").unwrap();
+    orrin.topics[0].asks = vec!["Who keeps the tally?".to_string()];
+    orrin.topics.push(Topic {
+        words: vec!["well".to_string()],
+        line: "Dug the first summer.".to_string(),
+        asks: vec!["Who dug the well?".to_string()],
+    });
+    let store = SharedStore::default();
+    let (w, _t, _ticks) = begin_with(world, &store, limits(), policy());
+    let a = opened(&w, "acct-a").await;
+    ask(&w, a, attach(WREN)).await;
+    drain(&w, a).await;
+
+    let first = said(&w, a, "Orrin, the tally?").await;
+    assert!(
+        of_kind(&first, Kind::Notice).is_empty(),
+        "{}",
+        render(&first)
+    );
+
+    let repeated = "server out: Orrin gave you the line it gave you the last time. \
+                    It has one line for each thing it knows. \
+                    It was written to answer questions like these: > Who dug the well?\n";
+    for events in [
+        said(&w, a, "Orrin, who keeps the tally?").await,
+        said_events(&w, a, say_to("Orrin", "And the tally?")).await,
+    ] {
+        let kinds: Vec<Kind> = events.iter().map(|e| e.kind).collect();
+        assert_eq!(
+            kinds,
+            [Kind::Speech, Kind::Answer, Kind::Notice],
+            "{}",
+            render(&events)
+        );
+        assert_eq!(the_answer(&events, "Orrin"), "Every digger has a column.");
+        assert_eq!(render(&events[2..]).replace("\n.. ", " "), repeated);
+    }
+
+    // Another answer in between is no repeat.
+    said(&w, a, "Orrin, the well?").await;
+    let after = said(&w, a, "Orrin, the tally?").await;
+    assert!(
+        of_kind(&after, Kind::Notice).is_empty(),
+        "{}",
+        render(&after)
+    );
+
+    // Another speaker is counted apart.
+    let b = opened(&w, "acct-b").await;
+    ask(&w, b, attach(ROOK)).await;
+    drain(&w, b).await;
+    let theirs = said(&w, b, "Orrin, the tally?").await;
+    assert!(
+        of_kind(&theirs, Kind::Notice).is_empty(),
+        "{}",
+        render(&theirs)
+    );
+
+    // Old Orrin has nothing else written, so it only says it repeated.
+    said(&w, a, "Old Orrin, the wedges?").await;
+    let again = said(&w, a, "Old Orrin, the wedges?").await;
+    assert_eq!(
+        render(&again[2..]).replace("\n.. ", " "),
+        "server out: Old Orrin gave you the line it gave you the last time. \
+         It has one line for each thing it knows.\n"
+    );
 }
 
 async fn said_events(w: &WorldHandle, s: SessionId, request: Request) -> Vec<Event> {

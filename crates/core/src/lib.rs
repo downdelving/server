@@ -565,6 +565,7 @@ fn start_with(
         chatted: BTreeMap::new(),
         departures: BTreeMap::new(),
         offers: BTreeMap::new(),
+        last_lines: BTreeMap::new(),
         heard: BTreeMap::new(),
     };
     let (mut changes, mut notes) = reconcile(&wl.world, &wl.live);
@@ -667,6 +668,10 @@ struct WorldLoop {
     /// that character its idle, so each idle offers the next of its `asks`.
     /// In memory only, so a restart offers the first ones again.
     offers: BTreeMap<(String, String), usize>,
+    /// For each character and being, the topic's line the being last gave
+    /// that character, if its last answer to it was one, so a line given
+    /// again is told as a repeat. In memory only, like `offers`.
+    last_lines: BTreeMap<(String, String), String>,
     /// For each character and place, how many of the place's sounds the
     /// character has heard there, so each quiet wait hears the next. In
     /// memory only, so a restart begins each place at its first again.
