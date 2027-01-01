@@ -741,6 +741,29 @@ async fn given_the_same_line_again_a_being_offers_what_else_it_answers() {
     );
 }
 
+/// Any other answer between two of the same line makes the second no
+/// repeat: another topic's line, the idle, or the answer to what it is.
+#[tokio::test]
+async fn any_other_answer_in_between_is_no_repeat() {
+    let store = SharedStore::default();
+    let (w, _t, _ticks) = begin_with(with_beings(), &store, limits(), policy());
+    let a = opened(&w, "acct-a").await;
+    ask(&w, a, attach(WREN)).await;
+    drain(&w, a).await;
+
+    said(&w, a, "Orrin, the tally?").await;
+    for between in ["Good evening, Orrin.", "Orrin, are you an AI?"] {
+        said(&w, a, between).await;
+        let after = said(&w, a, "Orrin, the tally?").await;
+        assert_eq!(the_answer(&after, "Orrin"), "Every digger has a column.");
+        assert!(
+            of_kind(&after, Kind::Notice).is_empty(),
+            "{between}: {}",
+            render(&after)
+        );
+    }
+}
+
 async fn said_events(w: &WorldHandle, s: SessionId, request: Request) -> Vec<Event> {
     ask(w, s, request).await.events
 }
