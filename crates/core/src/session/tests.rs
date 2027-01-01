@@ -62,6 +62,7 @@ fn two_present() -> (WorldLoop, Ticks, SessionId) {
                 description: "A place.".to_string(),
                 exits: Vec::<Exit>::new(),
                 features: Vec::new(),
+                sounds: Vec::new(),
             },
         )]
         .into_iter()
@@ -90,6 +91,7 @@ fn two_present() -> (WorldLoop, Ticks, SessionId) {
         chatted: BTreeMap::new(),
         departures: BTreeMap::new(),
         offers: BTreeMap::new(),
+        heard: BTreeMap::new(),
     };
     let mut other = 0;
     for (account, character) in [("acct-l", LOOKER), ("acct-o", OTHER)] {

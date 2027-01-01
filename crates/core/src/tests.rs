@@ -26,6 +26,7 @@ fn place(id: &str, name: &str, description: &str, exits: &[(&str, &str)]) -> (St
                 })
                 .collect(),
             features: Vec::new(),
+            sounds: Vec::new(),
         },
     )
 }

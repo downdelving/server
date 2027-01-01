@@ -67,7 +67,20 @@ pub struct PlaceFile {
     /// when not given.
     #[serde(default)]
     pub features: Vec<FeatureFile>,
+    /// What a character waiting here hears when nothing else happens, such
+    /// as "The wind gets up on the hill, and the great door murmurs." A
+    /// `wait` that sleeps to its timeout with nothing to take is answered
+    /// with the next of these, in file order, going round. Each is one line
+    /// of plain prose, trimmed: not empty, no longer than [`LINE_MAX`]
+    /// characters, and with no control character or line break. At most
+    /// [`SOUNDS_MAX`]. May be empty, and is when not given.
+    #[serde(default)]
+    pub sounds: Vec<String>,
 }
+
+/// The most sounds a place may have: an engine default, as
+/// [`FEATURES_MAX`] is, so one place's round stays short enough to read.
+pub const SOUNDS_MAX: usize = 12;
 
 /// One `[[exits]]` table in a place's front matter.
 #[derive(Debug, Deserialize)]

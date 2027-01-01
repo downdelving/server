@@ -11,8 +11,8 @@ use serde::de::DeserializeOwned;
 
 use crate::format::{
     AreaFile, BEING_WORD_MAX, BEINGS_PER_PLACE, BeingFile, CharacterFile, FEATURE_TEXT_MAX,
-    FEATURES_MAX, FORMAT_VERSION, IDENTIFIER_MAX, LINE_MAX, PlaceFile, WorldFile, is_being_word,
-    is_exit_name, is_slug, speech_words, split_front_matter, what_it_is_in,
+    FEATURES_MAX, FORMAT_VERSION, IDENTIFIER_MAX, LINE_MAX, PlaceFile, SOUNDS_MAX, WorldFile,
+    is_being_word, is_exit_name, is_slug, speech_words, split_front_matter, what_it_is_in,
 };
 use crate::nofollow::{self, EntryKind};
 use crate::{Area, Being, Character, Exit, Feature, Place, Topic, World};
@@ -98,7 +98,10 @@ pub struct Report {
 /// `examine` cannot take, two features of one place with the same name, or
 /// a feature with empty text or text over `FEATURE_TEXT_MAX` characters, a
 /// `mark` line that is empty, over that cap, or holds a control character
-/// or line break, or more than `FEATURES_MAX` features in a place; a start place that is missing or not
+/// or line break, or more than `FEATURES_MAX` features in a place; more
+/// than `SOUNDS_MAX` sounds in a place, or a sound that is empty, over
+/// `LINE_MAX` characters, or holds a control character or line break; a
+/// start place that is missing or not
 /// a place; a place that cannot be reached from any start place; no played
 /// character; a format version or clock scale this server cannot use; a
 /// being (RFD 0045 B5) whose `name` or `idle` is blank, whose name holds a
@@ -506,6 +509,7 @@ impl Loader {
 
         self.check_exits(&places);
         self.check_features(&places);
+        self.check_sounds(&places);
         self.check_beings(&beings, &places, &characters);
 
         let wf = world_file?;
@@ -848,6 +852,7 @@ impl Loader {
                             keepsake: f.keepsake.map(|k| k.trim().to_string()),
                         })
                         .collect(),
+                    sounds: pf.sounds.iter().map(|s| s.trim().to_string()).collect(),
                 },
             );
         }
@@ -952,6 +957,26 @@ impl Loader {
                     }
                     self.check_mark_line(&rel, name, field, line);
                 }
+            }
+        }
+    }
+
+    /// At most [`SOUNDS_MAX`] in a place, each held to the rules for a
+    /// being's line, and named by its place in the list, counting from 1.
+    fn check_sounds(&mut self, places: &BTreeMap<String, Place>) {
+        for place in places.values() {
+            let rel = format!("{}.md", place.id);
+            if place.sounds.len() > SOUNDS_MAX {
+                self.error(
+                    &rel,
+                    format!(
+                        "has {} sounds; a place may have at most {SOUNDS_MAX}",
+                        place.sounds.len()
+                    ),
+                );
+            }
+            for (i, sound) in place.sounds.iter().enumerate() {
+                self.check_line(&rel, &format!("sound {}", i + 1), sound);
             }
         }
     }
@@ -1338,6 +1363,60 @@ mod tests {
             ),
         ] {
             let first = first_with(features);
+            let tree = Tree::valid_with(&[("areas/a/places/first.md", &first)]);
+            let errors = errors(&tree);
+            assert!(has(&errors, needle), "{needle}: {errors:?}");
+            assert!(has(&errors, "areas/a/places/first.md"), "{errors:?}");
+        }
+    }
+
+    /// FIRST with `sounds` as the value of its `sounds` field, which must
+    /// come before its `[[exits]]` table.
+    fn first_sounding(sounds: &str) -> String {
+        FIRST.replace("[[exits]]", &format!("sounds = {sounds}\n[[exits]]"))
+    }
+
+    #[test]
+    fn sounds_load_trimmed_in_file_order() {
+        let first = first_sounding("[\"  The wind gets up.  \", \"A door bangs.\"]");
+        let tree = Tree::valid_with(&[("areas/a/places/first.md", &first)]);
+        let (world, findings) = World::load(&tree.0).unwrap();
+        assert!(findings.is_empty(), "{findings:?}");
+        assert_eq!(
+            world.first_start().sounds,
+            ["The wind gets up.", "A door bangs."]
+        );
+        // A place without the field has none.
+        assert!(world.places["areas/a/places/second"].sounds.is_empty());
+    }
+
+    #[test]
+    fn sounds_at_the_caps_load() {
+        let sounds: Vec<String> = (0..SOUNDS_MAX)
+            .map(|_| format!("\"{}\"", "\u{e9}".repeat(LINE_MAX)))
+            .collect();
+        let first = first_sounding(&format!("[{}]", sounds.join(", ")));
+        let tree = Tree::valid_with(&[("areas/a/places/first.md", &first)]);
+        let (world, _) = World::load(&tree.0).unwrap();
+        assert_eq!(world.first_start().sounds.len(), SOUNDS_MAX);
+    }
+
+    #[test]
+    fn bad_sounds_are_errors() {
+        let many: Vec<&str> = vec!["\"x\""; SOUNDS_MAX + 1];
+        let many = format!("[{}]", many.join(", "));
+        let long = format!("[\"x\", \"{}\"]", "a".repeat(LINE_MAX + 1));
+        for (sounds, needle) in [
+            (many.as_str(), "has 13 sounds; a place may have at most 12"),
+            (long.as_str(), "sound 2 is longer than 500 characters"),
+            ("[\"  \"]", "sound 1 is empty"),
+            (
+                "[\"x\", \"The wind.\\nThe rain.\"]",
+                "sound 2 has a control character or line break",
+            ),
+            ("\"The wind.\"", "invalid type"),
+        ] {
+            let first = first_sounding(sounds);
             let tree = Tree::valid_with(&[("areas/a/places/first.md", &first)]);
             let errors = errors(&tree);
             assert!(has(&errors, needle), "{needle}: {errors:?}");
