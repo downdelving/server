@@ -222,7 +222,8 @@ async fn each_character_hears_each_place_from_its_first_sound() {
 
 /// The round of sounds belongs to the character, not the session: played
 /// again, by a detach and attach or by a takeover from a new session of
-/// its account, it goes on from the sound after the last it heard.
+/// its account, it goes on from the sound after the last it heard, never
+/// from the first as a new session would.
 #[tokio::test]
 async fn a_character_played_again_goes_on_round_its_sounds() {
     let store = SharedStore::default();
@@ -244,13 +245,20 @@ async fn a_character_played_again_goes_on_round_its_sounds() {
         "world in: Rain on the turf.\n"
     );
 
+    // Once more round, so the next is not the first a new session would
+    // begin at.
+    assert_eq!(
+        lines(&quiet_wait(&w, a).await.events),
+        "world in: The wind gets up.\n"
+    );
+
     // Taken over by a new session of the same account.
     let again = opened(&w, "acct-a").await;
     assert_eq!(ask(&w, again, attach(WALKER)).await.status, Status::Done);
     drain(&w, again).await;
     assert_eq!(
         lines(&quiet_wait(&w, again).await.events),
-        "world in: The wind gets up.\n"
+        "world in: Rain on the turf.\n"
     );
 }
 
