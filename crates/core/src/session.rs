@@ -590,30 +590,57 @@ fn being_event(being: &downdelving_content::Being) -> Event {
 }
 
 /// What a being answered a `say` (RFD 0045 B3, B4), to the speaker alone:
-/// its answer, then, if that was its idle, what it offers to be asked
-/// instead.
+/// its answer, then, if that was its idle or a line `repeated`, what it
+/// offers to be asked instead.
 fn answered(
     b: &downdelving_content::Being,
     answer: downdelving_content::Answer<'_>,
     turn: usize,
+    repeated: bool,
 ) -> Vec<Event> {
     let mut events = vec![answer_event(b, answer)];
-    if matches!(answer, downdelving_content::Answer::Idle(_)) {
-        events.extend(offer(b, turn));
+    match answer {
+        downdelving_content::Answer::Idle(_) => events.extend(offer(b, turn)),
+        downdelving_content::Answer::Line(line) if repeated => {
+            events.push(repeat(b, line, turn));
+        }
+        _ => {}
     }
     events
 }
 
+/// Whether `answer` is the topic's line `b` last gave `character`, as
+/// `last_lines` holds it. It is then held as the last, or, if it is no
+/// topic's line, nothing is.
+fn repeated(
+    last_lines: &mut BTreeMap<(String, String), String>,
+    character: &str,
+    b: &downdelving_content::Being,
+    answer: downdelving_content::Answer<'_>,
+) -> bool {
+    let key = (character.to_string(), b.id.clone());
+    match answer {
+        downdelving_content::Answer::Line(line) => {
+            last_lines.insert(key, line.to_string()).as_deref() == Some(line)
+        }
+        _ => {
+            last_lines.remove(&key);
+            false
+        }
+    }
+}
+
 /// Which turn of `b`'s offers `answer` to `character` is: how many idles
-/// `b` gave it before, counted in `offers`, and counted once more if this
-/// is an idle too. A topic's line is no turn.
+/// and repeated lines `b` gave it before, counted in `offers`, and counted
+/// once more if this is one too. Any other line is no turn.
 fn turn(
     offers: &mut BTreeMap<(String, String), usize>,
     character: &str,
     b: &downdelving_content::Being,
     answer: downdelving_content::Answer<'_>,
+    repeated: bool,
 ) -> usize {
-    if !matches!(answer, downdelving_content::Answer::Idle(_)) {
+    if !repeated && !matches!(answer, downdelving_content::Answer::Idle(_)) {
         return 0;
     }
     let given = offers
@@ -638,6 +665,36 @@ fn offer(b: &downdelving_content::Being, turn: usize) -> Option<Event> {
         b.name
     ));
     Some(asks.into_iter().fold(lead, Event::quoted))
+}
+
+/// The notice after a being gives a speaker the same `line` as the last
+/// time: that it has one line for each thing it knows, then, as [`offer`]
+/// does, the questions it was written to answer this `turn`, less those
+/// that `line` answers. A speaker who keeps asking about one thing learns
+/// that there is no more of it, and what else to ask.
+fn repeat(b: &downdelving_content::Being, line: &str, turn: usize) -> Event {
+    let told = format!(
+        "{} gave you the line it gave you the last time. It has one line for each \
+         thing it knows.",
+        b.name
+    );
+    let answered_here = |ask: &&str| {
+        b.topics
+            .iter()
+            .any(|t| t.line == line && t.asks.iter().any(|a| a == ask))
+    };
+    let asks: Vec<&str> = b
+        .offered_asks(turn)
+        .into_iter()
+        .filter(|ask| !answered_here(ask))
+        .collect();
+    if asks.is_empty() {
+        return notice(&told);
+    }
+    let lead = notice(&format!(
+        "{told} It was written to answer questions like these:"
+    ));
+    asks.into_iter().fold(lead, Event::quoted)
 }
 
 /// A being's answer itself: fixed words around its name, then its line
@@ -1025,7 +1082,13 @@ impl WorldLoop {
             }
         }
         chosen.map_or_else(Vec::new, |(b, answer)| {
-            answered(b, answer, turn(&mut self.offers, character, b, answer))
+            let again = repeated(&mut self.last_lines, character, b, answer);
+            answered(
+                b,
+                answer,
+                turn(&mut self.offers, character, b, answer, again),
+                again,
+            )
         })
     }
 
@@ -1795,7 +1858,13 @@ impl WorldLoop {
             Some(Listener::Being(id)) => {
                 let b = &self.world.beings[id];
                 let answer = b.answer_to(&text);
-                answered(b, answer, turn(&mut self.offers, character, b, answer))
+                let again = repeated(&mut self.last_lines, character, b, answer);
+                answered(
+                    b,
+                    answer,
+                    turn(&mut self.offers, character, b, answer, again),
+                    again,
+                )
             }
             Some(Listener::Character(_)) => Vec::new(),
         };

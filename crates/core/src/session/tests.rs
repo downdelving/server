@@ -91,6 +91,7 @@ fn two_present() -> (WorldLoop, Ticks, SessionId) {
         chatted: BTreeMap::new(),
         departures: BTreeMap::new(),
         offers: BTreeMap::new(),
+        last_lines: BTreeMap::new(),
         heard: BTreeMap::new(),
     };
     let mut other = 0;
