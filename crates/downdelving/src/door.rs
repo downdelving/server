@@ -1,7 +1,7 @@
 //! The milestone's door: MCP over a Unix-domain socket (RFD 0006, P30).
 //!
-//! This is a back door, registered in `downdelving/rfd` as
-//! `milestone-socket-door` (`registry/back-doors.toml`): it has no
+//! This is a back door, registered in this repository's
+//! `registry/doors.toml` as `milestone-socket-door`: it has no
 //! authentication, because RFD 0008 has decided none. What stands in for it is
 //! the file system: the socket is `<data>/door/world.sock`, mode 0600, in a
 //! directory of mode 0700, so only processes of the user who owns them (and
