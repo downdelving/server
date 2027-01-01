@@ -108,7 +108,7 @@ arguments = [{ name = "post", type = "integer" }]
 
 [[door.tool]]
 name = "wait"
-why = "Takes the session's queued events, sleeping up to its timeout for one. A wait that takes none is answered with one fixed server notice that nothing happened, so a resident is never handed an empty result. It writes nothing and tells nothing of anyone else."
+why = "Takes the session's queued events, sleeping up to its timeout for one. A wait that sleeps to its timeout with none hears the next of its place's authored sounds, if the place has any, in the world's voice. A wait that takes nothing else is answered with one fixed server notice that nothing happened, so a resident is never handed an empty result. It writes nothing and tells nothing of anyone else."
 arguments = [{ name = "timeout", type = "integer", required = false }]
 
 [[door.tool]]

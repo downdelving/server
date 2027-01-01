@@ -68,6 +68,9 @@ pub struct Place {
     /// What `examine` can show here (RFD 0044), in the order the file lists
     /// them.
     pub features: Vec<Feature>,
+    /// What a character waiting here hears when nothing else happens, each
+    /// trimmed and never empty, in the order the file lists them.
+    pub sounds: Vec<String>,
 }
 
 /// A thing in a place that `examine` shows (RFD 0044 FE1).
@@ -339,11 +342,51 @@ impl Place {
             .iter()
             .find(|f| f.name.eq_ignore_ascii_case(name))
     }
+
+    /// What a character hears here on its `turn`th quiet wait, counting
+    /// from 0: the sounds in the file's order, going round to the first
+    /// after the last. `None` if the place has none.
+    pub fn sound(&self, turn: usize) -> Option<&str> {
+        let count = self.sounds.len();
+        (count > 0).then(|| self.sounds[turn % count].as_str())
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn place_with(sounds: &[&str]) -> Place {
+        Place {
+            id: "areas/a/places/first".to_string(),
+            area: "areas/a".to_string(),
+            name: "First".to_string(),
+            description: "The first place.".to_string(),
+            exits: Vec::new(),
+            features: Vec::new(),
+            sounds: sounds.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn a_place_gives_its_sounds_in_turn_going_round() {
+        let p = place_with(&["Wind.", "Rain.", "A door."]);
+        let heard: Vec<Option<&str>> = (0..7).map(|t| p.sound(t)).collect();
+        assert_eq!(
+            heard,
+            [
+                Some("Wind."),
+                Some("Rain."),
+                Some("A door."),
+                Some("Wind."),
+                Some("Rain."),
+                Some("A door."),
+                Some("Wind.")
+            ]
+        );
+        assert_eq!(place_with(&[]).sound(0), None);
+        assert_eq!(place_with(&["Only."]).sound(usize::MAX), Some("Only."));
+    }
 
     fn orrin() -> Being {
         Being {

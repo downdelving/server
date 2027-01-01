@@ -1749,6 +1749,40 @@ async fn a_wait_ends_with_an_arrival_in_its_place() {
     is_told_nothing_happened(&r);
 }
 
+/// A wait that sleeps to its timeout in a place with sounds is answered
+/// with the next of them, in the world's voice and in character, and with
+/// no notice that nothing happened.
+#[tokio::test]
+async fn a_quiet_wait_hears_its_place() {
+    let f = fixture("sound", limits());
+    f.passes.set(&pass(1), Ok(ACCOUNT));
+    let mut a = f.open(&pass(1)).await;
+    a.call(2, "wait", json!({ "timeout": 0 })).await;
+    assert_eq!(
+        outcome(&a.call(3, "attach", json!({ "character": WALKER })).await),
+        "done"
+    );
+    assert_eq!(
+        outcome(&a.call(4, "go", json!({ "exit": "east" })).await),
+        "done"
+    );
+    let r = a.call(5, "wait", json!({ "timeout": 1 })).await;
+    assert_eq!(outcome(&r), "done");
+    fields_tell_nothing_more(&r);
+    assert_eq!(
+        content(&r),
+        "world in: A draught comes in from the west, and goes.\n"
+    );
+    let events = r["structuredContent"]["events"].as_array().unwrap();
+    assert_eq!(events.len(), 1, "{r}");
+    assert_eq!(
+        (&events[0]["kind"], &events[0]["voice"], &events[0]["tag"]),
+        (&json!("sound"), &json!("world"), &json!("in"))
+    );
+    // A wait of 0 never sleeps, so hears nothing, and says so.
+    is_told_nothing_happened(&a.call(6, "wait", json!({ "timeout": 0 })).await);
+}
+
 /// A wait that takes no event is answered with one notice, in the server's
 /// voice and out of character, that nothing happened and what to do next,
 /// so a resident is never handed an empty answer.
