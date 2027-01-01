@@ -1483,6 +1483,28 @@ impl WorldLoop {
         }
     }
 
+    /// What a wait that slept to its timeout with nothing to take hears: the
+    /// next of the sounds of the place `session`'s character is in, counted
+    /// for that character and place. `None` for a session unattached or
+    /// lapsed, or a place with none. It renews, queues and commits nothing.
+    pub(crate) fn hear(&mut self, session: SessionId) -> Option<Event> {
+        let s = self.accounts.get(&session)?;
+        let character = s.attached.clone()?;
+        if s.lapsed || self.expired(s) {
+            return None;
+        }
+        let place = self.live.positions.get(&character)?;
+        let sound = self.world.place(place)?.sound(
+            self.heard
+                .get(&(character.clone(), place.clone()))
+                .copied()
+                .unwrap_or(0),
+        )?;
+        let event = Event::new(Kind::Sound, Tag::In, Voice::World, sound);
+        *self.heard.entry((character, place.clone())).or_default() += 1;
+        Some(event)
+    }
+
     /// Begins a loan on `session`'s queue for one command, putting back an
     /// earlier one never acknowledged (see [`crate::queue`]).
     pub(crate) fn lend(&mut self, session: SessionId) {

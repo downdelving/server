@@ -128,6 +128,14 @@ pub enum Command {
         session: SessionId,
         reply: oneshot::Sender<Option<Taken>>,
     },
+    /// What a `wait` that slept to its timeout with nothing to take hears:
+    /// the next of the sounds of its character's place, counted for that
+    /// character and place; `None` for a session unattached, lapsed or
+    /// closed, or in a place with none. Nothing is queued or committed.
+    Hear {
+        session: SessionId,
+        reply: oneshot::Sender<Option<event::Event>>,
+    },
     /// The caller of a request or take has the events of loan `loan`, so
     /// they leave the session's queue for good ([`queue`]).
     Acknowledge {
@@ -260,8 +268,10 @@ impl WorldHandle {
     /// the session's own queue, which the loop fills only as it commits, so
     /// the loop and every other session go on meanwhile. It ends as soon as
     /// an event is queued, with every queued event up to 20; at the timeout,
-    /// with none; or when the session ends, with the reason, as a
-    /// [`Failure`]. Waking renews nothing more.
+    /// with the next of the place's sounds, if it has any, and otherwise
+    /// none; or when the session ends, with the reason, as a [`Failure`].
+    /// Waking renews nothing more. An event queued after the timeout and
+    /// before the sound is taken by the next wait.
     ///
     /// Like [`request`](Self::request), one at a time on a session; unlike
     /// it, a wait may be dropped while it sleeps, losing nothing.
@@ -321,9 +331,10 @@ impl WorldHandle {
             match why {
                 None => continue,
                 Some(Ok(())) => {
+                    let heard = self.ask(|reply| Command::Hear { session, reply }).await?;
                     return Ok(Answer {
                         status: Status::Done,
-                        events: Vec::new(),
+                        events: heard.into_iter().collect(),
                     });
                 }
                 Some(Err(f)) => return Err(f),
@@ -554,6 +565,7 @@ fn start_with(
         chatted: BTreeMap::new(),
         departures: BTreeMap::new(),
         offers: BTreeMap::new(),
+        heard: BTreeMap::new(),
     };
     let (mut changes, mut notes) = reconcile(&wl.world, &wl.live);
     let (held, held_notes) = session::reconcile_held(&wl.world, &wl.live.positions, &wl.live.holds);
@@ -655,6 +667,10 @@ struct WorldLoop {
     /// that character its idle, so each idle offers the next of its `asks`.
     /// In memory only, so a restart offers the first ones again.
     offers: BTreeMap<(String, String), usize>,
+    /// For each character and place, how many of the place's sounds the
+    /// character has heard there, so each quiet wait hears the next. In
+    /// memory only, so a restart begins each place at its first again.
+    heard: BTreeMap<(String, String), usize>,
 }
 
 impl WorldLoop {
@@ -704,6 +720,9 @@ impl WorldLoop {
                 let loan = self.loan(session);
                 self.found_lent(session, loan);
                 let _ = reply.send(taken.map(|(events, waker)| (events, waker, loan)));
+            }
+            Command::Hear { session, reply } => {
+                let _ = reply.send(self.hear(session));
             }
             Command::Acknowledge { session, loan } => self.acknowledge(session, loan),
             Command::Look { session, reply } => {

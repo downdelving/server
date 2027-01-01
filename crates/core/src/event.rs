@@ -200,6 +200,10 @@ pub enum Kind {
     /// voice, fixed words around its name, then the line `quoted`; to the
     /// speaker alone.
     Answer,
+    /// What a character waiting in a place hears when nothing else happens:
+    /// the next of the place's sounds, in character, in the world's voice,
+    /// to the session whose wait slept to its timeout alone.
+    Sound,
 }
 
 impl Kind {
@@ -222,6 +226,7 @@ impl Kind {
             Kind::Keepsakes => "keepsakes",
             Kind::Being => "being",
             Kind::Answer => "answer",
+            Kind::Sound => "sound",
         }
     }
 }

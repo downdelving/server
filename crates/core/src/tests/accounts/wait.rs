@@ -129,6 +129,118 @@ async fn going_by_an_exit_names_the_exit() {
     );
 }
 
+/// [`pool3`] with two sounds in the first place.
+fn sounding() -> World {
+    let mut w = pool3();
+    w.places.get_mut(FIRST).unwrap().sounds = vec![
+        "The wind gets up.".to_string(),
+        "Rain on the turf.".to_string(),
+    ];
+    w
+}
+
+/// A wait of 5 seconds that sleeps to its timeout at once.
+async fn quiet_wait(w: &WorldHandle, s: SessionId) -> Answer {
+    w.wait(s, Some(5), |_| async {}).await.unwrap()
+}
+
+/// A wait that sleeps to its timeout with nothing to take hears the next of
+/// its place's sounds, in the world's voice, in character, going round. A
+/// `wait 0` never sleeps, so hears nothing, and a drain still ends.
+#[tokio::test]
+async fn a_quiet_wait_hears_the_place_in_turn() {
+    let store = SharedStore::default();
+    let (w, _t, _ticks) = begin(sounding(), &store, limits());
+    let a = opened(&w, "acct-a").await;
+    assert_eq!(ask(&w, a, attach(WALKER)).await.status, Status::Done);
+    assert!(drain(&w, a).await.is_empty());
+
+    let heard = quiet_wait(&w, a).await;
+    assert_eq!(heard.status, Status::Done);
+    assert_eq!(lines(&heard.events), "world in: The wind gets up.\n");
+    let e = &heard.events[0];
+    assert_eq!(
+        (e.kind, e.tag, e.voice.name()),
+        (Kind::Sound, Tag::In, "world")
+    );
+    assert_eq!(
+        lines(&quiet_wait(&w, a).await.events),
+        "world in: Rain on the turf.\n"
+    );
+    assert_eq!(
+        lines(&quiet_wait(&w, a).await.events),
+        "world in: The wind gets up.\n"
+    );
+    assert!(drain(&w, a).await.is_empty());
+    // A sound is no commit.
+    let before = commits(&store);
+    quiet_wait(&w, a).await;
+    assert_eq!(commits(&store), before);
+}
+
+/// What is heard is the waiter's alone, and counted for each character and
+/// place: another character starts at the first sound, and a place with
+/// none gives a quiet wait nothing, as before.
+#[tokio::test]
+async fn each_character_hears_each_place_from_its_first_sound() {
+    let store = SharedStore::default();
+    let (w, _t, _ticks) = begin(sounding(), &store, limits());
+    let a = opened(&w, "acct-a").await;
+    let b = opened(&w, "acct-b").await;
+    assert_eq!(ask(&w, a, attach(WALKER)).await.status, Status::Done);
+    assert_eq!(ask(&w, b, attach(WREN)).await.status, Status::Done);
+    drain(&w, a).await;
+
+    assert_eq!(
+        lines(&quiet_wait(&w, a).await.events),
+        "world in: The wind gets up.\n"
+    );
+    // Wren, present, is told nothing of it, and hears the first sound too.
+    assert!(drain(&w, b).await.is_empty());
+    assert_eq!(
+        lines(&quiet_wait(&w, b).await.events),
+        "world in: The wind gets up.\n"
+    );
+
+    // The second place has no sounds.
+    assert_eq!(ask(&w, b, go("east")).await.status, Status::Done);
+    drain(&w, a).await;
+    let quiet = quiet_wait(&w, b).await;
+    assert_eq!((quiet.status, quiet.events.len()), (Status::Done, 0));
+    // Back in the first, Wren goes on from where it left off.
+    assert_eq!(ask(&w, b, go("west")).await.status, Status::Done);
+    drain(&w, a).await;
+    assert_eq!(
+        lines(&quiet_wait(&w, b).await.events),
+        "world in: Rain on the turf.\n"
+    );
+
+    // An unattached session is in no place, and hears nothing.
+    let idle = opened(&w, "acct-d").await;
+    assert!(quiet_wait(&w, idle).await.events.is_empty());
+}
+
+/// An event queued before the timeout is what the wait takes, and no sound
+/// is heard or counted with it.
+#[tokio::test]
+async fn an_event_comes_before_any_sound() {
+    let store = SharedStore::default();
+    let (w, _t, _ticks) = begin(sounding(), &store, limits());
+    let a = opened(&w, "acct-a").await;
+    let b = opened(&w, "acct-b").await;
+    assert_eq!(ask(&w, a, attach(WALKER)).await.status, Status::Done);
+    drain(&w, a).await;
+    assert_eq!(ask(&w, b, attach(WREN)).await.status, Status::Done);
+    assert_eq!(
+        lines(&quiet_wait(&w, a).await.events),
+        "world in: Wren is here, a character played by another session.\n"
+    );
+    assert_eq!(
+        lines(&quiet_wait(&w, a).await.events),
+        "world in: The wind gets up.\n"
+    );
+}
+
 /// W16: `wait 0` asks without waiting, and an unattached session's wait
 /// passes no check (W10). A timeout past 120 is refused and changes nothing.
 #[tokio::test]
