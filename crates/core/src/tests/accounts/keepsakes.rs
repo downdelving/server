@@ -93,8 +93,8 @@ async fn it_shows_what_each_mark_left_oldest_first() {
     ask(&w, a, mark("ruts")).await;
     let both = format!(
         "What your marks have left you to carry:\n\n\
-         {RUBBING} From the signs, in First.\n\n\
-         {CHIP} From the ruts, in Second."
+         From the signs in First: {RUBBING}\n\n\
+         From the ruts in Second: {CHIP}"
     );
     assert_eq!(kept(&w, a).await, both);
     ask(&w, a, go("west")).await;
@@ -142,7 +142,30 @@ async fn a_mark_the_content_no_longer_keeps_shows_nothing() {
     ask(&w, a, attach(WALKER)).await;
     assert_eq!(
         kept(&w, a).await,
-        format!("What your marks have left you to carry:\n\n{RUBBING} From the signs, in First.")
+        format!("What your marks have left you to carry:\n\nFrom the signs in First: {RUBBING}")
+    );
+}
+
+/// Where a keepsake came from is said before it, as prose: a place named
+/// "The ..." is "the ..." mid-sentence, and the feature keeps the name
+/// `examine` and `mark` take, hyphens and all.
+#[tokio::test]
+async fn it_says_where_each_came_from_first_in_prose() {
+    let mut w = keeping();
+    let first = w.places.get_mut(FIRST).unwrap();
+    first.name = "The Weigh Room".to_string();
+    first.features = vec![feature("waiting-stone", Some(RUBBING))];
+    let store = SharedStore::default();
+    let (w, _t, _ticks) = begin(w, &store, limits());
+    let a = opened(&w, "acct-a").await;
+    ask(&w, a, attach(WALKER)).await;
+    ask(&w, a, mark("waiting-stone")).await;
+    assert_eq!(
+        kept(&w, a).await,
+        format!(
+            "What your marks have left you to carry:\n\n\
+             From the waiting-stone in the Weigh Room: {RUBBING}"
+        )
     );
 }
 

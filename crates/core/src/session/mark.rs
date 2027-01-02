@@ -18,7 +18,8 @@
 //!
 //! A feature may also have a `keepsake` line: what a character who has
 //! marked it carries away. `keepsakes` shows a character each of its own,
-//! oldest mark first, wherever it is, by what the content says now; a mark
+//! oldest mark first, wherever it is, by what the content says now, each
+//! after the feature and place it came from; a mark
 //! the content no longer gives a keepsake shows nothing. Nothing is stored
 //! but the mark. Marking such a feature, first or again, says out of
 //! character that `keepsakes` shows it.
@@ -103,8 +104,9 @@ impl WorldLoop {
                 let feature = place.feature(&m.feature)?;
                 let keepsake = feature.keepsake.as_ref()?;
                 Some(format!(
-                    "{keepsake} From the {}, in {}.",
-                    feature.name, place.name
+                    "From the {} in {}: {keepsake}",
+                    feature.name,
+                    mid_sentence(&place.name)
                 ))
             })
             .collect();
@@ -277,6 +279,15 @@ fn pointing_to_what_takes_a_mark(line: Event, place: &Place) -> Event {
         line.text(NOTHING_TO_MARK)
     } else {
         line.text(GIVE_MARK_WITH).quoted(names.join(", "))
+    }
+}
+
+/// A place's `name` as it reads mid-sentence: "The Weigh Room" is "the
+/// Weigh Room", and a name with no leading "The" is as written.
+fn mid_sentence(name: &str) -> String {
+    match name.strip_prefix("The ") {
+        Some(rest) => format!("the {rest}"),
+        None => name.to_string(),
     }
 }
 
