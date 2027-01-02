@@ -266,6 +266,58 @@ async fn unnamed_a_being_answers_only_a_speaker_alone_with_it() {
     assert!(of_kind(&greeted, Kind::Answer).is_empty());
 }
 
+/// With others present, unnamed speech that a being here knows a topic
+/// of gets no answer, and the speaker is told out of character who would
+/// have answered and how to reach it. Speech no being knows, and speech
+/// that names another character, gets no such notice. Nobody else is
+/// shown it.
+#[tokio::test]
+async fn unanswered_because_not_alone_says_who_would_answer() {
+    let store = SharedStore::default();
+    let (w, _t, _ticks) = begin_with(with_beings(), &store, limits(), policy());
+    let a = opened(&w, "acct-a").await;
+    let b = opened(&w, "acct-b").await;
+    ask(&w, a, attach(WREN)).await;
+    ask(&w, b, attach(ROOK)).await;
+    drain(&w, a).await;
+    drain(&w, b).await;
+
+    let asked = said(&w, a, "Who keeps the tally?").await;
+    assert!(
+        of_kind(&asked, Kind::Answer).is_empty(),
+        "{}",
+        render(&asked)
+    );
+    let notices = of_kind(&asked, Kind::Notice);
+    assert_eq!(notices.len(), 1, "{}", render(&asked));
+    assert_eq!(notices[0].tag, Tag::Out);
+    assert_eq!(notices[0].voice, Voice::Server);
+    assert_eq!(
+        notices[0]
+            .parts
+            .iter()
+            .map(|p| p.text.as_str())
+            .collect::<String>(),
+        "Orrin knows of that, but answers unnamed speech only when nobody else is here. \
+         Say its name, or give say with `to` and its name."
+    );
+    let heard = drain(&w, b).await;
+    assert!(
+        of_kind(&heard, Kind::Notice).is_empty(),
+        "{}",
+        render(&heard)
+    );
+
+    for quiet in ["Good evening.", "Rook, who keeps the tally?"] {
+        let asked = said(&w, a, quiet).await;
+        assert!(
+            of_kind(&asked, Kind::Notice).is_empty(),
+            "{quiet}: {}",
+            render(&asked)
+        );
+    }
+}
+
 /// Speech that names another character, and no being, is meant for that
 /// character: a being keeps quiet even to a speaker alone with it, whether
 /// or not the one named is present. The speaker's own name does not count,
