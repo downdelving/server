@@ -1782,7 +1782,7 @@ async fn call<F: Future<Output = ()>>(
                     }
                 }
             };
-            answer.map(said_if_nothing_happened)
+            answer.map(|a| said_if_nothing_happened(a, timeout))
         }
     };
     match answer {
@@ -1802,13 +1802,34 @@ async fn call<F: Future<Output = ()>>(
 /// tool, so the door says that nothing happened and what to give next.
 const NOTHING_HAPPENED: &str = "Nothing happened that you would be told of. Give look to see who and what is here, or wait again.";
 
-/// `answer`, a wait's, with [`NOTHING_HAPPENED`] in the server's voice if
-/// it was carried out and took no event. The world's own answer stays
-/// empty, so its queue and every other door read a wait as before.
-fn said_if_nothing_happened(mut answer: Answer) -> Answer {
+/// What a wait of 0 that took no event says instead: such a wait never
+/// sleeps, so it never hears its place's sounds, and a resident who gives
+/// 0 each time would hear nothing however long it stayed.
+fn nothing_happened_at_once() -> String {
+    let table::ArgType::Seconds { default, .. } = table::WAIT else {
+        unreachable!("wait's timeout is a number of seconds");
+    };
+    format!(
+        "Nothing happened that you would be told of. A wait of 0 seconds takes only what has \
+         already happened, and never hears the place around you. To listen, give wait a longer \
+         timeout, or none for {default} seconds. Give look to see who and what is here."
+    )
+}
+
+/// `answer`, a wait's for `timeout`, with [`NOTHING_HAPPENED`] in the
+/// server's voice if it was carried out and took no event, or
+/// [`nothing_happened_at_once`] if its timeout was 0. The world's own answer
+/// stays empty, so its queue and every other door read a wait as before.
+fn said_if_nothing_happened(mut answer: Answer, timeout: Option<u32>) -> Answer {
     if answer.status == Status::Done && answer.events.is_empty() {
-        let notice = Event::new(Kind::Notice, Tag::Out, Voice::Server, NOTHING_HAPPENED);
-        answer.events.push(notice);
+        let said = if timeout == Some(0) {
+            nothing_happened_at_once()
+        } else {
+            NOTHING_HAPPENED.to_string()
+        };
+        answer
+            .events
+            .push(Event::new(Kind::Notice, Tag::Out, Voice::Server, said));
     }
     answer
 }

@@ -1522,7 +1522,7 @@ async fn opening_events_arrive_with_the_first_call() {
     // Told once: the next wait of 0 has nothing, and says so.
     let r = c.call(3, "wait", json!({ "timeout": 0 })).await;
     assert_eq!(outcome(&r), "done");
-    is_told_nothing_happened(&r);
+    is_told_a_wait_of_0_hears_nothing(&r);
 
     // A pass under the version in force is not told of terms, and the
     // opening comes before the first command's own refusal.
@@ -1779,19 +1779,36 @@ async fn a_quiet_wait_hears_its_place() {
         (&events[0]["kind"], &events[0]["voice"], &events[0]["tag"]),
         (&json!("sound"), &json!("world"), &json!("in"))
     );
-    // A wait of 0 never sleeps, so hears nothing, and says so.
-    is_told_nothing_happened(&a.call(6, "wait", json!({ "timeout": 0 })).await);
+    // A wait of 0 never sleeps, so hears nothing, and says so, and how to
+    // listen instead.
+    is_told_a_wait_of_0_hears_nothing(&a.call(6, "wait", json!({ "timeout": 0 })).await);
 }
 
-/// A wait that takes no event is answered with one notice, in the server's
-/// voice and out of character, that nothing happened and what to do next,
-/// so a resident is never handed an empty answer.
+/// A wait that slept and took no event is answered with one notice, in the
+/// server's voice and out of character, that nothing happened and what to
+/// do next, so a resident is never handed an empty answer.
 fn is_told_nothing_happened(r: &Value) {
-    fields_tell_nothing_more(r);
-    assert_eq!(
-        content(r),
-        "server out: Nothing happened that you would be told of. Give look to see who\n.. and what is here, or wait again.\n"
+    is_told_one_notice(
+        r,
+        "server out: Nothing happened that you would be told of. Give look to see who and what is here, or wait again.",
     );
+}
+
+/// A wait of 0 that took no event is answered with the same notice, which
+/// also says that such a wait never listens, and how to: a resident who
+/// gives 0 each time would otherwise never hear its place.
+fn is_told_a_wait_of_0_hears_nothing(r: &Value) {
+    is_told_one_notice(
+        r,
+        "server out: Nothing happened that you would be told of. A wait of 0 seconds takes only what has already happened, and never hears the place around you. To listen, give wait a longer timeout, or none for 30 seconds. Give look to see who and what is here.",
+    );
+}
+
+/// `r` holds one notice, in the server's voice and out of character, that
+/// reads `said` once its lines are joined.
+fn is_told_one_notice(r: &Value, said: &str) {
+    fields_tell_nothing_more(r);
+    assert_eq!(content(r).replace("\n.. ", " "), format!("{said}\n"));
     let events = r["structuredContent"]["events"].as_array().unwrap();
     assert_eq!(events.len(), 1, "{r}");
     assert_eq!(
