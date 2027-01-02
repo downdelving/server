@@ -428,8 +428,8 @@ fn the_notice(a: &Answer) -> String {
 
 /// Marking again says, out of character, who has marked the feature since
 /// this character did, newest first, and what here it has yet to mark, so
-/// a visit after a mark has something new to find. A first mark says
-/// neither.
+/// a visit after a mark has something new to find. A first mark that
+/// leaves something here says neither.
 #[tokio::test]
 async fn marking_again_says_who_marked_since_and_what_is_left_here() {
     let store = SharedStore::default();
@@ -460,6 +460,75 @@ async fn marking_again_says_who_marked_since_and_what_is_left_here() {
     assert_eq!(
         the_notice(&ask(&w, b, mark("tally-post")).await),
         "Nobody has marked the tally-post since you. Still to mark here: windlass."
+    );
+}
+
+/// [`with_windlass`] with a bench in the second place that takes a mark.
+fn with_a_bench_east() -> World {
+    let mut w = with_windlass();
+    w.places.get_mut(SECOND).unwrap().features.push(Feature {
+        name: "bench".to_string(),
+        text: "A plank on two stones.".to_string(),
+        mark: Some("You sit a while.".to_string()),
+        marked: None,
+        keepsake: None,
+    });
+    w
+}
+
+fn go(exit: &str) -> Request {
+    Request::Go {
+        exit: exit.to_string(),
+    }
+}
+
+/// Once a character has marked everything here, marking again names the
+/// exits to a place where it has something left to mark, so a finished
+/// place is not a dead end. When no exit leads to one, it says no more.
+#[tokio::test]
+async fn marking_again_with_nothing_left_here_names_the_ways_on() {
+    let store = SharedStore::default();
+    let (w, _t, _ticks) = begin(with_a_bench_east(), &store, limits());
+    let a = opened(&w, "acct-a").await;
+    ask(&w, a, attach(WALKER)).await;
+    ask(&w, a, mark("tally-post")).await;
+    ask(&w, a, mark("windlass")).await;
+
+    assert_eq!(
+        the_notice(&ask(&w, a, mark("tally-post")).await),
+        "Nobody has marked the tally-post since you. You have marked everything here that takes a mark. Still to mark beyond the exits: east."
+    );
+
+    ask(&w, a, go("east")).await;
+    ask(&w, a, mark("bench")).await;
+    ask(&w, a, go("west")).await;
+    assert_eq!(
+        the_notice(&ask(&w, a, mark("tally-post")).await),
+        "Nobody has marked the tally-post since you. You have marked everything here that takes a mark."
+    );
+}
+
+/// A first mark that leaves nothing here to mark says so, out of
+/// character, and names the ways on, as marking again would. A first mark
+/// that leaves something here says nothing of it.
+#[tokio::test]
+async fn a_first_mark_that_finishes_a_place_names_the_ways_on() {
+    let store = SharedStore::default();
+    let (w, _t, _ticks) = begin(with_a_bench_east(), &store, limits());
+    let a = opened(&w, "acct-a").await;
+    ask(&w, a, attach(WALKER)).await;
+
+    let first = ask(&w, a, mark("tally-post")).await;
+    assert!(of_kind(&first, Kind::Notice).is_empty(), "{}", text(&first));
+    assert_eq!(
+        the_notice(&ask(&w, a, mark("windlass")).await),
+        "You have marked everything here that takes a mark. Still to mark beyond the exits: east."
+    );
+
+    ask(&w, a, go("east")).await;
+    assert_eq!(
+        the_notice(&ask(&w, a, mark("bench")).await),
+        "You have marked everything here that takes a mark."
     );
 }
 

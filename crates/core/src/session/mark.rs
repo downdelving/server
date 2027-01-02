@@ -3,7 +3,10 @@
 //! again adds nothing and says the mark is already there, then, out of
 //! character, who has marked the feature since, newest first, and what in
 //! the place the character has yet to mark, so a return visit finds what
-//! is new. There are no counts, rewards or limits.
+//! is new. When nothing here is left to mark, it names instead the exits to
+//! a place that has something left, so a finished place is not a dead end.
+//! A first mark that leaves nothing here to mark says the same; any other
+//! first mark says none of this. There are no counts, rewards or limits.
 //!
 //! The marker is shown the feature's mark line; those present are told
 //! that it made a mark. The store keeps the mark by place, feature and
@@ -76,7 +79,16 @@ impl WorldLoop {
             let yours = feature.marked.clone();
             self.mark_already_there(session, &mark, yours)?
         } else {
-            self.leave_mark(session, mark, mark_line)?
+            let mut left = self.leave_mark(session, mark.clone(), mark_line)?;
+            if self.unmarked_in(&mark.place, &mark.character).is_empty() {
+                left.events.push(Event::new(
+                    Kind::Notice,
+                    Tag::Out,
+                    Voice::Server,
+                    self.left_to_mark(&mark),
+                ));
+            }
+            left
         };
         if keeps {
             let notice = Event::new(Kind::Notice, Tag::Out, Voice::Server, KEPT_NOTICE);
@@ -189,26 +201,54 @@ impl WorldLoop {
     }
 
     /// What in `mark`'s place takes a mark that `mark`'s character has not
-    /// yet made, as a sentence.
+    /// yet made, as a sentence. If nothing does, the exits to a place that
+    /// has something left for it to mark, if any.
     fn left_to_mark(&self, mark: &Mark) -> String {
-        let left: Vec<&str> = self
-            .world
-            .place(&mark.place)
-            .map(|place| place.markable_feature_names())
+        let left = self.unmarked_in(&mark.place, &mark.character);
+        if !left.is_empty() {
+            return format!("Still to mark here: {}.", left.join(", "));
+        }
+        let done = "You have marked everything here that takes a mark.";
+        let ways = self.ways_to_unmarked(&mark.place, &mark.character);
+        if ways.is_empty() {
+            done.to_string()
+        } else {
+            format!(
+                "{done} Still to mark beyond the exits: {}.",
+                ways.join(", ")
+            )
+        }
+    }
+
+    /// The features of `place` that take a mark and that `character` has
+    /// not marked.
+    fn unmarked_in(&self, place: &str, character: &str) -> Vec<&str> {
+        self.world
+            .place(place)
+            .map(|p| p.markable_feature_names())
             .unwrap_or_default()
             .into_iter()
             .filter(|&feature| {
                 !self.live.marks.holds(&Mark {
+                    place: place.to_string(),
                     feature: feature.to_string(),
-                    ..mark.clone()
+                    character: character.to_string(),
                 })
             })
-            .collect();
-        if left.is_empty() {
-            "You have marked everything here that takes a mark.".to_string()
-        } else {
-            format!("Still to mark here: {}.", left.join(", "))
-        }
+            .collect()
+    }
+
+    /// The names of `place`'s exits that lead to a place with something
+    /// `character` has not marked, in the order the content gives them.
+    fn ways_to_unmarked(&self, place: &str, character: &str) -> Vec<&str> {
+        self.world
+            .place(place)
+            .map(|p| p.exits.as_slice())
+            .unwrap_or_default()
+            .iter()
+            .filter(|exit| !self.unmarked_in(&exit.to, character).is_empty())
+            .map(|exit| exit.name.as_str())
+            .collect()
     }
 
     /// What `examine` adds of `feature` of `place` for `character`: its

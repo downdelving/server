@@ -187,8 +187,19 @@ async fn marking_what_leaves_a_keepsake_points_to_keepsakes() {
         assert_eq!(last.voice, Voice::Server);
         assert_eq!(shown(last), KEPT_NOTICE);
     }
+    // The post leaves no keepsake. Its only notice is that it was the last
+    // thing here to mark.
     let made = ask(&w, a, mark("post")).await;
-    assert!(of_kind(&made, Kind::Notice).is_empty(), "{}", text(&made));
+    let notices: Vec<String> = of_kind(&made, Kind::Notice)
+        .into_iter()
+        .map(shown)
+        .collect();
+    assert_eq!(notices.len(), 1, "{}", text(&made));
+    assert!(
+        notices[0].starts_with("You have marked everything here that takes a mark."),
+        "{}",
+        notices[0]
+    );
 }
 
 const KEPT_NOTICE: &str =
