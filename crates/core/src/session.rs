@@ -1064,7 +1064,8 @@ impl WorldLoop {
     /// named, the first by identifier. One answer at most, with what
     /// [`answered`] puts after it. Speech that names another character is
     /// meant for it, so it is not spoken to a being alone: only a being
-    /// named in it answers.
+    /// named in it answers. If none answers only because others are here,
+    /// the notice of [`WorldLoop::would_answer_alone`] instead.
     fn being_answer(&mut self, character: &str, text: &str) -> Vec<Event> {
         let alone = self.present(character).is_empty() && !self.names_another(character, text);
         let place = self.place_of(character);
@@ -1081,15 +1082,46 @@ impl WorldLoop {
                 chosen = Some((b, answer));
             }
         }
-        chosen.map_or_else(Vec::new, |(b, answer)| {
-            let again = repeated(&mut self.last_lines, character, b, answer);
-            answered(
-                b,
-                answer,
-                turn(&mut self.offers, character, b, answer, again),
-                again,
+        let Some((b, answer)) = chosen else {
+            return self
+                .would_answer_alone(character, text)
+                .into_iter()
+                .collect();
+        };
+        let again = repeated(&mut self.last_lines, character, b, answer);
+        answered(
+            b,
+            answer,
+            turn(&mut self.offers, character, b, answer, again),
+            again,
+        )
+    }
+
+    /// When unnamed `text` went unanswered only because others are here, a
+    /// notice naming the first being, by identifier, that knows a topic of
+    /// it, and how to reach it. Nothing if `character` is alone, if `text`
+    /// names another character, or if no being here knows it.
+    fn would_answer_alone(&self, character: &str, text: &str) -> Option<Event> {
+        if self.present(character).is_empty() || self.names_another(character, text) {
+            return None;
+        }
+        let place = self.place_of(character);
+        let b = self.world.beings_in(&place).find(|b| {
+            matches!(
+                b.answer(text, true),
+                Some(downdelving_content::Answer::Line(_))
             )
-        })
+        })?;
+        Some(Event::new(
+            Kind::Notice,
+            Tag::Out,
+            Voice::Server,
+            format!(
+                "{} knows of that, but answers unnamed speech only when nobody else is here. \
+                 Say its name, or give say with `to` and its name.",
+                b.name
+            ),
+        ))
     }
 
     /// Whom `say`'s `to` names, among those `character` may speak to in its
